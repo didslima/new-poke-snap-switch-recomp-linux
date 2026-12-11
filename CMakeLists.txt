@@ -344,7 +344,8 @@ if(UNIX AND NOT APPLE)
     snap_os_test(snap_audio_runtime_linux_test
                  tests/audio/audio_runtime_linux_test.cpp
                  host/linux/hooks_mods_stub.cpp host/loader.cpp host/elf_check.cpp host/hooks.cpp
-                 host/guest_tls_hooks.cpp host/mods/drpfast.cpp runtime/os/abi.cpp ${SNAP_OS_LAYER_SOURCES}
+                 host/guest_tls_hooks.cpp host/mods/drpfast.cpp host/mods/photoexport.cpp host/linux/photoexport_posix.cpp
+                 runtime/os/abi.cpp ${SNAP_OS_LAYER_SOURCES}
                  ${SNAP_LINUX_HLE_CORE_SOURCES} ${SNAP_LINUX_AUDIO_SOURCES})
     target_include_directories(snap_audio_runtime_linux_test PRIVATE host)
     target_compile_definitions(snap_audio_runtime_linux_test PRIVATE HLE_WITH_SDL3)
