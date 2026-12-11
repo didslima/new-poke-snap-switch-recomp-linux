@@ -469,6 +469,50 @@ inline void test_restore_backup_command() {
   CHECK(same_save(src, sg::gen_dir(uid, sb_test::cur_gen(uid))));    // the backup's content is what is current now
   unsetenv("SNAP_PROFILES_DIR");
 }
+// "latest" is the newest backup that is intact, not the newest folder: damaged copies (cut short, or changed in a way only reading shows) are skipped.
+inline void test_restore_latest_skips_damaged_backups() {
+  Small sm;
+  const stdfs::path base = fresh("lx10_base");
+  setenv("SNAP_PROFILES_DIR", u8(base / "profiles").c_str(), 1);
+  unsetenv("SNAP_SAVE_DIR"); unsetenv("SNAP_PROFILE"); unsetenv("SNAP_SAVE_BACKUP_KEEP");
+  std::vector<std::string> o;
+  auto run = [&](const std::vector<std::string>& a) { o.clear(); return snap_linux::run_restore_backup_command(a, [&](const std::string& l) { o.push_back(l); }); };
+  std::string label;
+  const std::string root = hle::tool_save_root("", &label);
+  const stdfs::path B = stdfs::path(hle::savebackup::backup_root(root));
+  const stdfs::path uid = stdfs::path(root) / "534e4150524543310000000000000001";
+  stdfs::path srcs[4];
+  std::string names[4];
+  for (int i = 0; i < 4; ++i) {
+    srcs[i] = fresh(("lx10_src" + std::to_string(i)).c_str());
+    make_save(srcs[i], 100 + i);
+    sp::Report r; std::string err, made;
+    CHECK(sp::import_save(u8(srcs[i]), root, "", &r, &err));
+    CHECK(hle::savebackup::make(root, "launch", &made, &err, 10));
+    char nm[48]; std::snprintf(nm, sizeof nm, "2026010%d-120000-launch", i + 1);
+    stdfs::rename(B / made, B / nm);
+    names[i] = nm;
+  }
+  // 4 newest: cut short. 3: one byte changed (same size). 2: intact. 1 oldest: intact.
+  auto gf = [&](const std::string& n, size_t k = 0) { const stdfs::path u = B / n / "534e4150524543310000000000000001"; return sg::gen_dir(u, sb_test::cur_gen(u)) / sp::expected_files()[k].name; };
+  stdfs::resize_file(gf(names[3]), stdfs::file_size(gf(names[3])) - 1);
+  { const stdfs::path big = gf(names[2], 1); std::string d = get(big); d[d.size() / 2] ^= 1; std::ofstream(big, std::ios::binary | std::ios::trunc) << d; }   // a large file: the quick check passes it
+  CHECK_EQ(run({}), 0);
+  CHECK(has(joined(o), "damaged"));                                  // the list says which ones and why
+  CHECK_EQ(run({"latest"}), 0);
+  CHECK(has(joined(o), "was restored"));
+  CHECK(same_save(srcs[1], sg::gen_dir(uid, sb_test::cur_gen(uid))));   // backup number 2 of the four: the newest intact one
+  // an explicit pick of a damaged one is refused
+  CHECK_EQ(run({"1"}), 1);
+  CHECK(has(joined(o), "not restored"));
+  // all of them damaged: nothing is restored
+  const uint64_t g = sb_test::cur_gen(uid);
+  for (const auto& e : hle::savebackup::list(root)) { const stdfs::path u = B / e.folder / "534e4150524543310000000000000001"; if (stdfs::exists(u)) { std::error_code ec; stdfs::remove(sg::gen_ok(u, sb_test::cur_gen(u)), ec); } }
+  CHECK_EQ(run({"latest"}), 1);
+  CHECK(has(joined(o), "None of the") && has(joined(o), "intact"));
+  CHECK_EQ(sb_test::cur_gen(uid), g);
+  unsetenv("SNAP_PROFILES_DIR");
+}
 }  // namespace lx_test
 
 int main() {
@@ -509,6 +553,9 @@ int main() {
       {"backup_policy.launch_failure", sbp_test::test_launch_failure_leaves_the_save_and_does_not_throw},
       {"backup_policy.stale_tmp_owned_only", sbp_test::test_stale_cleanup_only_removes_owned_copies},
       {"backup_policy.concurrent_starts", sbp_test::test_concurrent_starts_do_not_collide},
+      {"backup_policy.integrity", sbp_test::test_backup_integrity},
+      {"backup_policy.damaged_newer_kept_out", sbp_test::test_damaged_newer_backup_does_not_displace_good_ones},
+      {"backup_policy.photos_hd_estimate", sbp_test::test_photos_hd_counts_toward_the_space_estimate},
       {"syncbackup.settings", sy_test::test_sha_and_settings},
       {"syncbackup.zip", sy_test::test_backup_zip_and_manifest},
       {"syncbackup.zip64", sy_test::test_zip64},
@@ -531,6 +578,7 @@ int main() {
       {"linux.session_kill_clean", lx_test::test_session_after_kill_and_clean_exit},
       {"linux.session_stale_torn_flagged", lx_test::test_session_stale_pid_torn_marker_and_switch},
       {"linux.restore_backup_command", lx_test::test_restore_backup_command},
+      {"linux.restore_latest_skips_damaged", lx_test::test_restore_latest_skips_damaged_backups},
       {"linux.spawn_after_exit", lx_test::test_spawn_after_exit},
   };
   int ran = 0, bad_before = 0;

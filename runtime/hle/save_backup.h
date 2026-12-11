@@ -35,7 +35,8 @@ struct Entry {
   std::string reason;   // launch | import | restore
   int64_t when = 0;     // unix seconds (from the folder name)
   int64_t bytes = 0;
-  bool valid = true;    // holds at least one loadable save generation (false: damaged or incomplete; never counted, never pruned, restore refuses it)
+  bool valid = true;    // intact: see inspect below. False = damaged or incomplete; never counted, never pruned, never picked by "latest", restore refuses it
+  std::string problem;  // when !valid: what is wrong, for the player
 };
 
 int keep_count();                                          // env SNAP_SAVE_BACKUP_KEEP, else config().save_backup_keep, else kDefaultKeep
@@ -49,6 +50,16 @@ struct TestHooks {
 void set_test_hooks(const TestHooks& h);
 // Bytes a backup of this save will need (the committed generation of every user folder, plus photos_hd), without the safety margin.
 uint64_t estimate_backup_bytes(const std::string& save_root);
+// Checks one backup folder. Without `deep` it reads no file contents: a backup made by this version carries BACKUP.manifest (every file with its size and
+// a checksum, and the generation each user folder committed), and it passes when the files and sizes are exactly the listed ones, the generation markers still
+// name the listed generations, and the small metadata files are byte for byte what they were. `deep` also reads every file and compares the checksum (restore
+// does this before touching anything). A backup without a manifest (made before this check existed) passes when each user folder's generation holds the game's
+// save files with the sizes the importer requires. Neither can tell whether the game would load the data: that needs the game; truncation, missing files,
+// a changed marker and (deep) changed bytes are what is caught.
+bool inspect(const std::string& backup_folder, bool deep, std::string* problem);
+// Index in `backups` (list(), newest first) of the newest backup that passes a deep inspection (every byte checksummed), or -1. "latest" means this one:
+// a newer backup that is damaged, even in a way only reading it shows, is skipped, and it is never chosen over an intact older one.
+int newest_intact(const std::string& save_root, const std::vector<Entry>& backups);
 // Copies the current save. `made` gets the new folder name, or stays empty when there was nothing to copy or the newest backup is
 // identical. False (err set) only when a copy was needed and failed; callers log it and carry on, a failed backup never blocks the game.
 bool make(const std::string& save_root, const char* reason, std::string* made, std::string* err, int keep = -1);

@@ -117,7 +117,7 @@ int run_restore_backup_command(const std::vector<std::string>& args, const std::
     for (size_t i = 0; i < backups.size(); ++i) {
       char line[64];
       std::snprintf(line, sizeof line, "  %zu  %.1f MB  ", i + 1, (double)backups[i].bytes / (1024.0 * 1024.0));
-      say(line + hle::savebackup::describe(backups[i]) + (backups[i].valid ? "" : "  (damaged: holds no loadable save, cannot be restored)"));
+      say(line + hle::savebackup::describe(backups[i]) + (backups[i].valid ? "" : "  (damaged: " + backups[i].problem + "; cannot be restored)"));
     }
     say("Put one back with --restore-backup <number> or --restore-backup latest. Your current save is backed up first.");
     return 0;
@@ -128,8 +128,9 @@ int run_restore_backup_command(const std::vector<std::string>& args, const std::
     if (!snap_cli::is_number(args[0]) || std::atoi(args[0].c_str()) < 1) { say("--restore-backup takes latest or a number from its list, got \"" + args[0] + "\""); return 2; }
     pick = (size_t)std::atoi(args[0].c_str()) - 1;
   } else {   // the newest one that holds a loadable save (a damaged folder is listed but is not a backup)
-    while (pick < backups.size() && !backups[pick].valid) ++pick;
-    if (pick >= backups.size()) pick = 0;
+    const int k = hle::savebackup::newest_intact(root, backups);
+    if (k < 0 && !backups.empty()) { say("None of the " + std::to_string(backups.size()) + " backups of " + label + " is intact, so nothing was restored. Run --restore-backup to see what is wrong with each."); return 1; }
+    pick = k < 0 ? 0 : (size_t)k;
   }
   if (pick >= backups.size()) { say(backups.empty() ? "There are no backups of " + label + " yet." : "There is no backup number " + args[0] + "; the list has " + std::to_string(backups.size()) + "."); return 1; }
   hle::saveport::Report r;

@@ -37,6 +37,10 @@ struct Report {
   bool old_version = false;
 };
 
+// Whether a folder holds this game's save files the way import_save requires them: all 15 present as files, each of the size of the current layout
+// or of the older one, and not a mix of the two. It does not read the bytes (the contents need the game to be judged); a truncated file fails it.
+bool check_generation_files(const std::string& dir, std::string* why);
+
 // Imports `input` (a folder or a .zip) into <save_root>/<uid_dir>/ (uid_dir empty: the one that holds a save, else the default).
 // False with `err` set (a message for the player) when nothing was written; a failure never touches the current save.
 // `refused_running` is set when the reason is a running game.

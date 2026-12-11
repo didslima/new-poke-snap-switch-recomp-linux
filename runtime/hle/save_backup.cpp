@@ -13,8 +13,10 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <random>
 #include <set>
+#include <vector>
 #ifndef _WIN32
 #include <unistd.h>
 #endif
@@ -29,6 +31,7 @@
 #include "hle_config.h"
 #include "profiles.h"
 #include "save_gen.h"
+#include "save_port.h"
 
 namespace hle {
 namespace savebackup {
@@ -112,6 +115,140 @@ static std::vector<std::pair<std::string, uint64_t>> generations(const fs::path&
   return v;
 }
 
+// ---- integrity (docs/save-backups.md "What counts as a good backup") -----------------------------------------------------------------------------
+
+constexpr const char* kManifestName = "BACKUP.manifest";
+constexpr uint64_t kSmallFile = 4096;   // files up to this size (CURRENT, the .ok markers, small saves) are checksummed on every inspection, not only a deep one
+
+// A fast, non-cryptographic checksum of a file (8 bytes per step): it detects truncation, a torn write and bit rot, not tampering.
+static bool hash_file(const fs::path& p, uint64_t* h, uint64_t* size) {
+  std::ifstream f(p, std::ios::binary);
+  if (!f) return false;
+  std::vector<char> buf(1u << 20);
+  uint64_t x = 0x9E3779B97F4A7C15ull, total = 0;
+  while (f) {
+    f.read(buf.data(), (std::streamsize)buf.size());
+    const size_t n = (size_t)f.gcount();
+    if (!n) break;
+    total += n;
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) { uint64_t w; std::memcpy(&w, &buf[i], 8); x = (x ^ w) * 0xff51afd7ed558ccdull; x ^= x >> 32; }
+    for (; i < n; i++) x = (x ^ (uint8_t)buf[i]) * 0x100000001b3ull;
+  }
+  if (f.bad()) return false;
+  *h = x ^ (total * 0x9E3779B97F4A7C15ull);
+  *size = total;
+  return true;
+}
+
+// relative path (generic, UTF-8) -> size, for every regular file below `dir` except the manifest. false: the tree could not be read completely.
+static bool file_sizes(const fs::path& dir, std::map<std::string, uint64_t>* out, bool skip_manifest) {
+  std::error_code ec;
+  for (fs::recursive_directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+    std::error_code e2;
+    if (!it->is_regular_file(e2)) continue;
+    const std::string rel = S(it->path().lexically_relative(dir).generic_u8string());
+    if (skip_manifest && rel == kManifestName) continue;
+    const uint64_t n = (uint64_t)it->file_size(e2);
+    if (e2) return false;
+    (*out)[rel] = n;
+  }
+  return !ec;
+}
+
+struct ManFile { uint64_t size = 0, hash = 0; };
+struct Manifest {
+  std::map<std::string, ManFile> files;
+  std::map<std::string, uint64_t> gens;   // uid folder -> committed generation
+};
+
+static bool write_manifest(const fs::path& dir, std::string* err) {
+  std::string out = "SNAPBACKUP1\n";
+  for (const auto& g : generations(dir)) out += "gen " + std::to_string(g.second) + " " + g.first + "\n";
+  std::map<std::string, uint64_t> sizes;
+  if (!file_sizes(dir, &sizes, true)) { *err = "the new backup could not be listed"; return false; }
+  for (const auto& kv : sizes) {
+    if (kv.first.find('\n') != std::string::npos || kv.first.find('\r') != std::string::npos) { *err = "a file name holds a line break: " + kv.first; return false; }
+    uint64_t h = 0, n = 0;
+    if (!hash_file(dir / fs::u8path(kv.first), &h, &n) || n != kv.second) { *err = "could not read " + kv.first + " back"; return false; }
+    char b[48];
+    std::snprintf(b, sizeof b, "file %llu %016llx ", (unsigned long long)n, (unsigned long long)h);
+    out += b + kv.first + "\n";
+  }
+  out += "END " + std::to_string(sizes.size()) + "\n";
+  std::ofstream f(dir / kManifestName, std::ios::binary | std::ios::trunc);
+  f << out;
+  f.flush();
+  if (!f) { *err = "could not write the backup manifest"; return false; }
+  return true;
+}
+
+// false with *why == "" when there is no manifest; false with a reason when it is there but unreadable
+static bool read_manifest(const fs::path& dir, Manifest* m, std::string* why) {
+  why->clear();
+  std::ifstream f(dir / kManifestName, std::ios::binary);
+  if (!f) return false;
+  std::string line;
+  if (!std::getline(f, line) || line != "SNAPBACKUP1") { *why = "its manifest is not one this version wrote"; return false; }
+  bool end = false;
+  size_t declared = 0;
+  while (std::getline(f, line)) {
+    if (end) { *why = "its manifest has text after the end"; return false; }
+    if (line.rfind("gen ", 0) == 0) {
+      const size_t sp = line.find(' ', 4);
+      if (sp == std::string::npos) { *why = "its manifest is damaged"; return false; }
+      m->gens[line.substr(sp + 1)] = std::strtoull(line.substr(4, sp - 4).c_str(), nullptr, 10);
+    } else if (line.rfind("file ", 0) == 0) {
+      unsigned long long size = 0, hash = 0;
+      int used = 0;
+      if (std::sscanf(line.c_str(), "file %llu %llx %n", &size, &hash, &used) < 2 || used <= 0 || (size_t)used >= line.size()) { *why = "its manifest is damaged"; return false; }
+      m->files[line.substr((size_t)used)] = ManFile{size, hash};
+    } else if (line.rfind("END ", 0) == 0) {
+      end = true;
+      declared = (size_t)std::strtoull(line.c_str() + 4, nullptr, 10);
+    } else { *why = "its manifest is damaged"; return false; }
+  }
+  if (!end || declared != m->files.size()) { *why = "its manifest is cut short"; return false; }
+  return true;
+}
+
+bool inspect(const std::string& backup_folder, bool deep, std::string* problem) {
+  std::string dummy;
+  std::string& why = problem ? *problem : dummy;
+  why.clear();
+  const fs::path dir = P(backup_folder);
+  const auto gens = generations(dir);
+  if (gens.empty()) { why = "it holds no loadable save"; return false; }
+  Manifest m;
+  std::string mwhy;
+  if (!read_manifest(dir, &m, &mwhy)) {
+    if (!mwhy.empty()) { why = mwhy; return false; }
+    for (const auto& g : gens) {   // made before manifests existed: what the importer requires of a save
+      std::string w;
+      if (!saveport::check_generation_files(S(sg::gen_dir(dir / P(g.first), g.second)), &w)) { why = "generation " + std::to_string(g.second) + " of " + g.first + ": " + w; return false; }
+    }
+    return true;
+  }
+  std::map<std::string, uint64_t> have;
+  if (!file_sizes(dir, &have, true)) { why = "it could not be read completely"; return false; }
+  for (const auto& kv : m.files) {
+    const auto it = have.find(kv.first);
+    if (it == have.end()) { why = kv.first + " is missing"; return false; }
+    if (it->second != kv.second.size) { why = kv.first + " is " + std::to_string(it->second) + " bytes, it was " + std::to_string(kv.second.size) + " when the backup was made"; return false; }
+  }
+  for (const auto& kv : have) if (!m.files.count(kv.first)) { why = kv.first + " was added after the backup was made"; return false; }
+  std::map<std::string, uint64_t> now;
+  for (const auto& g : gens) now[g.first] = g.second;
+  if (now != m.gens) { why = "the generation markers no longer match the backup"; return false; }
+  for (const auto& kv : m.files) {
+    if (!deep && kv.second.size > kSmallFile) continue;
+    uint64_t h = 0, n = 0;
+    if (!hash_file(dir / fs::u8path(kv.first), &h, &n)) { why = kv.first + " cannot be read"; return false; }
+    if (h != kv.second.hash || n != kv.second.size) { why = kv.first + " has changed since the backup was made"; return false; }
+  }
+  return true;
+}
+
 std::vector<Entry> list(const std::string& save_root) {
   std::vector<Entry> out;
   std::error_code ec;
@@ -123,7 +260,7 @@ std::vector<Entry> list(const std::string& save_root) {
     e.folder = it->path().filename().string();
     if (!parse_name(e.folder, &e.reason, &e.when)) continue;   // .tmp folders and anything else are not ours to list
     e.bytes = tree_bytes(it->path());
-    e.valid = !generations(it->path()).empty();   // a loadable save inside; a folder cut short or damaged from outside is listed, but is not a backup
+    e.valid = inspect(S(it->path()), false, &e.problem);   // intact (see save_backup.h); a folder cut short or damaged from outside is listed, but is not a backup
     out.push_back(e);
   }
   std::sort(out.begin(), out.end(), [](const Entry& a, const Entry& b) { return a.folder > b.folder; });
@@ -177,7 +314,8 @@ static bool free_space(const fs::path& dir, uint64_t* avail) {
   return true;
 }
 
-// The finished copy against the live save: every user folder is there with a loadable generation, and each copied generation is the size of its source.
+// The finished copy against the live save: every user folder is there with a loadable generation, and each copied generation has the same files, each
+// of the same size, as its source.
 static bool verify_backup_copy(const fs::path& live_root, const fs::path& copy, std::string* err) {
   const auto got = generations(copy);
   if (got.empty()) { *err = "the copy holds no loadable save generation"; return false; }
@@ -189,8 +327,10 @@ static bool verify_backup_copy(const fs::path& live_root, const fs::path& copy, 
   for (const auto& g : got) {
     const fs::path src = sg::gen_dir(live_root / P(g.first), g.second);
     std::error_code ec;
-    if (sg::gen_valid(live_root / P(g.first), g.second) && fs::is_directory(src, ec) && tree_bytes(src) != tree_bytes(sg::gen_dir(copy / P(g.first), g.second))) {
-      *err = "the copy of generation " + std::to_string(g.second) + " of " + g.first + " does not match its source";
+    if (!sg::gen_valid(live_root / P(g.first), g.second) || !fs::is_directory(src, ec)) continue;
+    std::map<std::string, uint64_t> a, b;
+    if (!file_sizes(src, &a, false) || !file_sizes(sg::gen_dir(copy / P(g.first), g.second), &b, false) || a != b) {
+      *err = "the copy of generation " + std::to_string(g.second) + " of " + g.first + " does not match its source (files or sizes differ)";
       return false;
     }
   }
@@ -336,6 +476,8 @@ bool make(const std::string& save_root, const char* reason, std::string* made, s
     E = "the new backup did not verify, so it was thrown away: " + verr;
     return false;
   }
+  if (!write_manifest(tmp, &verr)) { fs::remove_all(tmp, ec); E = "the new backup could not be sealed: " + verr; return false; }
+  if (!inspect(S(tmp), false, &verr)) { fs::remove_all(tmp, ec); E = "the new backup did not pass its own check, so it was thrown away: " + verr; return false; }
   fs::rename(tmp, fin, ec);
   if (ec) {
     std::error_code e3;
@@ -347,6 +489,12 @@ bool make(const std::string& save_root, const char* reason, std::string* made, s
   if (made) *made = name;
   prune(save_root, keep, std::strcmp(reason, "launch") != 0);
   return true;
+}
+
+int newest_intact(const std::string& save_root, const std::vector<Entry>& backups) {
+  for (size_t i = 0; i < backups.size(); ++i)
+    if (backups[i].valid && inspect(S(P(backup_root(save_root)) / backups[i].folder), true, nullptr)) return (int)i;
+  return -1;
 }
 
 std::string describe(const Entry& e) {
@@ -364,6 +512,10 @@ bool restore(const std::string& save_root, const std::string& folder, saveport::
   if (!fs::is_directory(src, ec)) { E = "That backup is gone."; return false; }
   const auto gens = generations(src);
   if (gens.empty()) { E = "That backup holds no save."; return false; }
+  {   // read all of it first: a damaged backup must not replace a good save, and the safety copy below should not be spent on it
+    std::string why;
+    if (!inspect(S(src), true, &why)) { E = "That backup is damaged (" + why + "), so it was not restored and nothing was changed."; return false; }
+  }
   std::string made, be;
   if (!make(save_root, "restore", &made, &be, std::max(1, keep_count()))) {   // a restore is the one case that always keeps a safety copy
     E = "The current save could not be backed up first (" + be + "), so nothing was changed.";

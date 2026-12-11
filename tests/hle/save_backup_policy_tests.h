@@ -9,6 +9,9 @@
 #include <sys/mman.h>
 
 #include <atomic>
+#include <functional>
+#include <map>
+#include <set>
 #include <thread>
 
 #include "../../runtime/hle/save_backup.h"
@@ -393,6 +396,139 @@ inline void test_concurrent_starts_do_not_collide() {
   CHECK_EQ(count_kind(root, "launch", true), (int)list.size());
   ::munmap(mem, sizeof(std::atomic<int>));
   g_barrier = nullptr;
+}
+
+// ---- integrity (N2) -----------------------------------------------------------------------------------------------------------------------------
+
+inline stdfs::path gen_file(const stdfs::path& backup, int k = 0) {
+  const stdfs::path uid = backup / kUid;
+  return sg::gen_dir(uid, cur_gen(uid)) / sp::expected_files()[(size_t)k].name;
+}
+inline void flip_byte(const stdfs::path& p) {
+  std::string d = get(p);
+  d[d.size() / 2] ^= 0x5a;
+  std::ofstream(p, std::ios::binary | std::ios::trunc) << d;
+}
+
+inline void test_backup_integrity() {
+  Small sm;
+  auto root = live_root("sbp_int");
+  const std::string good = backup_aged(root, 300, 0, "launch", 10);
+  const stdfs::path B = backups_dir(root);
+  put_version(root, 301);   // the live save is a different one: a restore of a damaged copy must leave it alone
+  const uint64_t live_gen = cur_gen(root / kUid);
+  std::string why;
+  CHECK(sb::inspect(u8(B / good), false, &why));
+  CHECK(sb::inspect(u8(B / good), true, &why));
+  CHECK(stdfs::exists(B / good / "BACKUP.manifest"));
+  int n = 0;
+  auto variant = [&](const char* what, const std::function<void(const stdfs::path&)>& damage, bool shallow_bad, const char* expect_in_why) {
+    char nm[48]; std::snprintf(nm, sizeof nm, "2026%02d01-120000-launch", 2 + n++);
+    stdfs::copy(B / good, B / nm, stdfs::copy_options::recursive);
+    damage(B / nm);
+    std::string w;
+    const bool shallow_ok = sb::inspect(u8(B / nm), false, &w);
+    const bool deep_ok = sb::inspect(u8(B / nm), true, &w);
+    if (shallow_bad) { CHECK(!shallow_ok); } else { CHECK(shallow_ok); }
+    CHECK(!deep_ok);
+    if (shallow_bad) { CHECK(has(w, expect_in_why)); if (!has(w, expect_in_why)) std::printf("    [%s] problem was: %s\n", what, w.c_str()); }
+    for (const auto& e : sb::list(u8(root))) if (e.folder == nm) CHECK(e.valid == shallow_ok);
+    sp::Report r; std::string err;
+    CHECK(!sb::restore(u8(root), nm, &r, &err));
+    CHECK(has(err, "damaged") || has(err, "no save"));
+    CHECK_EQ(cur_gen(root / kUid), live_gen);   // a refused restore changed nothing, and took no safety copy
+    return std::string(nm);
+  };
+  variant("truncated save file", [](const stdfs::path& b) { stdfs::resize_file(gen_file(b), stdfs::file_size(gen_file(b)) - 1); }, true, "bytes");
+  variant("missing save file", [](const stdfs::path& b) { stdfs::remove(gen_file(b, 3)); }, true, "missing");
+  variant("CURRENT overwritten", [](const stdfs::path& b) { const std::string x(stdfs::file_size(b / kUid / "CURRENT"), 'x'); std::ofstream(b / kUid / "CURRENT", std::ios::trunc) << x; }, true, "changed");
+  variant("CURRENT emptied", [](const stdfs::path& b) { std::ofstream(b / kUid / "CURRENT", std::ios::trunc); }, true, "bytes");
+  variant("generation marker removed", [](const stdfs::path& b) { stdfs::remove(sg::gen_ok(b / kUid, cur_gen(b / kUid))); }, true, "no loadable save");
+  variant("another generation published", [](const stdfs::path& b) {
+    const stdfs::path uid = b / kUid;
+    const uint64_t g = cur_gen(uid);
+    stdfs::copy(sg::gen_dir(uid, g), sg::gen_dir(uid, 99), stdfs::copy_options::recursive);
+    std::ofstream(sg::gen_ok(uid, 99)) << "ok\n";
+    std::ofstream(uid / "CURRENT", std::ios::trunc) << sg::pointer_text(99);
+  }, true, "");
+  variant("file added", [](const stdfs::path& b) { put(b / kUid / "gens" / "stray.bin", "x"); }, true, "added");
+  variant("manifest cut short", [](const stdfs::path& b) { stdfs::resize_file(b / "BACKUP.manifest", stdfs::file_size(b / "BACKUP.manifest") - 4); }, true, "manifest");
+  // valid markers, same sizes, different bytes: only a read finds it, and restore does read before it touches anything
+  variant("one byte changed in a large file", [](const stdfs::path& b) { flip_byte(gen_file(b, 1)); }, false, "");
+  variant("one byte changed in a small file", [](const stdfs::path& b) { flip_byte(gen_file(b, 2)); }, true, "changed");
+  // made before manifests existed: judged by the importer's rules
+  {
+    const char* nm = "20261201-120000-launch";
+    stdfs::copy(B / good, B / nm, stdfs::copy_options::recursive);
+    stdfs::remove(B / nm / "BACKUP.manifest");
+    std::string w;
+    CHECK(sb::inspect(u8(B / nm), true, &w));
+    stdfs::resize_file(gen_file(B / nm, 1), 5);
+    CHECK(!sb::inspect(u8(B / nm), false, &w));
+    CHECK(has(w, "bytes"));
+    const char* nm2 = "20261202-120000-launch";
+    stdfs::copy(B / good, B / nm2, stdfs::copy_options::recursive);
+    stdfs::remove(B / nm2 / "BACKUP.manifest");
+    stdfs::remove(gen_file(B / nm2, 4));
+    CHECK(!sb::inspect(u8(B / nm2), false, &w));
+    CHECK(has(w, "missing"));
+  }
+  // the pristine one still restores
+  sp::Report r; std::string err;
+  CHECK(sb::restore(u8(root), good, &r, &err));
+}
+
+inline void test_damaged_newer_backup_does_not_displace_good_ones() {
+  Small sm;
+  auto root = live_root("sbp_ret");
+  const std::string a = backup_aged(root, 310, 0, "launch", 2);
+  const std::string b = backup_aged(root, 311, 1, "launch", 2);
+  const std::string c = backup_aged(root, 312, 2, "launch", 2);   // pruning kept the newest two: b, c
+  const stdfs::path B = backups_dir(root);
+  CHECK(!stdfs::exists(B / a) && stdfs::exists(B / b) && stdfs::exists(B / c));
+  stdfs::resize_file(gen_file(B / c), stdfs::file_size(gen_file(B / c)) - 1);   // the newest copy is cut short
+  for (const auto& e : sb::list(u8(root))) CHECK(e.valid == (e.folder != c));
+  put_version(root, 313);
+  std::string made, err;
+  CHECK(sb::make(u8(root), "launch", &made, &err, 2));
+  CHECK(!made.empty());
+  made = age(root, made, 5, "launch");
+  // valid, newest first: made, b. The damaged c is not one of the two kept and is not deleted; the older good b was not displaced by it.
+  CHECK(stdfs::exists(B / made) && stdfs::exists(B / b) && stdfs::exists(B / c));
+  CHECK_EQ(count_kind(root, "launch", true), 2);
+  put_version(root, 314);
+  CHECK(sb::make(u8(root), "launch", &made, &err, 2));
+  CHECK(!made.empty());
+  const std::string m2 = made;
+  CHECK(stdfs::exists(B / m2));
+  CHECK(!stdfs::exists(B / b));                // now the third valid one goes, oldest first
+  CHECK(stdfs::exists(B / c));                 // and the damaged folder is still the user's to look at
+}
+
+inline void test_photos_hd_counts_toward_the_space_estimate() {
+  Small sm;
+  auto root = live_root("sbp_photo");
+  put_version(root, 320);
+  const uint64_t base = sb::estimate_backup_bytes(u8(root));
+  put(root / "photos_hd" / "p1.png", std::string(3u << 20, 'p'));
+  put(root / "photos_hd" / "sub" / "p2.png", std::string(1u << 20, 'q'));
+  CHECK_EQ(sb::estimate_backup_bytes(u8(root)), base + (4u << 20));
+  // and it decides the guard: room for the save alone, not for the photos too
+  HooksGuard g;
+  sb::TestHooks h; h.free_space = &fake_free;
+  sb::set_test_hooks(h);
+  g_free_known = true;
+  g_free = base + (16u << 20) + (1u << 20);   // enough for the save and its margin, short of the 4 MB of photos
+  std::string made, err;
+  CHECK(!sb::make(u8(root), "launch", &made, &err, 3));
+  CHECK(has(err, "not enough free space"));
+  g_free = base + (4u << 20) + (16u << 20) + (1u << 20);
+  CHECK(sb::make(u8(root), "launch", &made, &err, 3));
+  CHECK(stdfs::exists(backups_dir(root) / made / "photos_hd" / "sub" / "p2.png"));   // copied, and listed in the manifest
+  std::string why;
+  CHECK(sb::inspect(u8(backups_dir(root) / made), true, &why));
+  flip_byte(backups_dir(root) / made / "photos_hd" / "p1.png");
+  CHECK(!sb::inspect(u8(backups_dir(root) / made), true, &why));
 }
 
 }  // namespace sbp_test

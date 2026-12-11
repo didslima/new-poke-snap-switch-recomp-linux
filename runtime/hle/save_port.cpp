@@ -43,6 +43,23 @@ static std::string lower(std::string s) { for (char& c : s) c = (char)std::tolow
 static const std::vector<FileSpec>* g_test_table = nullptr;
 void set_expected_files_for_test(const std::vector<FileSpec>* v) { g_test_table = v; }
 
+bool check_generation_files(const std::string& dir, std::string* why) {
+  int cur = 0, old = 0;
+  for (const FileSpec& f : expected_files()) {
+    std::error_code ec;
+    const fs::path p = fs::u8path(dir) / f.name;
+    if (!fs::is_regular_file(p, ec) || ec) { if (why) *why = std::string(f.name) + " is missing"; return false; }
+    const uint64_t sz = (uint64_t)fs::file_size(p, ec);
+    if (ec) { if (why) *why = std::string(f.name) + " cannot be read"; return false; }
+    const bool c = sz == f.size, o = sz == f.old_size;
+    if (!c && !o) { if (why) *why = std::string(f.name) + " is " + std::to_string(sz) + " bytes (expected " + std::to_string(f.size) + (f.old_size != f.size ? " or " + std::to_string(f.old_size) : std::string()) + ")"; return false; }
+    if (c && !o) ++cur;
+    if (o && !c) ++old;
+  }
+  if (cur && old) { if (why) *why = "its files mix the sizes of two save layouts"; return false; }
+  return true;
+}
+
 const std::vector<FileSpec>& expected_files() {
   if (g_test_table) return *g_test_table;
   static const std::vector<FileSpec> v = {
