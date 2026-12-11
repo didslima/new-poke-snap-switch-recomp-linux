@@ -320,6 +320,12 @@ if(UNIX AND NOT APPLE)
   target_include_directories(snap_cli_flags_linux_test PRIVATE host)
   add_test(NAME cli_flags_linux COMMAND snap_cli_flags_linux_test)
 
+  # A command-line flag beats the saved setting, for one run, and is never written back.
+  snap_os_test(snap_cli_precedence_linux_test tests/platform/cli_precedence_linux_test.cpp ${SNAP_LINUX_HLE_CORE_SOURCES} runtime/os/perf.cpp runtime/os/linux/os_host_posix.cpp)
+  target_include_directories(snap_cli_precedence_linux_test PRIVATE host)
+  target_compile_options(snap_cli_precedence_linux_test PRIVATE -w)
+  add_test(NAME cli_precedence_linux COMMAND snap_cli_precedence_linux_test)
+
   snap_os_test(snap_uipace_linux_test tests/mods/uipace_test.cpp)
   target_include_directories(snap_uipace_linux_test PRIVATE host)
   add_test(NAME uipace_linux COMMAND snap_uipace_linux_test)
@@ -476,6 +482,13 @@ if(UNIX AND NOT APPLE)
   target_compile_options(snap_window_sdl3_linux_test PRIVATE -Wall -Wextra)
   target_link_libraries(snap_window_sdl3_linux_test PRIVATE snap_nvn_renderer_linux)
   add_test(NAME window_sdl3_linux COMMAND snap_window_sdl3_linux_test)
+
+  # These two run a real Host::Init, which reads and writes the default data and cache folders (settings.cfg, the pipeline/shader cache). Point them at
+  # a folder inside the build tree so running the suite never changes a developer's real settings or caches (it used to rewrite
+  # ~/.local/share/SnapRecomp/settings.cfg and ~/.cache/SnapRecomp/shadercache). The Vulkan loader still finds the system ICDs.
+  set(SNAP_TEST_HOME "${CMAKE_BINARY_DIR}/test_home_nvn")
+  set_tests_properties(nvn_renderer_linux window_sdl3_linux PROPERTIES ENVIRONMENT
+    "XDG_DATA_HOME=${SNAP_TEST_HOME}/data;XDG_CONFIG_HOME=${SNAP_TEST_HOME}/config;XDG_CACHE_HOME=${SNAP_TEST_HOME}/cache;NVN_CACHE_DIR=${SNAP_TEST_HOME}/cache/nvn")
 
   add_executable(snap_window_opts_linux_test
     tests/platform/window_opts_linux_test.cpp)

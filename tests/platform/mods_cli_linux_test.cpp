@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "linux/mods_cli_linux.h"
+#include "hle/hle_config.h"
 #include "mods/mods_core.h"
 
 namespace fs = std::filesystem;
@@ -30,13 +31,16 @@ static std::string run(const std::vector<std::string>& a, int* code) {
 int main() {
   const fs::path base = fs::temp_directory_path() / ("snap_mods_cli_" + std::to_string((unsigned long long)getpid()));
   fs::remove_all(base);
+  // Never touch the real user data: the HLE config derives its data folder from XDG_DATA_HOME / HOME, so point both at the test's own folder first.
+  setenv("HOME", (base / "home").c_str(), 1);
+  setenv("XDG_DATA_HOME", (base / "home" / "data").c_str(), 1);
+  setenv("XDG_CONFIG_HOME", (base / "home" / "config").c_str(), 1);
   // 1. the folder: SNAP_MODS_DIR wins; else <data folder>/mods, a Linux path (no backslashes, not ".\SnapRecomp\mods")
   setenv("SNAP_MODS_DIR", (base / "m").c_str(), 1);
   CHECK(snap_linux::mods_root() == (base / "m").string());
   unsetenv("SNAP_MODS_DIR");
-  setenv("SNAP_DATA_DIR", (base / "data").c_str(), 1);
   const std::string def = snap_linux::mods_root();
-  CHECK(def.find('\\') == std::string::npos && def.size() > 5 && def.compare(def.size() - 5, 5, "/mods") == 0 && def[0] == '/');
+  CHECK(def == (base / "home" / "data" / "SnapRecomp" / "mods").string());   // <data folder>/mods, inside the test's own XDG folder
   setenv("SNAP_MODS_DIR", (base / "m").c_str(), 1);
 
   // 2. an empty or missing folder is not an error

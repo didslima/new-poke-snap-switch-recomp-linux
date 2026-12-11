@@ -21,6 +21,12 @@ SnapRecomp.exe --play [options]     start the game without the launcher window
 | `--profile <name>` | The profile to play, or the one `--import-save` and `--export-save` use. |
 | `--set <key>=<value>` | One setting for this start only. Repeat it for more settings. The settings file is not changed. |
 | `--data-dir <folder>` | Keeps saves, settings, mods, caches and logs in this folder. The folder is created when it is missing. |
+| `--vsync on\|adaptive\|fast\|off` | The present mode (`SNAP_VSYNC`). `fast` is MAILBOX (`mailbox` is accepted too). A mode the driver does not offer falls back to FIFO and says so in the log and under the Vsync row. |
+| `--aniso off\|2\|4\|8\|16` | Anisotropic filtering (`SNAP_ANISO`); `off` leaves the game's own filtering. |
+| `--hdr-photos on\|off` | An HDR PNG copy next to each exported photo (`SNAP_HDR_PHOTOS`, [hdr-photos.md](hdr-photos.md)); needs HDR output. |
+| `--shiny off\|on\|<n>` | Rare shiny Pokemon (`SNAP_SHINY`, `SNAP_SHINY_ODDS`): `on` is the default odds, `<n>` is 1 in n. |
+| `--crash-prompt on\|off` | The note at the next start when the last session did not close (`SNAP_CRASH_PROMPT`, [crash-resume.md](crash-resume.md)). |
+| `--backup on\|off`, `--backup-folder <folder>`, `--backup-keep <n>`, `--backup-include <list>` | The profile backups to a sync folder ([sync-backups.md](sync-backups.md)). |
 | `--help`, `-h`, `/?` | Prints the flag list and exits with code 0. |
 | `--version` | Prints the version and exits with code 0. |
 

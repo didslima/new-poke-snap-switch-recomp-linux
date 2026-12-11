@@ -14,6 +14,7 @@
 //   --set <key>=<value>           one settings key for this run only (repeatable); a name that starts with SNAP_ sets that variable
 //   --romfs <folder>              extracted RomFS folder (sets SNAP_ROMFS; overrides env and extracted/romfs-v262144 fallback)
 //   --data-dir <folder>           one folder for saves, settings, mods, caches and logs
+//   --vsync on|adaptive|fast|off  --aniso off|2|4|8|16  --hdr-photos on|off  --shiny off|on|<n>   (SNAP_VSYNC, SNAP_ANISO, SNAP_HDR_PHOTOS, SNAP_SHINY[_ODDS]; this run only)
 //   --crash-prompt on|off         the "closed unexpectedly" notice and the session marker behind it (SNAP_CRASH_PROMPT); this run only
 //   --backup on|off  --backup-folder <folder>  --backup-keep <n>  --backup-include <saves,settings,photos>
 //                                 the profile backups to a sync folder (docs/sync-backups.md): after the game closes, and with --backups now; this run only
@@ -113,6 +114,27 @@ inline Parsed parse(const std::vector<std::string>& args) {
       if (!value(i, &v)) break;
       if (!is_number(v)) { p.error = a + " needs a whole number of frames per second (0 = no extra limit), got \"" + v + "\""; break; }
       p.env.push_back({"SNAP_WINDOW_FRAME_CAP", v});
+    } else if (a == "--hdr-photos") {   // HDR copies of exported photos (docs/hdr-photos.md); needs HDR output
+      if (!value(i, &v)) break;
+      const std::string b = on_off(v);
+      if (b.empty()) { p.error = a + " needs on or off, got \"" + v + "\""; break; }
+      p.env.push_back({"SNAP_HDR_PHOTOS", b});
+    } else if (a == "--shiny") {   // rare shiny Pokemon (runtime/nvn/nvn_shiny.cpp): off, on (the default odds) or 1 in <n>; --shiny 1 forces every Pokemon (test)
+      if (!value(i, &v)) break;
+      if (v == "off" || v == "0" || v == "no") p.env.push_back({"SNAP_SHINY", "0"});
+      else if (v == "on" || v == "yes") p.env.push_back({"SNAP_SHINY", "1"});
+      else if (is_number(v) && std::atol(v.c_str()) >= 1) { p.env.push_back({"SNAP_SHINY", "1"}); p.env.push_back({"SNAP_SHINY_ODDS", v}); }
+      else { p.error = a + " needs off, on or a whole number n for 1 in n, got \"" + v + "\""; break; }
+    } else if (a == "--vsync") {
+      if (!value(i, &v)) break;
+      if (v == "mailbox") v = "fast";
+      if (v != "on" && v != "adaptive" && v != "fast" && v != "off") { p.error = a + " needs on, adaptive, fast or off, got \"" + v + "\""; break; }
+      p.env.push_back({"SNAP_VSYNC", v});
+    } else if (a == "--aniso") {
+      if (!value(i, &v)) break;
+      if (v == "off") v = "0";
+      if (v != "0" && v != "1" && v != "2" && v != "4" && v != "8" && v != "16") { p.error = a + " needs off, 2, 4, 8 or 16, got \"" + v + "\""; break; }
+      p.env.push_back({"SNAP_ANISO", v});
     } else if (a == "--backup") {
       if (!value(i, &v)) break;
       const std::string b = on_off(v);
@@ -220,6 +242,10 @@ inline const char* help_text() {
          "  --set <key>=<value>          one setting for this start only, repeatable (keys: docs/command-line.md);\n"
          "                               a name that starts with SNAP_ sets that environment variable\n"
          "  --data-dir <folder>          keep saves, settings, mods, caches and logs in this folder\n"
+         "  --vsync on|adaptive|fast|off  swapchain present mode (fast = mailbox); a mode the driver lacks falls back and is logged\n"
+         "  --aniso off|2|4|8|16          anisotropic filtering (off = the game's own)\n"
+         "  --hdr-photos on|off           also write an HDR PNG copy of each exported photo (needs HDR output)\n"
+         "  --shiny off|on|<n>            rare shiny Pokemon: on = the default odds, <n> = 1 in n\n"
          "  --crash-prompt on|off        tell me at the next start when the last session did not close (default on)\n"
          "  --backup on|off              copy the profile to the backup folder when the game closes\n"
          "  --backup-folder <folder>     where the backup zips go (a Syncthing, Nextcloud or Dropbox folder, for example)\n"

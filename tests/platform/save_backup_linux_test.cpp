@@ -172,7 +172,6 @@ inline void test_backups_command() {
   stdfs::create_directories(base / "cfg");
   setenv("SNAP_PROFILES_DIR", u8(base / "profiles").c_str(), 1);
   setenv("SNAP_CONFIG_DIR", u8(base / "cfg").c_str(), 1);
-  setenv("SNAP_DATA_DIR", u8(base / "data").c_str(), 1);
   unsetenv("SNAP_SAVE_DIR"); unsetenv("SNAP_SYNC_BACKUP_FOLDER"); unsetenv("SNAP_SYNC_BACKUP"); unsetenv("SNAP_PROFILE"); unsetenv("SNAP_SYNC_BACKUP_KEEP"); unsetenv("SNAP_SYNC_BACKUP_INCLUDE");
   std::vector<std::string> o;
   CHECK_EQ(cli({"bogus"}, &o), 2);
@@ -229,7 +228,7 @@ inline void test_backups_command() {
   o.clear();
   CHECK_EQ(cli({"verify", "1"}, &o), 1);
   CHECK(has(joined(o), "did not verify"));
-  unsetenv("SNAP_SYNC_BACKUP_FOLDER"); unsetenv("SNAP_SYNC_BACKUP"); unsetenv("SNAP_PROFILES_DIR"); unsetenv("SNAP_CONFIG_DIR"); unsetenv("SNAP_DATA_DIR");
+  unsetenv("SNAP_SYNC_BACKUP_FOLDER"); unsetenv("SNAP_SYNC_BACKUP"); unsetenv("SNAP_PROFILES_DIR"); unsetenv("SNAP_CONFIG_DIR");
 }
 
 inline void test_spawn_after_exit() {
@@ -355,7 +354,6 @@ inline void test_restore_backup_command() {
   Small sm;
   const stdfs::path base = fresh("lx9_base");
   setenv("SNAP_PROFILES_DIR", u8(base / "profiles").c_str(), 1);
-  setenv("SNAP_DATA_DIR", u8(base / "data").c_str(), 1);
   unsetenv("SNAP_SAVE_DIR"); unsetenv("SNAP_PROFILE"); unsetenv("SNAP_SAVE_BACKUP_KEEP");
   std::vector<std::string> o;
   auto run = [&](const std::vector<std::string>& a) { o.clear(); return snap_linux::run_restore_backup_command(a, [&](const std::string& l) { o.push_back(l); }); };
@@ -388,7 +386,7 @@ inline void test_restore_backup_command() {
   CHECK(has(joined(o), "was restored"));
   CHECK(!hle::savebackup::save_flagged(root, nullptr));
   CHECK(same_save(src, sg::gen_dir(uid, sb_test::cur_gen(uid))));    // the backup's content is what is current now
-  unsetenv("SNAP_PROFILES_DIR"); unsetenv("SNAP_DATA_DIR");
+  unsetenv("SNAP_PROFILES_DIR");
 }
 }  // namespace lx_test
 
@@ -397,6 +395,12 @@ int main() {
   std::error_code ec;
   stdfs::remove_all(g_tmp, ec);
   stdfs::create_directories(g_tmp, ec);
+  // Never touch the real user data: the HLE config derives its data folder from XDG_DATA_HOME / HOME, so point both at the test's own folder first.
+  setenv("HOME", (g_tmp / "home").c_str(), 1);
+  setenv("XDG_DATA_HOME", (g_tmp / "home" / "data").c_str(), 1);
+  setenv("XDG_CONFIG_HOME", (g_tmp / "home" / "config").c_str(), 1);
+  hle::load_config("");
+  if (hle::config().data_root.compare(0, g_tmp.string().size(), g_tmp.string()) != 0) { std::printf("refusing to run: the data folder %s is not under %s\n", hle::config().data_root.c_str(), g_tmp.c_str()); return 2; }
   struct T { const char* name; void (*fn)(); };
   const T tests[] = {
       {"saveport.folder", sp_test::test_folder},
