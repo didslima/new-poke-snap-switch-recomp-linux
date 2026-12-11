@@ -10,11 +10,11 @@ For a profile, the save is `<profiles>\<id>\save` and the backups are `<profiles
 
 | Reason | Made | Kept |
 | --- | --- | --- |
-| `launch` | each time the game starts | the newest 10 |
+| `launch` | each time the game starts | the newest 3 on Linux, 10 on Windows (see "Disk use") |
 | `import` | before a save import (launcher or command line) | the newest 10, counted apart from `launch` |
 | `restore` | before a restore | the newest 10, counted with `import` |
 
-Counting the safety copies apart means ten starts never push out the copy taken before an import. A start is skipped when the
+Counting the safety copies apart means a run of starts never pushes out the copy taken before an import. A start is skipped when the
 newest backup already holds the same save generations, so launching a game you did not play does not add a copy.
 
 A backup holds one consistent generation per user (the same copy the profile and export code make), so it is itself a valid
@@ -56,7 +56,19 @@ start where it changed** (default 3 kept on Linux; `save_backup_keep = 0` or `SN
   attempt; a restore publishes a new generation in one step and takes a restore backup first). The log says so and names the file; delete it, or press Cancel in
   F1 > Saves, to drop a request that can never work (for example, its backup folder was deleted). The Windows build keeps upstream's single try: it removes the
   request before the attempt.
-- Everything written (the backup, an import, a restore) is fsynced before it is reported as done.
+- **A request older than 24 hours is not applied by itself.** A kept request could otherwise put an old backup over days of progress made since. The request
+  records when it was made (`queued <unix seconds>` under the backup's name; a file from an older version has none and its modification time stands in). When a
+  start finds one older than 24 hours it applies nothing and deletes nothing (the request, the backup it names, the save and every safety backup stay as they are)
+  and the log says what to do: `--restore-backup pending` shows it, `--restore-backup pending confirm` stamps it again so the **next** start applies it (your
+  current save is backed up first), `--restore-backup pending cancel` drops it. 24 hours is long enough to quit for the night after queueing and short enough
+  that a request forgotten for a weekend is not applied unasked. A clock set backwards, or a damaged stamp, counts as new, never as old. Windows has no age rule
+  because it never keeps a request.
+- **Durability.** An import and a restore are flushed to disk (`fsync` of every file and the pointer, `save_port.cpp`) before they are reported done. A
+  **backup is not**: its files are copied and the stream is flushed (the bytes are handed to the operating system), but no `fsync` is made, so after a power
+  loss or a crash of the whole machine, as opposed to a crash of the game, a backup that was being made, or made a moment before, may be incomplete although
+  its folder exists. What protects you is the check, not the sync: the next time backups are listed, a backup whose files are shorter than recorded or missing is
+  marked damaged and never used (see "What counts as a good backup"), and a restore first reads every byte. A backup made long before the crash is on disk like
+  any other file. If you need a backup that survives a power cut, copy the backup folder yourself and `sync`.
 - Save paths are the ones the Linux build already used (`$XDG_DATA_HOME/SnapRecomp` unless `--data-dir` / `SNAP_SAVE_ROOT` say otherwise).
   The profile folders above are `profiles/<id>/save` and `profiles/<id>/backup` under it.
 - Finding an emulator's save to import (Ryujinx, yuzu) is not done on Linux: pass the folder or zip yourself.
@@ -74,16 +86,60 @@ is why the Linux default is **3** launch backups (Windows keeps its 10).
 - **Safety backups** (`<time>-import`, `<time>-restore`): taken before an import or a restore replaces the save. The newest **10** are kept (or `save_backup_keep`,
   if that is more), whatever the launch default is, and a launch backup never removes one. They are rare, so they cost little, and they are the copy you go back to
   if the restore was a mistake.
-- Only a backup that holds a loadable save counts and is ever deleted. A folder in the backup folder that holds none (cut short, or damaged from outside) is
-  listed as damaged, is never counted toward the limit, is never deleted by the game, and cannot be restored: delete it yourself when you have looked at it.
-  `--restore-backup latest` picks the newest loadable one.
-- A new backup is built as `<time>-<kind>.tmp`, checked against the save (every user folder is there, every copied generation has the size of its source), and only
-  then renamed and counted. The older backups that fall outside the limit are removed **after** that, never before. A copy that fails the check is thrown away.
-  Unfinished `.tmp` copies older than an hour (a killed start) are removed at the next backup.
+- Only a backup that is intact (below) counts toward the limit and is ever deleted. A folder in the backup folder that is not (cut short, damaged, changed from
+  outside) is listed as damaged with the reason, is never counted, is never deleted by the game, and cannot be restored: delete it yourself when you have looked at
+  it. `--restore-backup latest` picks the newest backup that passes a full check, so a newer damaged copy never displaces an older good one.
+- A new backup is built in a folder of its own, `<time>-<kind>.<token>.tmp`, where the token is random and different for every copy (two starts at once cannot share
+  one), checked against the save (every user folder is there; each copied generation has the same files with the same sizes as its source), sealed with its manifest,
+  checked again, and only then renamed into place and counted. The older backups that fall outside the limit are removed **after** that, never before. A copy
+  that fails any check, or fails to write, is thrown away.
+- **Leftover copies.** A start killed in the middle leaves its `.tmp` folder. At the next backup only folders whose whole name is that format, that are real
+  folders (never a link), and in which nothing has been written for an hour are removed; a copy that is merely slow keeps writing and is left alone. Any other
+  folder or file in the backup folder, including one you named `something.tmp`, is never touched.
 - **Free space:** before copying, the start estimates the size (the generations to copy plus `photos_hd`) and asks the file system for the free space of the backup
   folder. If it is less than the estimate plus a margin (the larger of 10% and 16 MB) no copy is started, the log says how much is needed and how much is free,
   and the game starts anyway with its save untouched. Nothing is ever deleted to make room: the limit above is the only thing that removes backups. If the file
   system cannot report its free space, the copy goes ahead; a disk that fills up during the copy fails it, and the half copy is removed.
 - A backup that fails for any reason (space, permissions, a failed check) is one log line (`save backup: FAILED ... (the game starts anyway; the save was not changed)`);
   the live save is only ever read. There is no on-screen message yet, so check the log if backups matter to you.
-- While a new backup is made the old ones still exist, so the peak is one more copy than the limit (4 launch copies with the default).
+- **Peak use.** Normally a new backup is complete before an old one is removed, so the most you ever hold is the limit plus one copy (4 launch backups with the
+  default). That is the normal case, not a guarantee: starts that run at the same time each build their own copy (and each checks the free space for itself, without
+  counting the others'), so N simultaneous starts can briefly hold N extra copies; a copy abandoned by a kill stays up to an hour (see above) and counts as one
+  more. When they finish, each start prunes down to the limit.
+
+### What counts as a good backup
+
+Every backup made by this version has `BACKUP.manifest`: every file with its size and a checksum, and the generation each user folder committed. A backup is
+**intact** when its files are exactly the listed ones with the listed sizes, the generation markers still name the listed generations, and the small metadata files
+(`CURRENT`, the `.ok` markers, saves up to 4 KB) still match their checksums. That is the quick check used for the list, for the limit and when a backup is made.
+A **deep** check also reads every file and compares its checksum; restore does that before it touches anything, and `--restore-backup latest` uses it to choose.
+A backup without a manifest (made by an earlier version) is judged by the importer's own rules: all 15 save files present with the sizes of the current or the
+older save layout, not mixed.
+
+What this catches: a truncated or missing file, a changed marker or pointer, a file added or removed, and (deep) a byte that changed. What it cannot tell you
+is whether the game would **load** the data; that needs the game, and nothing here loads it. The checksum is for accidents (a torn write, bit rot), not tampering.
+
+### Upgrading from 10 launch backups to 3
+
+Before this version the Linux default was 10. If you already have more than 3 launch backups, the first start where the save changed makes its new backup and
+then removes the oldest intact launch backups until 3 remain: with 10 existing, the 8 oldest are removed (the 3 kept are the new one and the 2 newest before it),
+which frees about 8 times the size of one backup. Nothing is removed at a start that finds nothing new to copy. The `import` and `restore` backups are counted
+apart and are not touched by launches. To keep more, set `save_backup_keep` (in `hle.json` / `config.json`) or `SNAP_SAVE_BACKUP_KEEP`; a value you already set
+stays as you set it, so an explicit `save_backup_keep: 10` in an old config keeps 10. Disk use is about (launch backups kept + 1) times the size of the current
+save generation (plus `photos_hd`), plus up to 10 safety backups of the same size.
+
+### Which of this applies on Windows
+
+These changes are in shared code (`runtime/hle/save_backup.cpp`) and apply on every platform, on purpose: the checks only reject bad data or avoid starting a copy
+that cannot fit. Windows differs from before in the ways below. It has **not** been built or run for this change (there is no Windows build available here).
+
+| Change | Linux | Windows |
+| --- | --- | --- |
+| launch backups kept by default | 3 | 10 (unchanged) |
+| new backup checked, sealed with a manifest, checked again before it is used | yes | yes (new) |
+| free-space check before copying | yes | yes (new) |
+| import/restore backups kept | at least 10 | at least 10 (was `save_backup_keep`, so different only if you set it below 10) |
+| a damaged backup is not counted, not deleted, not restorable | yes | yes (new; the Windows menus still list it, and picking it is refused with the reason) |
+| temporary folders: strict names, unique per copy, stale cleanup | yes | yes (new) |
+| a failed or interrupted restore keeps its request; age rule; `--restore-backup pending` | yes | **no**: upstream's single try |
+| `--mods` edits `mods.json` as a text edit and refuses what it cannot keep | yes | yes (shared code) |
