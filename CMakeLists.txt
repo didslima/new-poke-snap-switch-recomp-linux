@@ -326,6 +326,11 @@ if(UNIX AND NOT APPLE)
   target_compile_options(snap_cli_precedence_linux_test PRIVATE -w)
   add_test(NAME cli_precedence_linux COMMAND snap_cli_precedence_linux_test)
 
+  # Settings files written by older builds or by upstream v1.5.0 (which retired 61 keys this build keeps) must load without loss.
+  snap_os_test(snap_config_compat_linux_test tests/platform/config_compat_linux_test.cpp ${SNAP_LINUX_HLE_CORE_SOURCES} runtime/os/perf.cpp runtime/os/linux/os_host_posix.cpp)
+  target_compile_options(snap_config_compat_linux_test PRIVATE -w)
+  add_test(NAME config_compat_linux COMMAND snap_config_compat_linux_test)
+
   snap_os_test(snap_uipace_linux_test tests/mods/uipace_test.cpp)
   target_include_directories(snap_uipace_linux_test PRIVATE host)
   add_test(NAME uipace_linux COMMAND snap_uipace_linux_test)

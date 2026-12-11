@@ -56,6 +56,7 @@ Checked on 2026-11-18 in the `snap-recomp-linux` distrobox (Fedora 43 container 
   - **Frame rate limit (`frame_cap`):** `SNAP_WINDOW_FRAME_CAP` / `window.json` `"frame_cap"` (F1 **Frame rate limit**) clamps `g_paceHz` whenever `frame_cap > 0 && frame_cap < SNAP_FPS` (e.g. `frame_cap: 120` caps `SNAP_FPS=240` to `120 FPS`). Set `frame_cap` to `0` (**Off**) for 144/240 FPS.
   - **Known unverified edge cases:** integer-ms timer truncation drift (`floor(delta_us/1000)` at 144/240 FPS), `SNAP_FPS_UNCAPPED` long-session behavior, and `lodanim` frame-count distant animation speed.
 - **Overlay tabs:** the saves tab, the problem-report export, window-mode options and the scripted UI test are placeholders (`runtime/ui/linux/ui_linux_stubs.cpp`).
+- **Upstream v1.5.0:** what was ported from it, and what was not, is in [linux-v1.5.0-integration.md](linux-v1.5.0-integration.md).
 - **Mods:** the photo export, shiny, NEO-ONE/film and skip mods are not installed (`host/linux/hooks_mods_stub.cpp`). Of the remaining game-inline hooks (`rt_gm_*`), `rt_gm_ui_enter`, `rt_gm_ui_event`, `rt_gm_ui_pad`, and `rt_gm_ui_pointer` are implemented by `host/mods/uipace.cpp`, while the rest are no-ops. The cheat tick is a weak no-op, so cheats do not run.
 - **Save states** are off (`os_state_off.cpp`): requests are refused and say so.
 - **Write tracking** does not exist (`write_watch_supported()` is false): the NVN layer copies whole ranges, which is correct and slower. `NVN_WB_WATCH` is unavailable.
