@@ -18,6 +18,8 @@
 #include <cstring>
 #include <deque>
 #include <mutex>
+#include <new>
+#include <exception>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -83,6 +85,13 @@ uint32_t crc32(const uint8_t *p, size_t n) {
     return ~c;
 }
 
+// Test only: SNAP_PHOTO_TEST_OOM=copy|write makes the pixel copy (game thread) or the PNG write (worker) throw std::bad_alloc, so the tests can prove an
+// out-of-memory photo is skipped without closing the game. Read per photo; unset in normal runs.
+bool test_oom(const char *where) {
+    const char *e = getenv("SNAP_PHOTO_TEST_OOM");
+    return e && !strcmp(e, where);
+}
+
 void worker() {
     snap_photoexport::host::worker_thread_init();
     State &s = st();
@@ -95,14 +104,25 @@ void worker() {
             s.q.pop_front();
             s.busy = true;
         }
-        std::string png = snap_photoexport::host::join_path(s.dir, j.base + ".png");
-        bool ok = snap_photoexport::host::write_png(png, j.w, j.h, j.bgra.data(), j.bgra.size());
-        if (ok) {
-            char js[512];
-            snprintf(js, sizeof js, "{\"png\": \"%s.png\", \"width\": %d, \"height\": %d, \"jpeg_bytes\": %u, \"jpeg_crc32\": \"%08x\", \"pixel_format\": %d, \"source\": \"nn::image::JpegEncoder\"}\n",
-                     j.base.c_str(), j.w, j.h, j.jpg_size, j.jpg_crc, j.fmt);
-            FILE *fp = fopen(snap_photoexport::host::join_path(s.dir, j.base + ".json").c_str(), "wb");
-            if (fp) { fputs(js, fp); fclose(fp); }
+        std::string png;
+        bool ok = false;
+        try {   // a job that cannot get memory (or fails another way) loses only that PNG; the thread keeps running and the exit drain still completes
+            png = snap_photoexport::host::join_path(s.dir, j.base + ".png");
+            if (test_oom("write")) throw std::bad_alloc();
+            ok = snap_photoexport::host::write_png(png, j.w, j.h, j.bgra.data(), j.bgra.size());
+            if (ok) {
+                char js[512];
+                snprintf(js, sizeof js, "{\"png\": \"%s.png\", \"width\": %d, \"height\": %d, \"jpeg_bytes\": %u, \"jpeg_crc32\": \"%08x\", \"pixel_format\": %d, \"source\": \"nn::image::JpegEncoder\"}\n",
+                         j.base.c_str(), j.w, j.h, j.jpg_size, j.jpg_crc, j.fmt);
+                FILE *fp = fopen(snap_photoexport::host::join_path(s.dir, j.base + ".json").c_str(), "wb");
+                if (fp) { fputs(js, fp); fclose(fp); }
+            }
+        } catch (const std::bad_alloc &) {
+            ok = false;
+            fprintf(stderr, "[photo-export] out of memory writing %s; photo skipped\n", png.c_str());
+        } catch (const std::exception &e) {
+            ok = false;
+            fprintf(stderr, "[photo-export] writing %s failed (%s); photo skipped\n", png.c_str(), e.what());
         }
         fprintf(stderr, "[photo-export] %s %s (%dx%d)\n", ok ? "wrote" : "FAILED", png.c_str(), j.w, j.h);
         { std::lock_guard<std::mutex> lk(s.mu); s.busy = false; }
@@ -198,34 +218,40 @@ void h_encode(Cpu *c) {
     if (p.fmt != 14) { fprintf(stderr, "[photo-export] pixel format %d not handled, photo skipped\n", p.fmt); return; }
     size_t stride = (size_t)p.w * bpp;
     if (p.align > 1) stride = (stride + p.align - 1) / p.align * p.align;
-    Job j;
-    j.w = p.w; j.h = p.h; j.fmt = p.fmt; j.align = p.align;
-    j.bgra.resize((size_t)p.w * p.h * 4);
-    const uint8_t *src = (const uint8_t *)p.data;
-    for (int y = 0; y < p.h; y++) {
-        const uint8_t *sr = src + y * stride;
-        uint8_t *d = &j.bgra[(size_t)y * p.w * 4];
-        for (int x = 0; x < p.w; x++) {
-            d[4 * x + 0] = sr[bpp * x + 2];
-            d[4 * x + 1] = sr[bpp * x + 1];
-            d[4 * x + 2] = sr[bpp * x + 0];
-            d[4 * x + 3] = 255;   // photos are opaque; the game's alpha is not meaningful in a JPEG
+    try {   // this runs on the game thread inside a guest call: an exception must never leave it (the recompiled guest code is not exception safe)
+        Job j;
+        j.w = p.w; j.h = p.h; j.fmt = p.fmt; j.align = p.align;
+        if (test_oom("copy")) throw std::bad_alloc();
+        j.bgra.resize((size_t)p.w * p.h * 4);
+        const uint8_t *src = (const uint8_t *)p.data;
+        for (int y = 0; y < p.h; y++) {
+            const uint8_t *sr = src + y * stride;
+            uint8_t *d = &j.bgra[(size_t)y * p.w * 4];
+            for (int x = 0; x < p.w; x++) {
+                d[4 * x + 0] = sr[bpp * x + 2];
+                d[4 * x + 1] = sr[bpp * x + 1];
+                d[4 * x + 2] = sr[bpp * x + 0];
+                d[4 * x + 3] = 255;   // photos are opaque; the game's alpha is not meaningful in a JPEG
+            }
         }
+        j.jpg_size = (uint32_t)jsz;
+        j.jpg_crc = (out && jsz && jsz < (1u << 26)) ? crc32((const uint8_t *)out, (size_t)jsz) : 0;
+        if (j.jpg_crc) {   // the game encodes some photos twice; write each distinct JPEG once per session
+            std::lock_guard<std::mutex> lk(s.mu);
+            if (!s.seen.insert(j.jpg_crc).second) return;
+        }
+        const snap_photoexport::host::LocalTime t = snap_photoexport::host::local_time();
+        char nm[96];
+        long n;
+        { std::lock_guard<std::mutex> lk(s.mu); n = ++s.count; }
+        snprintf(nm, sizeof nm, "photo_%04d%02d%02d_%02d%02d%02d_%03ld", t.year, t.month, t.day, t.hour, t.minute, t.second, n);
+        j.base = nm;
+        ensure_started();
+        { std::lock_guard<std::mutex> lk(s.mu); s.q.push_back(std::move(j)); }
+    } catch (const std::bad_alloc &) {
+        fprintf(stderr, "[photo-export] out of memory copying a %dx%d photo; photo skipped\n", p.w, p.h);
+        return;
     }
-    j.jpg_size = (uint32_t)jsz;
-    j.jpg_crc = (out && jsz && jsz < (1u << 26)) ? crc32((const uint8_t *)out, (size_t)jsz) : 0;
-    if (j.jpg_crc) {   // the game encodes some photos twice; write each distinct JPEG once per session
-        std::lock_guard<std::mutex> lk(s.mu);
-        if (!s.seen.insert(j.jpg_crc).second) return;
-    }
-    const snap_photoexport::host::LocalTime t = snap_photoexport::host::local_time();
-    char nm[96];
-    long n;
-    { std::lock_guard<std::mutex> lk(s.mu); n = ++s.count; }
-    snprintf(nm, sizeof nm, "photo_%04d%02d%02d_%02d%02d%02d_%03ld", t.year, t.month, t.day, t.hour, t.minute, t.second, n);
-    j.base = nm;
-    ensure_started();
-    { std::lock_guard<std::mutex> lk(s.mu); s.q.push_back(std::move(j)); }
     s.cv.notify_one();
 }
 
