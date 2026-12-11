@@ -20,6 +20,7 @@ struct BootOpts {
     std::string main_lib = "build/aot/main/lib/libsnap_main.a";
     std::string sdk_lib = "build/aot/sdk/lib/libsnap_sdk.a";
     std::string cmd;
+    std::vector<std::string> backups_args;   // what followed --backups
     std::string arg;
     std::string trace_file;
     std::vector<std::string> stubs;

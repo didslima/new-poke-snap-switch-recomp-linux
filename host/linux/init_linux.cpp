@@ -16,6 +16,7 @@
 #include "hle/hle_config.h"
 #include "hle/live.h"
 #include "hle/save_backup.h"
+#include "backups_linux.h"
 #include "loader.h"
 #include "nvn/nvn_host.h"
 #include "os/os.h"
@@ -142,6 +143,7 @@ void hook_present(void *, int slot, int w, int h) {
         snap_audio_log_checks();
         snap_fs_drain_for_exit(5000);
         std::fflush(nullptr);
+        if (exit_code == 0) snap_linux::spawn_backup_after_exit();   // profile backups to the sync folder (docs/sync-backups.md): a separate process, after this one is gone; a signal exit never starts one
         std::_Exit(exit_code);
     }
     window_opts_wait_if_paused(

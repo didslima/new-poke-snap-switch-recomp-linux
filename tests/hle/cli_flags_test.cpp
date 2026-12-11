@@ -112,6 +112,23 @@ int main() {
     CHECK(snap_cli::first_unknown(snap_cli::parse({"--updates"}).rest) == "--updates");   // ...and is named as unknown
     CHECK(snap_cli::parse({"--play"}).action.empty());
   }
+  {   // the profile backups: --backup* set this run's SNAP_SYNC_BACKUP* variables; --backups owns what follows it
+    auto p = snap_cli::parse({"--backup", "on", "--backup-folder", "/home/a/Sync", "--backup-keep", "7", "--backup-include", "Saves, photos"});
+    CHECK(p.error.empty() && p.rest.empty());
+    CHECK(env_of(p, "SNAP_SYNC_BACKUP") == "1" && env_of(p, "SNAP_SYNC_BACKUP_FOLDER") == "/home/a/Sync");
+    CHECK(env_of(p, "SNAP_SYNC_BACKUP_KEEP") == "7" && env_of(p, "SNAP_SYNC_BACKUP_INCLUDE") == "saves,photos");
+    CHECK(env_of(snap_cli::parse({"--backup", "off"}), "SNAP_SYNC_BACKUP") == "0");
+    CHECK(!snap_cli::parse({"--backup", "maybe"}).error.empty());
+    CHECK(!snap_cli::parse({"--backup-keep", "0"}).error.empty() && !snap_cli::parse({"--backup-keep", "101"}).error.empty() && !snap_cli::parse({"--backup-keep", "x"}).error.empty());
+    CHECK(!snap_cli::parse({"--backup-include", "saves,mods"}).error.empty() && !snap_cli::parse({"--backup-include", ""}).error.empty());
+    CHECK(!snap_cli::parse({"--backup-folder", ""}).error.empty() && !snap_cli::parse({"--backup-folder"}).error.empty());
+    auto b = snap_cli::parse({"--backup-folder", "/x", "--backups", "restore", "2", "--into-current", "--yes"});
+    CHECK(b.error.empty() && b.action == "backups" && b.action_args == V({"restore", "2", "--into-current", "--yes"}));
+    CHECK(env_of(b, "SNAP_SYNC_BACKUP_FOLDER") == "/x");
+    CHECK(snap_cli::parse({"--backups"}).action == "backups" && snap_cli::parse({"--backups"}).action_args.empty());
+    CHECK(!snap_cli::parse({"--play", "--backups", "now"}).error.empty());
+    CHECK(std::string(snap_cli::help_text()).find("--backups") != std::string::npos);
+  }
   {   // --restore-backup, --upscalers and --hdtex run without a window: what follows them is theirs, word for word
     auto p = snap_cli::parse({"--data-dir", "D:\\Snap", "--restore-backup", "latest"});
     CHECK(p.error.empty() && p.action == "restore-backup" && p.action_args == V({"latest"}) && p.data_dir == "D:\\Snap" && p.rest.empty());

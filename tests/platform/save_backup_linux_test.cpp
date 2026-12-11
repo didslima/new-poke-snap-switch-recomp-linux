@@ -25,6 +25,8 @@
 #include "hle/hle_host.h"
 #include "hle/profiles.h"
 #include "hle/save_gen.h"
+#include "hle/sync_backup.h"
+#include "linux/backups_linux.h"
 
 namespace stdfs = std::filesystem;
 extern "C" void os_get_stats(void*) {}
@@ -149,6 +151,113 @@ inline void test_queued_restore_waits_for_the_closing_game() {
   CHECK(sb_test::cur_gen(uid) > gen);                    // and the queued restore was applied
   CHECK(sb::queued_restore(u8(root)).empty());
 }
+// --backups (host/linux/backups_linux.cpp) end to end on real folders under the temp directory: now / list / verify / restore, the refusals,
+// "auto" being a no-op when backups are off, and the process that starts after the game closes.
+inline std::string joined(const std::vector<std::string>& v) { std::string r; for (auto& l : v) r += l + "\n"; return r; }
+inline int cli(const std::vector<std::string>& a, std::vector<std::string>* out = nullptr) {
+  std::vector<std::string> sink;
+  return snap_linux::run_backups_command(a, [&](const std::string& l) { (out ? *out : sink).push_back(l); });
+}
+inline size_t count_zips(const stdfs::path& d) {
+  size_t n = 0; std::error_code ec;
+  for (auto& e : stdfs::directory_iterator(d, ec)) if (e.path().extension() == ".zip") ++n;
+  return n;
+}
+inline void test_backups_command() {
+  Small sm;
+  const stdfs::path base = fresh("lx4_base"), out = base / "out";
+  stdfs::create_directories(base / "cfg");
+  setenv("SNAP_PROFILES_DIR", u8(base / "profiles").c_str(), 1);
+  setenv("SNAP_CONFIG_DIR", u8(base / "cfg").c_str(), 1);
+  setenv("SNAP_DATA_DIR", u8(base / "data").c_str(), 1);
+  unsetenv("SNAP_SAVE_DIR"); unsetenv("SNAP_SYNC_BACKUP_FOLDER"); unsetenv("SNAP_SYNC_BACKUP"); unsetenv("SNAP_PROFILE"); unsetenv("SNAP_SYNC_BACKUP_KEEP"); unsetenv("SNAP_SYNC_BACKUP_INCLUDE");
+  std::vector<std::string> o;
+  CHECK_EQ(cli({"bogus"}, &o), 2);
+  CHECK_EQ(cli({}, &o), 0);                  // no folder chosen: list says so, exit 0
+  CHECK_EQ(cli({"now"}, &o), 1);             // but a backup cannot be made
+  CHECK(has(joined(o), "No backup folder"));
+  // a save in the profile the next start uses
+  std::string label;
+  const std::string root = hle::tool_save_root("", &label);
+  CHECK(!root.empty());
+  auto src = fresh("lx4_src");
+  make_save(src, 31);
+  sp::Report r; std::string err;
+  CHECK(sp::import_save(u8(src), root, "", &r, &err));
+  setenv("SNAP_SYNC_BACKUP_FOLDER", u8(out).c_str(), 1);
+  setenv("SNAP_SYNC_BACKUP", "1", 1);
+  setenv("SNAP_SYNC_BACKUP_KEEP", "5", 1);
+  o.clear();
+  CHECK_EQ(cli({"config"}, &o), 0);          // the flags of this run become backup.json ...
+  CHECK(stdfs::exists(base / "cfg" / "backup.json") && has(joined(o), "keep 5"));
+  unsetenv("SNAP_SYNC_BACKUP_FOLDER"); unsetenv("SNAP_SYNC_BACKUP"); unsetenv("SNAP_SYNC_BACKUP_KEEP");
+  {
+    const auto saved = hle::syncbackup::read_settings(u8(base / "cfg"));   // ... and a later run with no flags reads them back
+    CHECK(saved.enabled && saved.keep == 5 && saved.folder == u8(out));
+  }
+  setenv("SNAP_SYNC_BACKUP_FOLDER", u8(out).c_str(), 1);
+  setenv("SNAP_SYNC_BACKUP", "0", 1);
+  CHECK_EQ(cli({"auto"}, &o), 0);            // backups off: auto does nothing at all
+  CHECK(!stdfs::exists(out) || count_zips(out) == 0);
+  setenv("SNAP_SYNC_BACKUP", "1", 1);
+  o.clear();
+  CHECK_EQ(cli({"now"}, &o), 0);
+  CHECK_EQ(count_zips(out), (size_t)1);
+  o.clear();
+  CHECK_EQ(cli({"list"}, &o), 0);
+  CHECK(has(joined(o), "newest first") && has(joined(o), "1  "));
+  CHECK_EQ(cli({"verify"}), 0);
+  CHECK_EQ(cli({"verify", "7"}), 1);          // no such backup
+  CHECK_EQ(cli({"verify", "x"}), 2);
+  CHECK_EQ(cli({"restore", "latest", "--into-current"}), 2);   // replacing needs --yes
+  CHECK_EQ(cli({"restore", "latest", "--what"}), 2);
+  // the restore goes into a NEW profile; the profile in use is untouched
+  size_t before = 0, after = 0;
+  { hle::profiles::Store st(u8(base / "profiles")); st.load(); before = st.list().size(); }
+  o.clear();
+  CHECK_EQ(cli({"restore", "latest"}, &o), 0);
+  { hle::profiles::Store st(u8(base / "profiles")); st.load(); after = st.list().size(); }
+  CHECK_EQ(after, before + 1);
+  CHECK(has(joined(o), "new profile"));
+  // damaged zip: verify says so and exits 1
+  stdfs::path z;
+  for (auto& e : stdfs::directory_iterator(out)) if (e.path().extension() == ".zip") z = e.path();
+  { std::string zb = get(z); CHECK(zb.size() > 400); for (size_t i = 0; i < 40; ++i) zb[zb.size() / 2 + i] ^= 0x5a; std::ofstream f(z, std::ios::binary | std::ios::trunc); f.write(zb.data(), (std::streamsize)zb.size()); }
+  o.clear();
+  CHECK_EQ(cli({"verify", "1"}, &o), 1);
+  CHECK(has(joined(o), "did not verify"));
+  unsetenv("SNAP_SYNC_BACKUP_FOLDER"); unsetenv("SNAP_SYNC_BACKUP"); unsetenv("SNAP_PROFILES_DIR"); unsetenv("SNAP_CONFIG_DIR"); unsetenv("SNAP_DATA_DIR");
+}
+
+inline void test_spawn_after_exit() {
+  const stdfs::path base = fresh("lx5_base");
+  stdfs::create_directories(base / "cfg");
+  setenv("SNAP_CONFIG_DIR", u8(base / "cfg").c_str(), 1);
+  unsetenv("SNAP_SAVE_DIR");
+  const stdfs::path fake = base / "fake_appimage.sh", marker = base / "marker.txt";
+  { std::ofstream f(fake); f << "#!/bin/sh\necho \"$@ sid=$(ps -o sid= -p $$ | tr -d ' ') pid=$$\" > '" << marker.string() << "'\n"; }
+  stdfs::permissions(fake, stdfs::perms::owner_all);
+  setenv("APPIMAGE", u8(fake).c_str(), 1);
+  setenv("SNAP_SYNC_BACKUP", "0", 1);
+  CHECK(!snap_linux::spawn_backup_after_exit());                       // off: nothing starts
+  setenv("SNAP_SYNC_BACKUP", "1", 1);
+  CHECK(!snap_linux::spawn_backup_after_exit());                       // on, but no folder chosen
+  setenv("SNAP_SYNC_BACKUP_FOLDER", u8(base / "out").c_str(), 1);
+  setenv("SNAP_SAVE_DIR", "/nonexistent-test-run", 1);
+  unsetenv("SNAP_SYNC_BACKUP");
+  setenv("SNAP_SYNC_BACKUP_FOLDER", u8(base / "out").c_str(), 1);
+  CHECK(!snap_linux::spawn_backup_after_exit());                       // a test run with its own save folder never starts one
+  unsetenv("SNAP_SAVE_DIR");
+  setenv("SNAP_SYNC_BACKUP", "1", 1);
+  CHECK(snap_linux::spawn_backup_after_exit());                        // through $APPIMAGE, as an AppImage start must
+  std::string text;
+  for (int i = 0; i < 100 && text.empty(); ++i) { std::this_thread::sleep_for(std::chrono::milliseconds(50)); text = get(marker); }
+  CHECK(has(text, "--backups auto"));
+  // detached into its own session, so it outlives the game's process group
+  const auto p = text.find("sid="), q = text.find(" pid=");
+  CHECK(p != std::string::npos && q != std::string::npos && text.substr(p + 4, q - p - 4) == text.substr(q + 5, text.find('\n') - q - 5));
+  unsetenv("APPIMAGE"); unsetenv("SNAP_SYNC_BACKUP"); unsetenv("SNAP_SYNC_BACKUP_FOLDER"); unsetenv("SNAP_CONFIG_DIR");
+}
 }  // namespace lx_test
 
 int main() {
@@ -184,6 +293,8 @@ int main() {
       {"linux.restore_refused_while_running", lx_test::test_restore_refused_while_running},
       {"linux.lock_held_by_another_process", lx_test::test_lock_held_by_another_process},
       {"linux.queued_restore_waits", lx_test::test_queued_restore_waits_for_the_closing_game},
+      {"linux.backups_command", lx_test::test_backups_command},
+      {"linux.spawn_after_exit", lx_test::test_spawn_after_exit},
   };
   int ran = 0, bad_before = 0;
   for (const auto& t : tests) {

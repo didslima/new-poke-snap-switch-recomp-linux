@@ -42,3 +42,19 @@ In the game, F1 > Saves > **Restore a backup** shows the same list for the runni
 
 Code: `runtime/hle/save_backup.{h,cpp}`. Tests: `savebackup.*` in `tests/hle/hle_tests.cpp`
 (`tests/hle/save_backup_tests.h`).
+
+## On Linux
+
+The Linux build makes the same `launch` backups and applies a queued restore, in the same place in the start: right after the profile is chosen, before
+the game opens the save (`host/linux/init_linux.cpp`). Before this was ported the Linux start made no backup at all, so **a save is now copied at every
+start where it changed** (default 10 kept; `save_backup_keep = 0` or `SNAP_SAVE_BACKUP_KEEP=0` turns it off).
+
+- The "is the game running" check is the same `flock` on `<save folder>/.snap.lock` the game takes (`hle_host_posix.cpp`). An import or restore refuses
+  while any process holds it, and the lock goes away when that process dies, so a crashed game never blocks a restore.
+- A queued restore waits up to a few seconds for a game that is still closing, then gives up and leaves the request for the next start.
+- Everything written (the backup, an import, a restore) is fsynced before it is reported as done.
+- Save paths are the ones the Linux build already used (`$XDG_DATA_HOME/SnapRecomp` unless `--data-dir` / `SNAP_SAVE_ROOT` say otherwise).
+  The profile folders above are `profiles/<id>/save` and `profiles/<id>/backup` under it.
+- Finding an emulator's save to import (Ryujinx, yuzu) is not done on Linux: pass the folder or zip yourself.
+
+Tests: `ctest -R save_backup_linux` (upstream's `savebackup.*`, `saveport.*` bodies plus the "game holds the save" cases, in this process and from another one).

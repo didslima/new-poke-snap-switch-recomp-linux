@@ -234,7 +234,7 @@ if(UNIX AND NOT APPLE)
 
   # Whole-save backups, save import/export and the zip reader. These files carry the Windows branch too (#ifdef _WIN32, which is why the
   # manifest classes them "windows"); the POSIX branches use the same flock as the game (hle_host_posix.cpp try_acquire_save_lock) and fsync.
-  set(SNAP_LINUX_SAVE_SOURCES runtime/hle/save_backup.cpp runtime/hle/save_port.cpp runtime/hle/sync_backup.cpp runtime/hle/zip_read.cpp)
+  set(SNAP_LINUX_SAVE_SOURCES host/linux/backups_linux.cpp runtime/hle/save_backup.cpp runtime/hle/save_port.cpp runtime/hle/sync_backup.cpp runtime/hle/zip_read.cpp)
 
   set(SNAP_LINUX_AUDIO_SOURCES
     host/abi_audio.cpp
@@ -303,6 +303,11 @@ if(UNIX AND NOT APPLE)
   target_link_libraries(snap_init_linux_test PRIVATE snap_nvn_renderer_linux)
   add_test(NAME init_linux COMMAND snap_init_linux_test)
 
+  # Player command-line flags (host/cli_flags.h), shared with the Windows launcher; header-only.
+  add_executable(snap_cli_flags_linux_test tests/hle/cli_flags_test.cpp)
+  target_include_directories(snap_cli_flags_linux_test PRIVATE host)
+  add_test(NAME cli_flags_linux COMMAND snap_cli_flags_linux_test)
+
   snap_os_test(snap_uipace_linux_test tests/mods/uipace_test.cpp)
   target_include_directories(snap_uipace_linux_test PRIVATE host)
   add_test(NAME uipace_linux COMMAND snap_uipace_linux_test)
@@ -326,6 +331,7 @@ if(UNIX AND NOT APPLE)
 
   # Whole-save backups, save import/export, zip profile backups: upstream's test bodies plus the "game holds the save" cases Windows-only there.
   snap_os_test(snap_save_backup_linux_test tests/platform/save_backup_linux_test.cpp ${SNAP_LINUX_HLE_CORE_SOURCES} ${SNAP_LINUX_SAVE_SOURCES} runtime/os/perf.cpp runtime/os/linux/os_host_posix.cpp)
+  target_include_directories(snap_save_backup_linux_test PRIVATE host)
   target_compile_options(snap_save_backup_linux_test PRIVATE -w)
   add_test(NAME save_backup_linux COMMAND snap_save_backup_linux_test)
 

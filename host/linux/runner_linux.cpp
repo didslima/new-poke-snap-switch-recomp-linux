@@ -20,11 +20,17 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <functional>
+#include <string>
+#include <vector>
 #include <unistd.h>
 
 #include "os/os_host.h"
 
 namespace snap_linux {
+
+// host/linux/backups_linux.cpp; defined only in builds that carry the HLE core (the AOT runner), null in the plain one.
+int run_backups_command(const std::vector<std::string> &args, const std::function<void(const std::string &)> &say) __attribute__((weak));
 
 namespace {
 
@@ -182,6 +188,15 @@ ParseStatus parse_args(int argc, char **argv, BootOpts &out, std::string &err) {
     if (cli.version) {
         out.version = true;
         return ParseStatus::Version;
+    }
+    if (cli.action == "backups") {   // the one launcher action with a Linux implementation (host/linux/backups_linux.cpp)
+        out.cmd = "backups";
+        out.backups_args = cli.action_args;
+        out.cli_env = cli.env;
+        out.cli_sets = cli.sets;
+        out.profile = cli.profile;
+        out.data_dir = cli.data_dir;
+        return ParseStatus::Ok;
     }
     if (!cli.action.empty()) {
         err = "unsupported Windows launcher option: --" + cli.action;
@@ -404,6 +419,14 @@ int bootstrap_main(int argc, char **argv) {
     }
     hle::settings::load();
 #endif
+
+    if (opts.cmd == "backups") {   // no window, no game: the profile backups (docs/sync-backups.md); present only in builds that carry the HLE core
+        if (!snap_linux::run_backups_command) {
+            std::fprintf(stderr, "boot_linux: --backups is not part of this build\n");
+            return 2;
+        }
+        return snap_linux::run_backups_command(opts.backups_args, [](const std::string &s) { std::printf("%s\n", s.c_str()); std::fflush(stdout); });
+    }
 
     if (opts.cmd == "validate") {
         const PreflightReport rep = run_preflight(opts.main_elf, opts.sdk_elf, opts.main_lib, opts.sdk_lib);
