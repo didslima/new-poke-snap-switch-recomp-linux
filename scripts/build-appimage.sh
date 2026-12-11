@@ -76,7 +76,7 @@ chmod 755 "${APP_DIR}/usr/lib/libSDL3.so.0"
 # Bundle the ShaderHarness. The game translates its shaders at run time through <exe dir>/shader_harness/ShaderHarness.exe
 # (runtime/nvn/nvn_shader.cpp RunHarness), so an AppImage without it shows a black screen. Required: the build stops when it is missing.
 #   SNAP_SHADER_HARNESS_DIR  a published self-contained harness folder (from scripts/build-shader-harness.sh); default build/shader_harness/publish,
-#                            which this script builds when it is absent (needs the .NET 10 SDK and tools/ref/ryubing-ryujinx, see README.md).
+#                            which this script builds when it is absent (needs the .NET 10 SDK and git; the translator source is fetched at its pinned commit).
 HARNESS_DIR="${SNAP_SHADER_HARNESS_DIR:-${ROOT_DIR}/build/shader_harness/publish}"
 if [[ -z "${SNAP_SHADER_HARNESS_DIR:-}" && ! -f "${HARNESS_DIR}/ShaderHarness.exe" ]]; then
   echo "ShaderHarness not built yet; running scripts/build-shader-harness.sh..."
