@@ -298,26 +298,39 @@ std::vector<Entry> list(const std::string& save_root) {
 // A backup folder that a restore is reading is held with a shared flock on the folder itself; retention takes the exclusive lock before it deletes one and skips
 // the folder when it cannot (audit F-B: restoring the oldest of ten safety backups made a safety copy first, and that copy's retention deleted the very backup being
 // restored). A lock belongs to the open file, so it works between processes and goes away with the process, whatever happens to it.
+static int g_hooks_lock_errno = 0;   // tests only (set_test_lock_errno): makes every folder lock fail with this errno
+enum class Pin { Held, Busy, Missing, Failed };   // Busy: another holder (contention). Missing: the folder is not there. Failed: this folder cannot be locked here (errno in `why`)
 struct FolderLock {
   int fd = -1;
   FolderLock() = default;
   FolderLock(const FolderLock&) = delete;
   FolderLock& operator=(const FolderLock&) = delete;
-  ~FolderLock() {
+  ~FolderLock() { release(); }
+  void release() {
 #ifndef _WIN32
     if (fd >= 0) ::close(fd);
 #endif
+    fd = -1;
   }
-  bool take(const fs::path& d, bool exclusive) {
+  Pin take(const fs::path& d, bool exclusive, std::string* why = nullptr) {
 #ifndef _WIN32
+    release();
     const int f = ::open(d.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-    if (f < 0) return false;
-    if (::flock(f, (exclusive ? LOCK_EX : LOCK_SH) | LOCK_NB) != 0) { ::close(f); return false; }
-    fd = f;
-    return true;
+    if (f < 0) {
+      const int e = errno;
+      if (why) *why = std::strerror(e);
+      return e == ENOENT || e == ENOTDIR ? Pin::Missing : Pin::Failed;
+    }
+    if (g_hooks_lock_errno) { errno = g_hooks_lock_errno; }
+    if (!g_hooks_lock_errno && ::flock(f, (exclusive ? LOCK_EX : LOCK_SH) | LOCK_NB) == 0) { fd = f; return Pin::Held; }
+    const int e = errno;
+    ::close(f);
+    if (e == EWOULDBLOCK || e == EAGAIN) return Pin::Busy;
+    if (why) *why = std::strerror(e);
+    return Pin::Failed;
 #else
-    (void)d; (void)exclusive;
-    return true;
+    (void)d; (void)exclusive; (void)why;
+    return Pin::Held;
 #endif
   }
 };
@@ -344,8 +357,12 @@ static void prune(const std::string& save_root, int keep, bool safety_kind, cons
       continue;
     }
     FolderLock held;
-    if (!held.take(d, true)) {   // a restore is reading it (or it is already gone): not now
-      log("save backup: %s is in use by a restore, so it was not removed", e.folder.c_str());
+    std::string lw;
+    const Pin got = held.take(d, true, &lw);
+    if (got == Pin::Missing) continue;   // already gone
+    if (got == Pin::Busy) { log("save backup: %s is in use by a restore, so it was not removed", e.folder.c_str()); continue; }
+    if (got != Pin::Held) {   // cannot be locked here (a filesystem without flock, or no permission): never removed without the lock, and said so
+      log("save backup: %s cannot be locked (%s), so it was NOT removed; retention cannot run on this folder until that is fixed", e.folder.c_str(), lw.c_str());
       continue;
     }
     fs::remove_all(d, ec);
@@ -354,6 +371,7 @@ static void prune(const std::string& save_root, int keep, bool safety_kind, cons
 }
 
 static TestHooks g_hooks;
+void set_test_lock_errno(int e) { g_hooks_lock_errno = e; }
 void prune_for_test(const std::string& save_root, int keep, bool safety_kind) { prune(save_root, keep, safety_kind, ""); }
 void set_test_hooks(const TestHooks& h) { g_hooks = h; }
 
@@ -583,7 +601,13 @@ bool restore(const std::string& save_root, const std::string& folder, saveport::
     if (tree_has_odd_entry(src, &odd)) { E = "That backup is damaged (" + odd + "), so it was not restored and nothing was changed."; return false; }
   }
   FolderLock pin;   // held until this function returns: retention (this process's safety copy below, or another start's) cannot delete the source meanwhile
-  if (!pin.take(src, false)) { E = "That backup is being cleaned up or is in use by another start right now. Nothing was changed; try again."; return false; }
+  {
+    std::string lw;
+    const Pin got = pin.take(src, false, &lw);
+    if (got == Pin::Missing) { E = "That backup is gone."; return false; }
+    if (got == Pin::Busy) { E = "That backup is being cleaned up or is in use by another start right now. Nothing was changed; try again."; return false; }
+    if (got != Pin::Held) { E = "That backup folder cannot be locked on this filesystem (" + lw + "), so it was not restored and nothing was changed. Backups need a filesystem that supports flock."; return false; }
+  }
   const auto gens = generations(src);
   if (gens.empty()) { E = "That backup holds no save."; return false; }
   {   // read all of it first: a damaged backup must not replace a good save, and the safety copy below should not be spent on it
@@ -697,7 +721,21 @@ constexpr bool kKeepRequestUntilDone = false;
 constexpr bool kKeepRequestUntilDone = true;
 #endif
 
+// The startup pin (audit N1): init holds the source of a queued restore before backup_at_launch() runs its retention, and apply_queued_restore() lets go when it is done.
+static FolderLock g_startup_pin;
+void hold_queued_restore_source() {
+  g_startup_pin.release();
+  const std::string root = config().save_root;
+  const std::string name = queued_restore(root);
+  if (name.empty() || name.find_first_of("/\\") != std::string::npos || !parse_name(name, nullptr, nullptr)) return;   // nothing queued, or not a backup name: nothing to protect
+  std::string lw;
+  const Pin got = g_startup_pin.take(P(backup_root(root)) / name, false, &lw);
+  if (got == Pin::Failed) log("save restore: the backup %s named by the queued restore cannot be locked (%s); the launch backup's retention might remove it", name.c_str(), lw.c_str());
+}
+void release_queued_restore_source() { g_startup_pin.release(); }
+
 void apply_queued_restore() {
+  struct Release { ~Release() { g_startup_pin.release(); } } release_pin;   // every way out, success or failure
   const std::string root = config().save_root;
   const std::string name = queued_restore(root);
   if (name.empty()) return;
@@ -736,6 +774,12 @@ void apply_queued_restore() {
   } else {
     log("save restore: FAILED for %s: %s (the save was not changed)", name.c_str(), err.c_str());
   }
+}
+
+void startup_backup_and_restore() {
+  hold_queued_restore_source();
+  backup_at_launch();
+  apply_queued_restore();   // lets go of the hold on every path
 }
 
 void backup_at_launch() {

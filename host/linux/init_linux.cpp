@@ -275,8 +275,7 @@ bool init_guest_runtime(const BootOpts &opts, bool validate_archives, InitResult
     hle::init_trace_from_env();
     hle::load_config("");
     hle::activate_profiles();
-    hle::savebackup::backup_at_launch();       // copy of the save into the profile's backup folder (save_backup_keep, default 3 on Linux; 0 = off; docs/save-backups.md "Disk use"); a failure never blocks the start
-    hle::savebackup::apply_queued_restore();   // a restore picked in the F1 menu of the last run (docs/save-backups.md); takes the save lock and keeps the old save
+    hle::savebackup::startup_backup_and_restore();   // hold the queued restore's source, launch backup (save_backup_keep, default 3 on Linux; 0 = off), then the restore picked in the F1 menu of the last run (docs/save-backups.md)
     {   // crash resume (docs/crash-resume.md): say so when the last session did not close, then keep a marker for this one until a clean exit
         const snap_linux::PreviousSession prev = snap_linux::session_previous(hle::config().save_root);
         if (prev.unclean) {

@@ -44,6 +44,7 @@ static int _putenv_s(const char* k, const char* v) { return (v && *v) ? ::setenv
 #include "../hle/save_port_tests.h"
 #include "../hle/save_backup_tests.h"
 #include "../hle/save_backup_policy_tests.h"
+#include "../hle/save_backup_test_api.h"
 #include "../hle/sync_backup_tests.h"
 #include "../hle/crash_resume_tests.h"
 
@@ -810,6 +811,168 @@ inline void test_restore_source_survives_another_starts_retention() {
   CHECK(fb_safety(root) <= 10);
 }
 
+// ---- Queued restore at start-up (audit N1). Everything here goes through sb::startup_backup_and_restore(), the sequence init_linux.cpp runs: hold the source,
+// launch backup with its retention (default keep 3), apply the queued restore.
+struct Queued { stdfs::path root, B; std::vector<std::string> names; std::string oldest, oldest_bytes, live_before; };
+inline Queued qs_setup(const char* name, bool queue = true) {
+  Queued q;
+  q.root = sb_test::live_root(name);
+  unsetenv("SNAP_SAVE_DIR"); unsetenv("SNAP_SAVE_BACKUP_KEEP"); unsetenv("SNAP_SAVE_BACKUP");
+  hle::config().save_root = u8(q.root);
+  for (int i = 0; i < 3; ++i) q.names.push_back(sbp_test::backup_aged(q.root, 900 + i, 3 - i, "launch", 3));
+  q.B = sbp_test::backups_dir(q.root);
+  sb_test::put_version(q.root, 950);
+  for (const auto& e : sb::list(u8(q.root))) if (e.reason == "launch") q.oldest = e.folder;   // newest first: the last one is the oldest
+  q.oldest_bytes = fb_backup_bytes(q.B / q.oldest);
+  std::string err;
+  if (queue) CHECK(sb::queue_restore(u8(q.root), q.oldest, &err));
+  sb_test::put_version(q.root, 960);   // the game saved during the session
+  q.live_before = fb_live_bytes(q.root);
+  return q;
+}
+inline int qs_launch(const Queued& q) { return sbp_test::count_kind(q.root, "launch"); }
+
+inline void test_queued_restore_survives_launch_retention() {
+  Small sm;
+  Queued q = qs_setup("qs_ok");
+  CHECK_EQ(qs_launch(q), 3);
+  sb::startup_backup_and_restore();
+  CHECK(fb_live_bytes(q.root) == q.oldest_bytes);                   // the restore ran, from the backup the player chose
+  CHECK(!stdfs::exists(pending_path(q.root)));                      // and consumed the request
+  CHECK(stdfs::exists(q.B / q.oldest));                             // the source survived the launch backup's retention (pinned)
+  CHECK_EQ(qs_launch(q), 4);                                        // 3 kept + the pinned one, for now
+  int safety = 0;   // the save as it was before the restore is kept in a valid backup: the launch backup taken a moment earlier IS that copy (make() adds no second one
+  for (const auto& e : sb::list(u8(q.root))) {                      // when the newest backup already equals the live save)
+    CHECK(e.valid);                                                 // everything on disk passes its check
+    if (fb_backup_bytes(q.B / e.folder) == q.live_before) ++safety;
+  }
+  CHECK_EQ(safety, 1);
+  // retention converges at the next start that has something new to copy: back to 3 launch backups, the old source goes
+  ::sleep(1);   // (a backup made in the same second as another of its kind is skipped)
+  sb_test::put_version(q.root, 970);
+  sb::startup_backup_and_restore();
+  CHECK_EQ(qs_launch(q), 3);
+  CHECK(!stdfs::exists(q.B / q.oldest));
+}
+
+inline void test_queued_restore_refusals_keep_everything() {
+  Small sm;
+  // damaged source: not restored, not deleted, the save is as it was, the request stays
+  {
+    Queued q = qs_setup("qs_dmg");
+    sbp_test::flip_byte(sbp_test::gen_file(q.B / q.oldest, 1));
+    const std::string src = sbp_test::digest(q.B / q.oldest);
+    sb::startup_backup_and_restore();
+    CHECK(fb_live_bytes(q.root) == q.live_before);
+    CHECK(stdfs::exists(pending_path(q.root)) && stdfs::exists(q.B / q.oldest) && sbp_test::digest(q.B / q.oldest) == src);
+    CHECK_EQ(sbp_test::count_kind(q.root, "restore"), 0);
+  }
+  // missing source: the request names a backup that is not there
+  {
+    Queued q = qs_setup("qs_gone");
+    stdfs::remove_all(q.B / q.oldest);
+    sb::startup_backup_and_restore();
+    CHECK(fb_live_bytes(q.root) == q.live_before);
+    CHECK(stdfs::exists(pending_path(q.root)));
+  }
+  // a request that is too old, and one that is dated far ahead: neither is applied or deleted, and the backup it names is still protected from retention
+  for (int future = 0; future < 2; ++future) {
+    Queued q = qs_setup(future ? "qs_future" : "qs_old");
+    const long long now = (long long)std::time(nullptr);
+    std::ofstream(pending_path(q.root), std::ios::binary | std::ios::trunc) << q.oldest << "\nqueued " << (future ? now + 3 * 86400 : now - 3 * 86400) << "\n";
+    const std::string req = get(pending_path(q.root));
+    sb::startup_backup_and_restore();
+    CHECK(fb_live_bytes(q.root) == q.live_before);
+    CHECK(get(pending_path(q.root)) == req);
+    CHECK(stdfs::exists(q.B / q.oldest));                           // kept by the pin although the launch backup wanted it gone
+    CHECK_EQ(sbp_test::count_kind(q.root, "restore"), 0);
+  }
+  // the safety copy cannot be made (no room): nothing is restored, the source stays
+  {
+    Queued q = qs_setup("qs_space");
+    sbp_test::HooksGuard g;
+    sb::TestHooks h; h.free_space = &sbp_test::fake_free;
+    sb::set_test_hooks(h);
+    sbp_test::g_free_known = true; sbp_test::g_free = 1;
+    const std::string src = sbp_test::digest(q.B / q.oldest);
+    sb::startup_backup_and_restore();
+    CHECK(fb_live_bytes(q.root) == q.live_before);
+    CHECK(stdfs::exists(pending_path(q.root)) && stdfs::exists(q.B / q.oldest) && sbp_test::digest(q.B / q.oldest) == src);
+  }
+  // the import itself is refused (the game still holds the save): the same
+  {
+    Queued q = qs_setup("qs_run");
+    const std::string src = sbp_test::digest(q.B / q.oldest);
+    {
+      GameHoldsSave game(q.root);
+      sb::startup_backup_and_restore();   // waits about 6 s for the game, then gives up
+    }
+    CHECK(fb_live_bytes(q.root) == q.live_before);
+    CHECK(stdfs::exists(pending_path(q.root)) && stdfs::exists(q.B / q.oldest) && sbp_test::digest(q.B / q.oldest) == src);
+    sb::apply_queued_restore();         // the game is gone: the same request goes through
+    CHECK(fb_live_bytes(q.root) == q.oldest_bytes && !stdfs::exists(pending_path(q.root)));
+  }
+}
+
+static void qs_other_start(const std::string&) {   // inside this start's copies: another start of the same save runs the launch retention with keep 1
+  std::fflush(nullptr);
+  const pid_t pid = fork();
+  if (pid == 0) {
+    sb::set_test_hooks(sb::TestHooks());
+    for (int i = 0; i < 3; ++i) sb::prune_for_test(u8(g_fb_root), 1, false);
+    ::_exit(0);
+  }
+  int st = 0;
+  waitpid(pid, &st, 0);
+}
+inline void test_queued_restore_with_concurrent_starts() {
+  Small sm;
+  Queued q = qs_setup("qs_conc");
+  std::string middle;
+  for (const auto& e : sb::list(u8(q.root))) if (e.reason == "launch" && e.folder != q.oldest) middle = e.folder;   // the second oldest ends up as the last of these
+  g_fb_root = q.root;
+  sbp_test::HooksGuard g;
+  sb::TestHooks h; h.after_copy = &qs_other_start;
+  sb::set_test_hooks(h);
+  sb::startup_backup_and_restore();
+  sb::set_test_hooks(sb::TestHooks());
+  CHECK(fb_live_bytes(q.root) == q.oldest_bytes);          // the restore ran from the chosen backup
+  CHECK(!stdfs::exists(pending_path(q.root)));
+  CHECK(stdfs::exists(q.B / q.oldest));                    // the other start's keep-1 retention skipped it ...
+  CHECK(!stdfs::exists(q.B / middle));                     // ... but did run (it removed the one it was allowed to)
+  int safety = 0;
+  for (const auto& e : sb::list(u8(q.root))) { CHECK(e.valid); if (fb_backup_bytes(q.B / e.folder) == q.live_before) ++safety; }
+  CHECK_EQ(safety, 1);                                     // the save as it was before the restore is in a valid backup
+}
+
+// ---- A filesystem that cannot lock a backup folder (audit N4): refused with the real reason, never silently unprotected.
+inline void test_folder_lock_errors_are_told_apart() {
+  Small sm;
+  auto root = sb_test::live_root("n4");
+  const auto names = fb_ten(root);
+  const stdfs::path B = sbp_test::backups_dir(root);
+  const std::string pre = fb_live_bytes(root);
+  sp::Report r; std::string err;
+  sb::set_test_lock_errno(ENOLCK);
+  CHECK(!sb::restore(u8(root), names[3], &r, &err));
+  CHECK(has(err, "cannot be locked") && has(err, "flock") && !has(err, "cleaned up"));
+  CHECK(fb_live_bytes(root) == pre && sbp_test::count_kind(root, "restore") == 0);
+  sb_test::put_version(root, 951);
+  std::string made;
+  CHECK(sb::make(u8(root), "import", &made, &err, 10));   // the new backup is made; retention cannot lock the oldest, so it removes nothing
+  CHECK_EQ(fb_safety(root), 11);
+  CHECK(stdfs::exists(B / names[0]));
+  sb::set_test_lock_errno(EWOULDBLOCK);                    // plain contention is still "in use"
+  err.clear();
+  CHECK(!sb::restore(u8(root), names[3], &r, &err));
+  CHECK(has(err, "cleaned up") && !has(err, "cannot be locked"));
+  sb::set_test_lock_errno(0);
+  CHECK(sb::restore(u8(root), names[3], &r, &err));        // and with working locks everything is as before
+  sb_test::put_version(root, 952);
+  CHECK(sb::make(u8(root), "import", &made, &err, 10));
+  CHECK(fb_safety(root) <= 11);
+}
+
 // A process that dies inside the real import (the new generation is written and marked, the pointer is not yet published) leaves the save as it was, the
 // safety copy in place and the request waiting; the next start finishes the restore.
 inline void test_restore_interrupted_in_the_import() {
@@ -979,6 +1142,10 @@ int main() {
       {"linux.restore_interrupted_in_import", lx_test::test_restore_interrupted_in_the_import},
       {"linux.untrusted_request_dates", lx_test::test_untrusted_request_dates},
       {"linux.restore_oldest_safety_backup", lx_test::test_restore_of_the_oldest_safety_backup},
+      {"linux.queued_restore_survives_launch_retention", lx_test::test_queued_restore_survives_launch_retention},
+      {"linux.queued_restore_refusals", lx_test::test_queued_restore_refusals_keep_everything},
+      {"linux.queued_restore_concurrent_starts", lx_test::test_queued_restore_with_concurrent_starts},
+      {"linux.folder_lock_errors", lx_test::test_folder_lock_errors_are_told_apart},
       {"linux.restore_source_failures", lx_test::test_restore_source_failures_change_nothing},
       {"linux.restore_source_pinned_against_other_retention", lx_test::test_restore_source_survives_another_starts_retention},
       {"linux.spawn_after_exit", lx_test::test_spawn_after_exit},

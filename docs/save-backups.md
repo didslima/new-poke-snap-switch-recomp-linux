@@ -98,7 +98,17 @@ is why the Linux default is **3** launch backups (Windows keeps its 10).
   finished; the safety copy it makes first (and any other start's retention running at the same time) skips a folder that is locked. So restoring the oldest of ten
   safety backups works, the backup is still there afterwards, and it is removed by the next retention after the restore is over. If the lock cannot be taken (another
   process is deleting that folder at that moment) the restore stops with "being cleaned up or is in use", changing nothing. The lock is `flock`, held by the process:
-  a crash releases it.
+  a crash releases it. Between the moment you pick a backup and the moment the lock is taken a retention in another start can still remove it; the restore then says
+  "That backup is gone" and changes nothing.
+- **A restore queued in the F1 menu is protected the same way across the restart.** At start the runner first holds a shared lock on the backup the request names, then
+  takes the launch backup (whose retention would otherwise remove the oldest launch backup, which is the one most likely to have been picked), then applies the
+  restore and lets go. So the backup you queued is still there when the restore reads it; afterwards it is removed by the next retention that has something new to
+  copy, so for one start there can be one launch backup more than `save_backup_keep`. A request that is too old, dated in the future or damaged still protects its
+  backup until the start is over. If the launch backup already equals the save (nothing changed since), no second "restore" safety copy is made: the launch backup
+  is that copy.
+- **A backup folder that cannot be locked at all** (a file system without `flock` support, or no permission to open the folder) is never removed and never restored
+  from: the restore stops with "cannot be locked on this filesystem (...)", and the log says "NOT removed" for retention, so such a backup folder grows until it is
+  moved to a file system with `flock` (any ordinary local one). This is told apart from "in use", which only means another process holds the lock right now.
 - Only a backup that is intact (below) counts toward the limit and is ever deleted. A folder in the backup folder that is not (cut short, damaged, changed from
   outside) is listed as damaged with the reason, is never counted, is never deleted by the game, and cannot be restored: delete it yourself when you have looked at
   it. `--restore-backup latest` picks the newest backup that passes a full check, so a newer damaged copy never displaces an older good one.

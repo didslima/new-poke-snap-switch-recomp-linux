@@ -48,8 +48,7 @@ struct TestHooks {
   void (*after_copy)(const std::string& tmp_dir) = nullptr;
 };
 void set_test_hooks(const TestHooks& h);
-// Tests only: the retention step of make() on its own (as another process would run it), without a "fresh" backup.
-void prune_for_test(const std::string& save_root, int keep, bool safety_kind);
+// Tests only (declared by the tests, not here): prune_for_test and set_test_lock_errno, see tests/hle/save_backup_test_api.h.
 // Bytes a backup of this save will need (the committed generation of every user folder, plus photos_hd), without the safety margin.
 uint64_t estimate_backup_bytes(const std::string& save_root);
 // Checks one backup folder. Without `deep` it reads no file contents: a backup made by this version carries BACKUP.manifest (every file with its size and
@@ -93,7 +92,14 @@ struct RestoreRequest {
 };
 bool queued_restore_info(const std::string& save_root, RestoreRequest* out);   // false: nothing is queued
 bool renew_queued_restore(const std::string& save_root, std::string* err);     // confirms a stale request: stamps it now, so the next start applies it
-void apply_queued_restore();                                    // at start; logs one line; a failed restore never blocks the game. Linux: the request is removed only after success
+// Call once at start, BEFORE backup_at_launch(): holds a shared lock on the backup the queued restore names, so the launch backup's retention cannot delete it before
+// apply_queued_restore() reads it (audit N1). apply_queued_restore() lets go on every path; release_queued_restore_source() is for a caller that does not apply.
+void hold_queued_restore_source();
+void release_queued_restore_source();
+void apply_queued_restore();
+// The start-up sequence of the Linux runner, in the order that matters: hold the queued restore's source, take the launch backup (with its retention), then apply the
+// queued restore. host/linux/init_linux.cpp calls this and nothing else of it, and the tests call it too, so the order they check is the order the game runs.
+void startup_backup_and_restore();                                    // at start; logs one line; a failed restore never blocks the game. Linux: the request is removed only after success
 
 // Crash resume (host/crash_resume.h): true when a user folder of the save has files but no generation a mount could load, or CURRENT names an
 // incomplete generation. A kill in the middle of a commit is not damage (the mount handles the leftover CURRENT.tmp and the unpublished generation).
