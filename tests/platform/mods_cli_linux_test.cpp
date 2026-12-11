@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: MIT
 // `--mods` on Linux (host/linux/mods_cli_linux.cpp over runtime/mods/mods_core.cpp): the folder it picks, and the behaviours that only exist on a
 // case-sensitive file system. The command's own logic (list/conflicts/order/move/enable/disable) is covered by tests/mods/mods_tests.cpp.
+#include <fcntl.h>
 #include <signal.h>
+#include <sys/file.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -310,8 +313,8 @@ int main() {
       CHECK(get(m4 / "mods.json") == orig);
       CHECK_EQ(tmp_files(m4), 0);
     }
-    // concurrent writers: three processes edit the same file at once, 40 times each. The file is always whole JSON, no temporary file is left, no
-    // name is ever reused, and a writer that finds the file changed under it says so (exit 1) instead of overwriting.
+    // concurrent writers: three processes edit the same file at once, 40 times each. Edits are serialized by the lock (6e), so every one of them succeeds;
+    // the file is always whole JSON and no temporary file is left.
     {
       put(m4 / "mods.json", "{\"note\": \"concurrent\", \"packs\": [\"aa\", \"bb\"]}");
       std::fflush(nullptr);
@@ -323,7 +326,7 @@ int main() {
           for (int i = 0; i < 40; ++i) {
             int rc = 0;
             const std::string o = run({(i + c) % 2 ? "enable" : "disable", c % 2 ? "aa" : "bb"}, &rc);
-            if (rc != 0 && !has(o, "changed while it was being edited")) ++bad;
+            if (rc != 0) ++bad;
           }
           _exit(bad ? 3 : 0);
         }
@@ -345,6 +348,164 @@ int main() {
       fs::permissions(m4, fs::perms::owner_all, fs::perm_options::replace);
       CHECK(code != 0 && get(m4 / "mods.json") == "{\"packs\": [\"aa\"]}");
       CHECK_EQ(tmp_files(m4), 0);
+    }
+    setenv("SNAP_MODS_DIR", (base / "m").c_str(), 1);
+  }
+
+  // 6e. (D1) one edit at a time: a lock file next to mods.json is held from the read to the rename, so no edit is lost
+  {
+    const fs::path m5 = base / "m5";
+    setenv("SNAP_MODS_DIR", m5.c_str(), 1);
+    const char* kHead = "// my notes\n{\"x\": 0.123456789, \"big\": 12345678901234567890, \"packs\": []}";
+    auto setup = [&]() {
+      fs::remove_all(m5);
+      for (int i = 0; i < 6; ++i) put(m5 / ("p" + std::to_string(i)) / "pack.json", "{}");
+      put(m5 / "mods.json", kHead);
+    };
+    auto lock_free = [&]() {   // nobody holds it: a second open file description can take it at once
+      const int fd = ::open((m5 / "mods.json.lock").c_str(), O_RDONLY | O_CLOEXEC);
+      const bool ok = fd >= 0 && ::flock(fd, LOCK_EX | LOCK_NB) == 0;
+      if (fd >= 0) ::close(fd);
+      return ok;
+    };
+    // the audit's scenario: six writers, thirty enable/disable pairs each, plus a seventh that moves packs, repeated. Each writer owns one pack, so the final
+    // flag of a pack is its writer's last command; the seventh only reorders. Every command must succeed (they wait for each other, they do not fail), the
+    // last write of every writer must be in the file, every pack must appear once, and what the file holds outside "packs" must be untouched.
+    const int kReps = 6;
+    int total_ok = 0, total_ops = 0;
+    for (int rep = 0; rep < kReps; ++rep) {
+      setup();
+      std::fflush(nullptr);
+      std::vector<pid_t> kids;
+      for (int w = 0; w < 7; ++w) {
+        const pid_t pid = fork();
+        if (pid == 0) {
+          int bad = 0;
+          for (int i = 0; i < 30; ++i) {
+            for (int phase = 0; phase < 2; ++phase) {
+              int rc = 0;
+              std::vector<std::string> a;
+              if (w < 6) a = {phase ? "enable" : "disable", "p" + std::to_string(w)};
+              else a = phase ? std::vector<std::string>{"move", "p" + std::to_string(i % 6), "top"} : std::vector<std::string>{"order", "p5", "p4", "p3"};
+              run(a, &rc);
+              if (rc != 0) ++bad;
+            }
+          }
+          _exit(bad > 100 ? 100 : bad);
+        }
+        kids.push_back(pid);
+      }
+      int failed_ops = 0;
+      for (pid_t k : kids) { int st = 0; waitpid(k, &st, 0); failed_ops += WIFEXITED(st) ? WEXITSTATUS(st) : 100; }
+      total_ops += 7 * 60;
+      total_ok += 7 * 60 - failed_ops;
+      CHECK_EQ(failed_ops, 0);
+      const std::string fin = get(m5 / "mods.json");
+      CHECK(fin.rfind("// my notes\n{\"x\": 0.123456789, \"big\": 12345678901234567890, \"packs\": [", 0) == 0);   // outside "packs": byte for byte
+      hle::Json j; std::string pe;
+      CHECK(hle::json_parse(fin, j, pe));
+      const hle::Json* pk = j.get("packs");
+      CHECK(pk && pk->a.size() == 6);
+      int seen[6] = {0, 0, 0, 0, 0, 0};
+      if (pk) for (const auto& e : pk->a) {
+        const std::string id = e.get("id") ? e.get("id")->s : "";
+        if (id.size() == 2 && id[0] == 'p' && id[1] >= '0' && id[1] <= '5') {
+          ++seen[id[1] - '0'];
+          CHECK(e.get("enabled") && e.get("enabled")->b == true);   // each writer's last command was "enable": a lost update would leave "false"
+        }
+      }
+      for (int i = 0; i < 6; ++i) CHECK_EQ(seen[i], 1);
+      CHECK_EQ(tmp_files(m5), 0);
+      CHECK(lock_free());
+    }
+    std::printf("    mods lock stress: %d repetitions, %d of %d operations succeeded\n", kReps, total_ok, total_ops);
+
+    // every writing command takes the same lock: while another process holds it, each one waits, gives up with a clear message, and leaves the file as it was
+    setup();
+    const std::string before = get(m5 / "mods.json");
+    mods::set_test_lock_wait_ms(150);
+    int pipefd[2];
+    CHECK(::pipe(pipefd) == 0);
+    std::fflush(nullptr);
+    const pid_t holder = fork();
+    if (holder == 0) {
+      const int fd = ::open((m5 / "mods.json.lock").c_str(), O_RDONLY | O_CREAT | O_CLOEXEC, 0600);
+      const bool ok = fd >= 0 && ::flock(fd, LOCK_EX) == 0;
+      const char c = ok ? 'k' : 'n';
+      (void)!::write(pipefd[1], &c, 1);
+      char x;
+      (void)!::read(pipefd[0], &x, 1);   // held until the parent says so
+      _exit(0);
+    }
+    char c = 0;
+    CHECK(::read(pipefd[0], &c, 1) == 1 && c == 'k');
+    for (const auto& w : std::vector<std::vector<std::string>>{{"enable", "p1"}, {"disable", "p1"}, {"order", "p2", "p1"}, {"move", "p1", "top"}}) {
+      std::string o = run(w, &code);
+      CHECK(code == 1);
+      CHECK(has(o, "mods mods.json.lock") || has(o, "mods.json.lock"));
+      CHECK(has(o, "another --mods command"));
+      CHECK(get(m5 / "mods.json") == before);
+      CHECK_EQ(tmp_files(m5), 0);
+    }
+    (void)!::write(pipefd[1], "x", 1);
+    { int st = 0; waitpid(holder, &st, 0); }
+    ::close(pipefd[0]); ::close(pipefd[1]);
+    mods::set_test_lock_wait_ms(30000);
+    for (const auto& w : std::vector<std::vector<std::string>>{{"enable", "p1"}, {"disable", "p1"}, {"order", "p2", "p1"}, {"move", "p1", "top"}}) {
+      run(w, &code);
+      CHECK_EQ(code, 0);   // released: the same commands go through
+    }
+    CHECK(lock_free());
+
+    // the lock is held while the new file replaces the old one (a second file description cannot take it from inside the hook), and not after
+    {
+      static bool g_seen_held = false;
+      static fs::path g_lockp;
+      g_lockp = m5 / "mods.json.lock";
+      g_seen_held = false;
+      mods::set_test_hook_before_replace([](const std::string&) {
+        const int fd = ::open(g_lockp.c_str(), O_RDONLY | O_CLOEXEC);
+        g_seen_held = fd >= 0 && ::flock(fd, LOCK_EX | LOCK_NB) != 0 && errno == EWOULDBLOCK;
+        if (fd >= 0) ::close(fd);
+      });
+      run({"disable", "p0"}, &code);
+      mods::set_test_hook_before_replace(nullptr);
+      CHECK_EQ(code, 0);
+      CHECK(g_seen_held);
+      CHECK(lock_free());
+    }
+
+    // lock file problems: refused with the reason, mods.json (and whatever a link pointed at) untouched, nothing left over
+    {
+      const std::string keep = get(m5 / "mods.json");
+      const fs::path lk = m5 / "mods.json.lock";
+      fs::remove(lk);
+      put(base / "lock_target", "precious");
+      fs::create_symlink(base / "lock_target", lk);
+      std::string o = run({"disable", "p2"}, &code);
+      CHECK(code == 1 && has(o, "lock file"));
+      CHECK(get(base / "lock_target") == "precious" && get(m5 / "mods.json") == keep && fs::is_symlink(lk));
+      fs::remove(lk);
+      fs::create_symlink(base / "no_such_target", lk);   // dangling: must not be created through
+      o = run({"disable", "p2"}, &code);
+      CHECK(code == 1 && !fs::exists(base / "no_such_target") && get(m5 / "mods.json") == keep);
+      fs::remove(lk);
+      fs::create_directory(lk);
+      o = run({"disable", "p2"}, &code);
+      CHECK(code == 1 && get(m5 / "mods.json") == keep);
+      fs::remove(lk);
+      CHECK_EQ(tmp_files(m5), 0);
+      // a malformed mods.json is refused, the lock is not left held, and the next command works at once
+      put(m5 / "mods.json", "{not json");
+      mods::set_test_lock_wait_ms(150);
+      o = run({"disable", "p2"}, &code);
+      CHECK(code == 1 && get(m5 / "mods.json") == "{not json" && lock_free());
+      put(m5 / "mods.json", keep);
+      run({"disable", "p2"}, &code);
+      CHECK_EQ(code, 0);
+      mods::set_test_lock_wait_ms(30000);
+      struct stat sb;
+      CHECK(::stat(lk.c_str(), &sb) == 0 && S_ISREG(sb.st_mode) && (sb.st_mode & 0777) == 0600);   // made by the first successful edit, private to the user
     }
     setenv("SNAP_MODS_DIR", (base / "m").c_str(), 1);
   }

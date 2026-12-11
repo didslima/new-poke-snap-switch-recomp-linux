@@ -87,6 +87,7 @@ std::vector<OrderEntry> list_order(const std::string& root, std::vector<std::str
 bool save_order(const std::string& root, const std::vector<OrderEntry>& visible, std::string* err);
 // Tests only: called with the path of the finished temporary file just before it replaces mods.json (nullptr: none).
 void set_test_hook_before_replace(void (*hook)(const std::string& tmp_path));
+void set_test_lock_wait_ms(int ms);   // tests: how long an edit waits for another edit's lock (default 30000)
 // Command line: `--mods list|conflicts|order|move|enable|disable ...` (docs/mods.md). Returns the text to print and sets
 // *code (0 ok, 1 failed, 2 bad arguments). Changes mods.json only for order, move, enable and disable.
 std::string cli(const std::string& root, const std::vector<std::string>& args, int* code);

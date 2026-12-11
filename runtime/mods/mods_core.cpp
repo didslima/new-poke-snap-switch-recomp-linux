@@ -15,6 +15,7 @@
 #if defined(__unix__) || defined(__linux__) || defined(__APPLE__)
 #define MODS_POSIX 1
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <cerrno>
@@ -670,15 +671,61 @@ fs::path unique_tmp(const fs::path& f) {
 }
 
 void (*g_before_replace)(const std::string&) = nullptr;
+int g_lock_wait_ms = 30000;
+
+// The lock that makes a mods.json edit one step: its own file next to mods.json (mods.json is replaced by rename, so a lock on it would be lost with the old
+// file). flock is advisory and held by the open file, so it is released when the command ends, however it ends (error, kill, crash). It is never followed through
+// a link (O_NOFOLLOW), must be a plain file, and is opened read-only so a file somebody else made, readable by us, still works.
+struct EditLock {
+  int fd = -1;
+  EditLock() = default;
+  EditLock(const EditLock&) = delete;
+  EditLock& operator=(const EditLock&) = delete;
+  ~EditLock() {
+#ifdef MODS_POSIX
+    if (fd >= 0) ::close(fd);
+#endif
+  }
+};
+bool take_edit_lock(const fs::path& root, EditLock* l, std::string* why) {
+#ifndef MODS_POSIX
+  (void)root; (void)l; (void)why;
+  return true;
+#else
+  const fs::path p = root / "mods.json.lock";
+  const int fd = ::open(p.c_str(), O_RDONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+  if (fd < 0) { *why = "could not open the lock file " + p.string() + ": " + std::strerror(errno) + ". A link or a folder with that name is refused"; return false; }
+  struct stat sb;
+  if (::fstat(fd, &sb) != 0 || !S_ISREG(sb.st_mode)) { ::close(fd); *why = p.string() + " is not a plain file, so it cannot be the lock"; return false; }
+  for (int waited = 0;;) {
+    if (::flock(fd, LOCK_EX | LOCK_NB) == 0) { l->fd = fd; return true; }
+    if (errno != EWOULDBLOCK && errno != EINTR) { *why = "could not lock " + p.string() + ": " + std::strerror(errno); ::close(fd); return false; }
+    if (waited >= g_lock_wait_ms) {
+      *why = "another --mods command has held " + p.string() + " for over " + std::to_string(g_lock_wait_ms / 1000) + " seconds; run the command again";
+      ::close(fd);
+      return false;
+    }
+    ::usleep(10000);
+    waited += 10;
+  }
+#endif
+}
 
 }  // namespace
 
 void set_test_hook_before_replace(void (*hook)(const std::string&)) { g_before_replace = hook; }
+void set_test_lock_wait_ms(int ms) { g_lock_wait_ms = ms; }
 
-bool save_order(const std::string& root, const std::vector<OrderEntry>& visible, std::string* err) {
+// The write itself. The caller holds the edit lock (a command takes it BEFORE it reads the order it is going to change; see cli()).
+static bool save_order_locked(const std::string& root, const std::vector<OrderEntry>& visible, std::string* err) {
   auto refuse = [&](const std::string& m) { if (err) *err = m; return false; };
   const fs::path f = fs::path(root) / "mods.json";
   std::string why;
+  {
+    std::error_code dec;
+    fs::create_directories(fs::path(root), dec);
+    if (dec) return refuse("cannot create " + root + ": " + dec.message());
+  }
   FileIdent before;
   if (!identify(f, &before, &why)) return refuse(why);
   std::string text;
@@ -757,7 +804,6 @@ bool save_order(const std::string& root, const std::vector<OrderEntry>& visible,
   }
 
   std::error_code ec;
-  fs::create_directories(fs::path(root), ec);
   unsigned mode = 0644;
 #ifdef MODS_POSIX
   { struct stat sb; if (before.present && ::stat(f.c_str(), &sb) == 0) mode = (unsigned)(sb.st_mode & 07777); }
@@ -788,6 +834,15 @@ bool save_order(const std::string& root, const std::vector<OrderEntry>& visible,
   return true;
 }
 
+bool save_order(const std::string& root, const std::vector<OrderEntry>& visible, std::string* err) {
+  std::error_code dec;
+  fs::create_directories(fs::path(root), dec);
+  EditLock lock;
+  std::string why;
+  if (dec || !take_edit_lock(fs::path(root), &lock, &why)) { if (err) *err = dec ? "cannot create " + root + ": " + dec.message() : why; return false; }
+  return save_order_locked(root, visible, err);
+}
+
 std::vector<PairCount> conflict_pairs(const Index& ix) {
   std::vector<PairCount> v;
   for (const Conflict& c : ix.conflicts) {
@@ -815,6 +870,14 @@ std::string cli(const std::string& root, const std::vector<std::string>& args, i
       "The first pack wins when two change the same file. These commands only edit mods.json (order and on/off); a build that loads packs reads it at its next start.\n"
       "mods.json is never overwritten when it cannot be read: fix the reported error and run the command again.\n";
   const std::string verb = args.empty() ? "list" : lower(args[0]);
+  // An edit is one step: read the order, change it, write it. The lock is taken before the read, so a change another command makes in between cannot be lost.
+  EditLock edit_lock;
+  if (verb == "enable" || verb == "disable" || verb == "order" || verb == "move") {
+    std::error_code dec;
+    fs::create_directories(fs::path(root), dec);
+    std::string lw;
+    if (dec || !take_edit_lock(fs::path(root), &edit_lock, &lw)) { out += "mods.json was not changed: " + (dec ? "cannot create " + root + ": " + dec.message() : lw) + "\n"; *code = 1; return out; }
+  }
   std::vector<std::string> warn;
   std::vector<OrderEntry> v = list_order(root, warn);
   auto find = [&](const std::string& id) -> int { for (size_t i = 0; i < v.size(); i++) if (lower(v[i].id) == lower(id)) return (int)i; return -1; };
@@ -901,7 +964,7 @@ std::string cli(const std::string& root, const std::vector<std::string>& args, i
     return fail("unknown --mods command: " + args[0] + "\n" + usage, 2);
   }
   std::string err;
-  if (!save_order(root, v, &err)) return fail("mods.json was not changed: " + err, 1);
+  if (!save_order_locked(root, v, &err)) return fail("mods.json was not changed: " + err, 1);
   out += "mods.json saved. Order now:\n";
   for (size_t i = 0; i < v.size(); i++) out += std::to_string(i + 1) + ". [" + (v[i].enabled ? "on" : "off") + "] " + v[i].id + "\n";
   return out;
