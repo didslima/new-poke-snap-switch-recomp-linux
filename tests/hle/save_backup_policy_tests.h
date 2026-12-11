@@ -6,6 +6,11 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <sys/mman.h>
+
+#include <atomic>
+#include <thread>
+
 #include "../../runtime/hle/save_backup.h"
 
 namespace sbp_test {
@@ -263,24 +268,131 @@ inline void test_launch_failure_leaves_the_save_and_does_not_throw() {
   hle::config().save_root = old_root;
 }
 
-// ---- leftovers ----------------------------------------------------------------------------------------------------------------------------------
+// ---- temporary copies (N1, N9) -----------------------------------------------------------------------------------------------------------------
 
-inline void test_stale_unfinished_copies_are_removed() {
+// Every entry of a folder tree (and the folder) given a modification time `hours` ago.
+inline void age_tree(const stdfs::path& d, int hours) {
+  std::error_code ec;
+  const auto t = stdfs::file_time_type::clock::now() - std::chrono::hours(hours);
+  std::vector<stdfs::path> all{d};
+  for (stdfs::recursive_directory_iterator it(d, ec), end; !ec && it != end; it.increment(ec)) all.push_back(it->path());
+  for (auto it = all.rbegin(); it != all.rend(); ++it) stdfs::last_write_time(*it, t, ec);   // files first, the folder last
+}
+// Names and bytes of everything below d, in one string: two equal strings = the same tree.
+inline std::string digest(const stdfs::path& d) {
+  std::map<std::string, std::string> m;
+  std::error_code ec;
+  for (stdfs::recursive_directory_iterator it(d, ec), end; !ec && it != end; it.increment(ec))
+    m[u8(stdfs::relative(it->path(), d))] = it->is_regular_file(ec) ? get(it->path()) : std::string("<dir>");
+  std::string r;
+  for (auto& kv : m) r += kv.first + "\n" + kv.second + "\n--\n";
+  return r;
+}
+inline void make_tmp(const stdfs::path& br, const std::string& name, int hours_old) {
+  stdfs::create_directories(br / name / kUid);
+  put(br / name / kUid / "half.bin", std::string(1000, 'a'));
+  age_tree(br / name, hours_old);
+}
+
+inline void test_stale_cleanup_only_removes_owned_copies() {
   Small sm;
   auto root = live_root("sbp_tmp");
   put_version(root, 280);
   const stdfs::path br = backups_dir(root);
-  stdfs::create_directories(br / "20260101-000000-launch.tmp" / kUid);
-  put(br / "20260101-000000-launch.tmp" / kUid / "half.bin", std::string(1000, 'a'));
-  stdfs::create_directories(br / "20260102-000000-launch.tmp" / kUid);   // a start in another process, copying right now
-  put(br / "20260102-000000-launch.tmp" / kUid / "half.bin", std::string(1000, 'b'));
-  std::error_code ec;
-  stdfs::last_write_time(br / "20260101-000000-launch.tmp", stdfs::file_time_type::clock::now() - std::chrono::hours(5), ec);
-  CHECK(!ec);
+  stdfs::create_directories(br);
+  // ours and old: the current naming with a token, and the older one without
+  const char* stale[] = {"20260101-000000-launch.tmp", "20260102-000000-import.0123abcd.tmp", "20260103-000000-restore.deadbeef.0.tmp"};
+  make_tmp(br, stale[0], 5);
+  make_tmp(br, stale[1], 5);
+  // ours but recent: another start may be copying right now
+  make_tmp(br, "20260104-000000-launch.89abcdef.tmp", 0);
+  // not ours, however old: they must come through byte for byte
+  const char* foreign[] = {"my-notes.tmp", "backup.tmp", "20261399-000000-launch.tmp", "20260230-250000-launch.tmp", "20260105-000000-weekly.tmp",
+                           "20260106-000000-launch.XYZ.tmp", "20260107-000000-launch.0123456789abcdef0.tmp", "20260108-000000-launch.tmp.bak", ".tmp",
+                           "20260109-000000-LAUNCH.tmp"};
+  std::map<std::string, std::string> before;
+  for (const char* n : foreign) { make_tmp(br, n, 48); before[n] = digest(br / n); }
+  // a plain file with a matching name, and a link to a folder outside the backups
+  put(br / "20260110-000000-launch.tmp", "file, not a folder");
+  age_tree(br / "20260110-000000-launch.tmp", 48);
+  const stdfs::path outside = fresh("sbp_tmp_outside");
+  put(outside / "precious.txt", "do not touch");
+  age_tree(outside, 48);
+  stdfs::create_directory_symlink(outside, br / "20260111-000000-launch.tmp");
+  // a copy that is slow but alive: the folder itself is old, a file inside was written a minute ago
+  make_tmp(br, "20260112-000000-launch.1111aaaa.tmp", 5);
+  put(br / "20260112-000000-launch.1111aaaa.tmp" / kUid / "big.part", "still being written");
+  stdfs::last_write_time(br / "20260112-000000-launch.1111aaaa.tmp", stdfs::file_time_type::clock::now() - std::chrono::hours(5));
+
   std::string made, err;
   CHECK(sb::make(u8(root), "launch", &made, &err, 3));
-  CHECK(!stdfs::exists(br / "20260101-000000-launch.tmp"));   // hours old: nobody is finishing it
-  CHECK(stdfs::exists(br / "20260102-000000-launch.tmp"));    // fresh: left alone
+  CHECK(!made.empty());
+  for (const char* n : stale) CHECK(!stdfs::exists(br / n));
+  CHECK(stdfs::exists(br / "20260104-000000-launch.89abcdef.tmp"));
+  CHECK(stdfs::exists(br / "20260112-000000-launch.1111aaaa.tmp") && get(br / "20260112-000000-launch.1111aaaa.tmp" / kUid / "big.part") == "still being written");
+  for (const char* n : foreign) CHECK(stdfs::exists(br / n) && digest(br / n) == before[n]);
+  CHECK(get(br / "20260110-000000-launch.tmp") == "file, not a folder");
+  CHECK(stdfs::is_symlink(br / "20260111-000000-launch.tmp") && get(outside / "precious.txt") == "do not touch");
+  // none of those odd names is listed as a backup
+  for (const auto& e : sb::list(u8(root))) CHECK(e.folder == made);
+  // the finished backup left no temporary folder of its own
+  int ours = 0;
+  for (stdfs::directory_iterator it(br), end; it != end; ++it) {
+    const std::string n = it->path().filename().string();
+    if (n.find("-launch.") != std::string::npos && n.size() > 4 && n.substr(n.size() - 4) == ".tmp" && n.rfind(made, 0) == 0) ++ours;
+  }
+  CHECK_EQ(ours, 0);
+}
+
+// Several starts at once, forced to overlap: each holds its finished copy at a barrier until every one has reached it, so all of the temporary
+// folders exist at the same time. They must have different names, none may be disturbed by the others' cleanup, and the result must be whole backups.
+static std::atomic<int>* g_barrier = nullptr;
+static int g_nproc = 0;
+static void barrier_hook(const std::string& tmp) {
+  std::ofstream(stdfs::path(tmp).parent_path() / ("seen." + std::to_string(::getpid()))) << stdfs::path(tmp).filename().string();
+  g_barrier->fetch_add(1);
+  for (int i = 0; i < 20000 && g_barrier->load() < g_nproc; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+}
+inline void test_concurrent_starts_do_not_collide() {
+  Small sm;
+  auto root = live_root("sbp_conc");
+  put_version(root, 290);
+  const int N = 4;
+  g_nproc = N;
+  void* mem = ::mmap(nullptr, sizeof(std::atomic<int>), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+  g_barrier = new (mem) std::atomic<int>(0);
+  fflush(nullptr);
+  std::vector<pid_t> kids;
+  for (int i = 0; i < N; ++i) {
+    const pid_t pid = fork();
+    if (pid == 0) {
+      sb::TestHooks h; h.after_copy = &barrier_hook;
+      sb::set_test_hooks(h);
+      std::string made, err;
+      const bool ok = sb::make(u8(root), "launch", &made, &err, 3);
+      ::_exit(ok ? 0 : 3);
+    }
+    kids.push_back(pid);
+  }
+  int bad = 0;
+  for (pid_t k : kids) { int st = 0; waitpid(k, &st, 0); if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) ++bad; }
+  CHECK_EQ(bad, 0);
+  CHECK_EQ(g_barrier->load(), N);   // all four were inside their copy at the same time
+  const stdfs::path br = backups_dir(root);
+  std::set<std::string> names;
+  for (stdfs::directory_iterator it(br), end; it != end; ++it)
+    if (it->path().filename().string().rfind("seen.", 0) == 0) names.insert(get(it->path()));
+  CHECK_EQ(names.size(), (size_t)N);   // four different temporary folders
+  CHECK_EQ(count_tmp(root), 0);        // and none left behind
+  const auto list = sb::list(u8(root));
+  CHECK(!list.empty());
+  for (const auto& e : list) CHECK(e.valid);
+  CHECK(list.size() <= (size_t)N);
+  // every backup that stands holds the whole save
+  for (const auto& e : list) for (const auto& f : sp::expected_files()) CHECK(stdfs::exists(br / e.folder / kUid / "gens"));
+  CHECK_EQ(count_kind(root, "launch", true), (int)list.size());
+  ::munmap(mem, sizeof(std::atomic<int>));
+  g_barrier = nullptr;
 }
 
 }  // namespace sbp_test

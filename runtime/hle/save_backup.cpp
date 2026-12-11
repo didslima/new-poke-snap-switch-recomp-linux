@@ -6,13 +6,18 @@
 #include <chrono>
 #include <thread>
 #include <cctype>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <random>
 #include <set>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 
 #ifdef _WIN32
 #define NOMINMAX
@@ -53,6 +58,11 @@ static bool parse_name(const std::string& n, std::string* reason, int64_t* when)
   for (int i = 0; i < 15; ++i) if (i != 8 && !std::isdigit((unsigned char)n[(size_t)i])) return false;
   const std::string r = n.substr(16);
   if (r != "launch" && r != "import" && r != "restore") return false;
+  {   // a real date and time, not just digits
+    const int mo = std::atoi(n.substr(4, 2).c_str()), d = std::atoi(n.substr(6, 2).c_str());
+    const int h = std::atoi(n.substr(9, 2).c_str()), mi = std::atoi(n.substr(11, 2).c_str()), se = std::atoi(n.substr(13, 2).c_str());
+    if (mo < 1 || mo > 12 || d < 1 || d > 31 || h > 23 || mi > 59 || se > 60) return false;
+  }
   std::tm t{};
   t.tm_year = std::atoi(n.substr(0, 4).c_str()) - 1900;
   t.tm_mon = std::atoi(n.substr(4, 2).c_str()) - 1;
@@ -187,18 +197,74 @@ static bool verify_backup_copy(const fs::path& live_root, const fs::path& copy, 
   return true;
 }
 
-// A copy cut short by a kill leaves "<name>.tmp"; nobody finishes it. Only old ones go (a start in another process may be copying right now).
+// Names of the folders a backup is built in: "<stamp>-<kind>.<token>.tmp" (token: 1 to 16 lowercase hex digits, different for every copy, so two
+// starts never share one), or the older "<stamp>-<kind>.tmp". Anything else ending in ".tmp" is somebody else's and is never touched.
+static bool parse_tmp_name(const std::string& n) {
+  if (n.size() < 5 || n.compare(n.size() - 4, 4, ".tmp") != 0) return false;
+  std::string s = n.substr(0, n.size() - 4);
+  const size_t dot = s.rfind('.');
+  if (dot != std::string::npos) {
+    const std::string tok = s.substr(dot + 1);
+    if (tok.empty() || tok.size() > 16 || tok.find_first_not_of("0123456789abcdef") != std::string::npos) return false;
+    s.resize(dot);
+  }
+  return parse_name(s, nullptr, nullptr);
+}
+
+// The newest modification time anywhere in a folder tree: a copy that is still running keeps writing files, so this stays recent while it works (a
+// folder's own time only changes when an entry is added, and one big file can take long). Unreadable = treated as "now": when in doubt, leave it.
+static fs::file_time_type newest_mtime(const fs::path& d) {
+  std::error_code ec;
+  fs::file_time_type best = fs::last_write_time(d, ec);
+  if (ec) return fs::file_time_type::clock::now();
+  for (fs::recursive_directory_iterator it(d, fs::directory_options::skip_permission_denied, ec), end; !ec && it != end; it.increment(ec)) {
+    std::error_code e2;
+    const auto t = fs::last_write_time(it->path(), e2);
+    if (e2) return fs::file_time_type::clock::now();
+    if (t > best) best = t;
+  }
+  if (ec) return fs::file_time_type::clock::now();
+  return best;
+}
+
+constexpr auto kStaleTmpAge = std::chrono::hours(1);
+
+// A copy cut short by a kill leaves its ".tmp" folder; nobody finishes it. Only our own naming, only when nothing inside has been written for an
+// hour (a start in another process may be copying right now), and never a link.
 static void remove_stale_tmp(const fs::path& br) {
   std::error_code ec;
   for (fs::directory_iterator it(br, ec), end; !ec && it != end; it.increment(ec)) {
     std::error_code e2;
     const std::string n = it->path().filename().string();
-    if (n.size() < 5 || n.compare(n.size() - 4, 4, ".tmp") != 0 || !it->is_directory(e2)) continue;
-    const auto lw = fs::last_write_time(it->path(), e2);
-    if (e2 || fs::file_time_type::clock::now() - lw < std::chrono::hours(1)) continue;
+    if (!parse_tmp_name(n)) continue;
+    const auto st = fs::symlink_status(it->path(), e2);
+    if (e2 || st.type() != fs::file_type::directory) continue;
+    if (fs::file_time_type::clock::now() - newest_mtime(it->path()) < kStaleTmpAge) continue;
     fs::remove_all(it->path(), e2);
     log("save backup: removed the unfinished copy %s", n.c_str());
   }
+}
+
+// A new empty folder for one copy, created atomically (create_directory fails when the name is taken), never one another process owns.
+static fs::path create_unique_tmp(const fs::path& br, const std::string& name, std::error_code& ec) {
+  static std::atomic<unsigned> counter{0};
+  std::random_device rd;
+  for (int i = 0; i < 64; i++) {
+#ifdef _WIN32
+    const unsigned long long pid = (unsigned long long)GetCurrentProcessId();
+#else
+    const unsigned long long pid = (unsigned long long)::getpid();
+#endif
+    const uint32_t tok = (uint32_t)rd() ^ (uint32_t)(pid * 2654435761u) ^ (counter.fetch_add(1) * 40503u) ^ (uint32_t)std::chrono::steady_clock::now().time_since_epoch().count();
+    char t[16];
+    std::snprintf(t, sizeof t, "%08x", tok);
+    const fs::path p = br / (name + "." + t + ".tmp");
+    ec.clear();
+    if (fs::create_directory(p, ec)) return p;
+    if (ec) return fs::path();
+  }
+  ec = std::make_error_code(std::errc::file_exists);
+  return fs::path();
 }
 
 // A save looks damaged when a user folder with generations has none the game could load (a torn or missing CURRENT with no valid
@@ -245,9 +311,7 @@ bool make(const std::string& save_root, const char* reason, std::string* made, s
   std::string name = stamp_now(reason);
   fs::path fin = br / name;
   if (fs::exists(fin, ec)) return true;   // one taken this second for the same reason already
-  fs::path tmp = br / (name + ".tmp");
   remove_stale_tmp(br);
-  fs::remove_all(tmp, ec);
   {   // do not start a copy the disk clearly cannot hold; nothing is deleted to make room (retention is the only thing that deletes)
     const uint64_t need = estimate_backup_bytes(save_root);
     const uint64_t margin = std::max<uint64_t>(need / 10, 16ull << 20);
@@ -258,6 +322,8 @@ bool make(const std::string& save_root, const char* reason, std::string* made, s
       return false;
     }
   }
+  const fs::path tmp = create_unique_tmp(br, name, ec);
+  if (tmp.empty()) { E = "cannot create a folder for the copy in " + S(br) + ": " + ec.message(); return false; }
   if (!profiles::copy_consistent(save_root, S(tmp), &E)) {
     fs::remove_all(tmp, ec);
     if (E.empty()) E = "the copy failed";
@@ -271,7 +337,13 @@ bool make(const std::string& save_root, const char* reason, std::string* made, s
     return false;
   }
   fs::rename(tmp, fin, ec);
-  if (ec) { E = "cannot finish " + name + ": " + ec.message(); fs::remove_all(tmp, ec); return false; }
+  if (ec) {
+    std::error_code e3;
+    fs::remove_all(tmp, e3);
+    if (fs::is_directory(fin, e3)) return true;   // another start finished a backup with this name a moment ago: that one stands, ours is dropped
+    E = "cannot finish " + name + ": " + ec.message();
+    return false;
+  }
   if (made) *made = name;
   prune(save_root, keep, std::strcmp(reason, "launch") != 0);
   return true;
