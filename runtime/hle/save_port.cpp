@@ -3,6 +3,7 @@
 #include "save_port.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -22,6 +23,11 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
+
+#include "hle_host.h"   // try_acquire_save_lock: the flock the running game holds (runtime/hle/linux/hle_host_posix.cpp)
 #endif
 
 namespace hle {
@@ -242,7 +248,9 @@ void flush_path(const fs::path& p) {
   HANDLE h = CreateFileW(p.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
   if (h != INVALID_HANDLE_VALUE) { FlushFileBuffers(h); CloseHandle(h); }
 #else
-  (void)p;
+  // fsync the finished file (or folder): a restore or import must not be reported done while its bytes are only in the page cache.
+  int fd = ::open(p.c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd >= 0) { while (::fsync(fd) != 0 && errno == EINTR) {} ::close(fd); }
 #endif
 }
 bool replace_file(const fs::path& from, const fs::path& to) {
@@ -316,7 +324,18 @@ struct FolderLock {
   ~FolderLock() { if (h != INVALID_HANDLE_VALUE) CloseHandle(h); }
 };
 #else
-struct FolderLock { bool open(const fs::path&) { return true; } };
+// The running game holds an exclusive flock on <save_root>/.snap.lock (hle_host_posix.cpp try_acquire_save_lock, from fs_core.cpp mount_save). Take the
+// same lock for the import so the game cannot start mid-write and an import cannot run under a running game; false = held by a game (or unusable).
+// flock locks belong to the open file description, so this also conflicts with a mount in this process and dies with the process, like the Windows one.
+struct FolderLock {
+  void* h = nullptr;
+  bool open(const fs::path& root) {
+    std::error_code ec;
+    fs::create_directories(root, ec);
+    return hle::host::try_acquire_save_lock(S(root / ".snap.lock"), &h) == 0;
+  }
+  ~FolderLock() { if (h) hle::host::release_save_lock(h); }
+};
 #endif
 
 const char* kDefaultUid = "534e4150524543310000000000000001";

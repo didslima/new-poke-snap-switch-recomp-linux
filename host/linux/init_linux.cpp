@@ -15,6 +15,7 @@
 #include "hle/hle.h"
 #include "hle/hle_config.h"
 #include "hle/live.h"
+#include "hle/save_backup.h"
 #include "loader.h"
 #include "nvn/nvn_host.h"
 #include "os/os.h"
@@ -271,6 +272,8 @@ bool init_guest_runtime(const BootOpts &opts, bool validate_archives, InitResult
     hle::init_trace_from_env();
     hle::load_config("");
     hle::activate_profiles();
+    hle::savebackup::backup_at_launch();       // copy of the save into the profile's backup folder (save_backup_keep, default 10; 0 = off); a failure never blocks the start
+    hle::savebackup::apply_queued_restore();   // a restore picked in the F1 menu of the last run (docs/save-backups.md); takes the save lock and keeps the old save
     // Apply the profile's frame-rate target before the first NVN present. The present hook also
     // calls this helper so changes made in the live options menu take effect without restarting.
     apply_frame_rate_target();

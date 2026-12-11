@@ -3,6 +3,8 @@
 #include "save_backup.h"
 
 #include <algorithm>
+#include <chrono>
+#include <thread>
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
@@ -236,9 +238,7 @@ void apply_queued_restore() {
     running = false;
     ok = restore(root, name, &rep, &err, &running);
     if (ok || !running) break;
-#ifdef _WIN32
-    Sleep(500);
-#endif
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));   // the loop below must really wait on every OS (it did nothing off Windows)
   }
   if (ok) log("save restore: %s put back as a new generation (the previous save is kept as an older generation and as a restore backup)", name.c_str());
   else log("save restore: FAILED for %s: %s (the save was not changed)", name.c_str(), err.c_str());

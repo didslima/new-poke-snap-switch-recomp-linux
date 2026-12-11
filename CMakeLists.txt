@@ -232,6 +232,10 @@ if(UNIX AND NOT APPLE)
     runtime/hle/linux/hle_host_posix.cpp runtime/hle/linux/input_backend_sdl3.cpp
     generated/unimplemented.cpp)
 
+  # Whole-save backups, save import/export and the zip reader. These files carry the Windows branch too (#ifdef _WIN32, which is why the
+  # manifest classes them "windows"); the POSIX branches use the same flock as the game (hle_host_posix.cpp try_acquire_save_lock) and fsync.
+  set(SNAP_LINUX_SAVE_SOURCES runtime/hle/save_backup.cpp runtime/hle/save_port.cpp runtime/hle/sync_backup.cpp runtime/hle/zip_read.cpp)
+
   set(SNAP_LINUX_AUDIO_SOURCES
     host/abi_audio.cpp
     runtime/audio/audio_out.cpp
@@ -244,6 +248,7 @@ if(UNIX AND NOT APPLE)
                  host/linux/init_linux.cpp host/linux/hooks_mods_stub.cpp host/linux/window_sdl3.cpp
                  host/loader.cpp host/hooks.cpp host/guest_tls_hooks.cpp host/mods/drpfast.cpp host/mods/uipace.cpp host/mods/ride_mouse_cam.cpp
                  host/mods/photoexport.cpp host/linux/photoexport_posix.cpp
+                 ${SNAP_LINUX_SAVE_SOURCES}
                  host/abi_audio.cpp runtime/audio/linux/audio_sdl3.cpp runtime/hle/linux/input_backend_sdl3.cpp
                  generated/unimplemented.cpp generated/boot/nvn_bridge.cpp)
     target_compile_definitions(snap_boot_linux PRIVATE SNAP_LINUX_HAS_AOT=1)
@@ -291,6 +296,7 @@ if(UNIX AND NOT APPLE)
                host/loader.cpp host/elf_check.cpp host/hooks.cpp
                host/guest_tls_hooks.cpp host/mods/drpfast.cpp host/mods/uipace.cpp
                host/mods/photoexport.cpp host/linux/photoexport_posix.cpp
+               ${SNAP_LINUX_SAVE_SOURCES}
                host/abi_audio.cpp generated/unimplemented.cpp generated/boot/nvn_bridge.cpp)
   target_include_directories(snap_init_linux_test PRIVATE host)
   target_compile_options(snap_init_linux_test PRIVATE -w)
@@ -317,6 +323,11 @@ if(UNIX AND NOT APPLE)
   snap_os_test(snap_hid_linux_test tests/platform/hid_linux_test.cpp host/mods/ride_mouse_cam.cpp ${SNAP_LINUX_HLE_CORE_SOURCES} runtime/os/perf.cpp runtime/os/linux/os_host_posix.cpp)
   target_compile_options(snap_hid_linux_test PRIVATE -w)
   add_test(NAME hid_linux COMMAND snap_hid_linux_test)
+
+  # Whole-save backups, save import/export, zip profile backups: upstream's test bodies plus the "game holds the save" cases Windows-only there.
+  snap_os_test(snap_save_backup_linux_test tests/platform/save_backup_linux_test.cpp ${SNAP_LINUX_HLE_CORE_SOURCES} ${SNAP_LINUX_SAVE_SOURCES} runtime/os/perf.cpp runtime/os/linux/os_host_posix.cpp)
+  target_compile_options(snap_save_backup_linux_test PRIVATE -w)
+  add_test(NAME save_backup_linux COMMAND snap_save_backup_linux_test)
 
   snap_os_test(snap_sdl3_backend_linux_test tests/platform/sdl3_backend_linux_test.cpp ${SNAP_LINUX_HLE_CORE_SOURCES} runtime/os/perf.cpp runtime/os/linux/os_host_posix.cpp)
   target_compile_options(snap_sdl3_backend_linux_test PRIVATE -w)
