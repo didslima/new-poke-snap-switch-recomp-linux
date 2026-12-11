@@ -62,6 +62,11 @@ if(UNIX AND NOT APPLE)
   target_compile_features(snap_json_lite_test PRIVATE cxx_std_20)
   add_test(NAME json_lite COMMAND snap_json_lite_test)
 
+  add_executable(snap_pipe_policy_test tests/nvn/pipe_policy_test.cpp)
+  target_include_directories(snap_pipe_policy_test PRIVATE runtime/nvn runtime/hle)
+  target_compile_features(snap_pipe_policy_test PRIVATE cxx_std_20)
+  add_test(NAME pipe_policy COMMAND snap_pipe_policy_test)
+
   # The neutral OS interface with the POSIX headers included first (the R_OK macro collision of stage 2) and the HostCtx layout contract.
   add_executable(snap_os_posix_header_test tests/platform/os_posix_header_test.cpp)
   target_include_directories(snap_os_posix_header_test PRIVATE runtime)
