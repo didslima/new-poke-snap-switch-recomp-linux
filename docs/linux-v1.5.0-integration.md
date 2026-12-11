@@ -41,3 +41,9 @@ NTFS compression of HD packs, Windows-only frame-generation fixes. What each ite
 `ctest` in a Linux container: the new targets are `pipe_policy`, `hdrphoto_linux`, `save_backup_linux`, `mods_linux`, `mods_cli_linux`, `cli_flags_linux`, `cli_precedence_linux`, `config_compat_linux`
 (and `hooks_linux` extended). Two older failures are not from this port: `audio_core_linux` (a mute-ramp check) and `source_classification` (two `_WIN32` mentions in shared files); `audio_sdl3_linux` is timing-sensitive.
 There is no CI workflow in this repository: nothing here was checked by CI.
+
+## Building on the Ubuntu 22.04 baseline
+
+Checked in an `ubuntu:22.04` image (glibc 2.35, clang 14, cmake 3.22, SDL3 3.4.20 built from source): the whole tree compiles and the test suite runs. Two things the stock packages do not give you:
+`runtime/nvn/upscale/upscale.cpp` needs Vulkan headers newer than Ubuntu's `libvulkan-dev` (1.3.204; Vulkan-Headers 1.3.280 was used), and SDL3 is not packaged (build it, `-DSDL_X11_XTEST=OFF` if `libxtst-dev` is missing).
+A runner linked there needs at most GLIBC 2.34, GLIBCXX 3.4.30 and CXXABI 1.3.7, so the documented baseline (glibc 2.35) is not raised.
