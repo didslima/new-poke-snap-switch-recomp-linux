@@ -99,7 +99,17 @@ and edits `mods.json`, but **does not load or apply packs when the game runs** y
   lock taken waits up to 30 seconds, then stops with "another --mods command has held ..." and writes nothing (run it again). The lock goes away with the process,
   however it ends. `mods.json.lock` is opened without following links and must be a plain file; a link or a folder with that name is refused and nothing it points
   at is touched. It is created with mode 0600 and stays in the folder (it is empty; deleting it is harmless). The lock is advisory: it holds back other `--mods`
-  commands, not an editor or a script that writes `mods.json` without it.
+  commands and the in-game Mods tab (next item), not an editor or a script that writes `mods.json` without it: such a write can still be lost if it lands between a
+  command's last check and its rename, or it can overwrite a command's result; neither side is told. A `mods.json.lock` that is a pipe, a link or a folder is refused at
+  once (exit 1 and an error), it never waits. A mistyped command (missing or extra arguments, or a direction other than `up`, `down`, `top`, `bottom` or a number)
+  exits with 2 and a usage line **before** anything is created: no `mods` folder, no lock file, no temporary file, and `mods.json` is not read.
+- **The in-game Mods tab uses the same writer.** Its arrows and on/off boxes call the same function as `--mods` (`mods::save_order`): it takes `mods.json.lock` before it
+  reads the file, replaces only the `"packs"` value, so comments, other keys and numbers stay byte for byte, refuses a link and a file it cannot keep intact, uses a
+  unique exclusive temporary file and removes it on failure. The tab also remembers which `mods.json` it showed (size, time, inode): when something else has changed the
+  file since, the save is refused with the file untouched, the tab says "mods.json was changed by something else since this list was read, so your change was not saved"
+  and shows the file as it is now, so a list on screen cannot silently undo a newer `--mods` change; make the change again. If the lock stays held for over 30 seconds,
+  or the file is a link or not valid JSON, the tab shows "Could not save mods.json: ..." and nothing is written. The tab waits for the lock on the game's UI thread, so
+  a lock held by a stuck command freezes the menu for up to 30 seconds. Limits are the same as above: an editor that does not use the lock is not held back.
 - **How it is written:** the new file is created next to `mods.json` under a name nobody else has (exclusive create, no links followed), flushed, checked to read
   back as the old file with only `"packs"` changed, and renamed over `mods.json` only if `mods.json` is still the file that was read (same inode, size and time).
   That last check is what protects against a hand edit made while the command runs: if the file changed, the command says so and writes nothing; run it again.

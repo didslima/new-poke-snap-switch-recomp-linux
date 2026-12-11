@@ -1153,6 +1153,7 @@ double now_secs() { return std::chrono::duration<double>(std::chrono::steady_clo
 std::vector<ModRow> g_mods;
 double g_mods_loaded = -100;
 std::string g_mods_root;
+std::string g_mods_stamp;   // mods::file_stamp when the list was read: a save refuses when mods.json is no longer that file
 std::string g_mods_msg;
 bool g_mods_err = false;
 
@@ -1166,6 +1167,7 @@ std::string read_all(const fs::path& p) {
 void mods_reload() {
   g_mods_loaded = now_secs();
   g_mods_root = mods::default_root();
+  g_mods_stamp = mods::file_stamp(g_mods_root);   // before the file is read: a change in between is seen at the next save
   g_mods.clear();
   std::error_code ec;
   std::vector<std::pair<std::string, bool>> order;
@@ -1217,30 +1219,26 @@ std::string mods_state() {
   return s;
 }
 
+// The same writer as `--mods` (mods::save_order): it takes mods.json.lock first, replaces only the "packs" value of the file as it is now, keeps every comment,
+// unknown key and number, and refuses a link or a file it cannot keep intact. It also refuses when mods.json changed since this list was read.
 bool mods_save() {
-  hle::Json j = hle::Json::object();
-  hle::Json arr = hle::Json::array();
+  std::vector<mods::OrderEntry> rows;
   for (auto& r : g_mods) {
-    hle::Json e = hle::Json::object();
-    e.set("id", hle::Json::string(r.id));
-    e.set("enabled", hle::Json::boolean_(r.enabled));
-    arr.a.push_back(e);
+    mods::OrderEntry e;
+    e.id = r.id;
+    e.enabled = r.enabled;
+    rows.push_back(e);
   }
-  j.set("packs", arr);
-  std::string out;
-  hle::json_dump(j, out);
-  out += "\n";
-  std::error_code ec;
-  fs::create_directories(g_mods_root, ec);
-  const fs::path p = fs::path(g_mods_root) / "mods.json", tmp = fs::path(g_mods_root) / "mods.json.tmp";
-  {
-    std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
-    f << out;
-    if (!f.good()) { g_mods_msg = sub(tr("Could not write mods.json in %s"), g_mods_root); g_mods_err = true; return false; }
+  std::string err;
+  if (!mods::save_order(g_mods_root, rows, &err, &g_mods_stamp)) {
+    const bool changed = err.find("changed by something else") != std::string::npos;
+    g_mods_msg = changed ? tr("mods.json was changed by something else since this list was read, so your change was not saved. The list shows the file as it is now.")
+                         : sub(tr("Could not save mods.json: %s"), err);
+    g_mods_err = true;
+    if (changed) mods_reload();
+    return false;
   }
-  fs::rename(tmp, p, ec);
-  if (ec) { fs::remove(p, ec); fs::rename(tmp, p, ec); }
-  if (ec) { g_mods_msg = sub(tr("Could not replace mods.json: %s"), ec.message()); g_mods_err = true; return false; }
+  g_mods_stamp = mods::file_stamp(g_mods_root);
   g_mods_msg = tr("Saved mods.json. The change applies after a restart.");
   g_mods_err = false;
   return true;

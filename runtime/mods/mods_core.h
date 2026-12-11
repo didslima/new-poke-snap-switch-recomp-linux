@@ -84,7 +84,13 @@ std::vector<OrderEntry> list_order(const std::string& root, std::vector<std::str
 // object, is a link, has "packs" twice, a comment or an unknown key inside "packs", or two pack ids differ only in capitals) nothing is written, the file
 // keeps its bytes, and false + err says why. The new file is written next to it under a unique name, flushed, and renamed over it only if the file is
 // still the one that was read. docs/mods.md "Linux".
-bool save_order(const std::string& root, const std::vector<OrderEntry>& visible, std::string* err);
+//
+// The same function is what the in-game Mods tab uses (nothing else writes mods.json): it takes mods.json.lock before it looks at the file and holds it until the
+// rename is done. `loaded_stamp` (from file_stamp() when the list was read) makes the write refuse, with the file untouched, when mods.json is no longer the file the
+// list was read from (a --mods command or an editor changed it since), so a list on screen cannot silently undo a newer change.
+bool save_order(const std::string& root, const std::vector<OrderEntry>& visible, std::string* err, const std::string* loaded_stamp = nullptr);
+// A short text that changes when mods.json is replaced or edited (size, time, inode); "absent" when there is no file; "unreadable" when it is a link or not a plain file.
+std::string file_stamp(const std::string& root);
 // Tests only: called with the path of the finished temporary file just before it replaces mods.json (nullptr: none).
 void set_test_hook_before_replace(void (*hook)(const std::string& tmp_path));
 void set_test_lock_wait_ms(int ms);   // tests: how long an edit waits for another edit's lock (default 30000)

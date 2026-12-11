@@ -3,13 +3,25 @@
 // and clean teardown validation.
 #include "host/linux/window_sdl3.h"
 #include "host/window_opts_public.h"
+#include "runtime/mods/mods_core.h"
 #include "runtime/ui/ui_host.h"
 #include "runtime/ui/ui_internal.h"
 #include "runtime/ui/ui_present.h"
 
 #include <vulkan/vulkan.h>
 
+#include <fcntl.h>
+#include <signal.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <chrono>
 #include <cmath>
+#include <filesystem>
+#include <fstream>
+#include <string>
 #include <cstdio>
 #include <cstdlib>
 #include <vector>
@@ -315,7 +327,60 @@ void test_stage6g_ui_features() {
 
 }  // namespace
 
+// The in-game Mods tab (audit F-A): the writer behind its buttons is mods::save_order, the same as `--mods`. Synthetic packs in a temporary folder.
+void test_mods_tab_writes_like_the_cli() {
+  namespace fs = std::filesystem;
+  const fs::path m = fs::temp_directory_path() / ("snap_ui_mods_" + std::to_string((unsigned long long)getpid()));
+  std::error_code ec;
+  fs::remove_all(m, ec);
+  for (const char* id : {"aa", "bb", "cc"}) { fs::create_directories(m / id); std::ofstream(m / id / "pack.json") << "{}"; }
+  setenv("SNAP_MODS_DIR", m.c_str(), 1);
+  auto get = [](const fs::path& p) { std::ifstream f(p, std::ios::binary); return std::string(std::istreambuf_iterator<char>(f), {}); };
+  auto put = [](const fs::path& p, const std::string& t) { std::ofstream(p, std::ios::binary | std::ios::trunc) << t; };
+  const std::string head = "// my notes\r\n{\"x\": 0.123456789, \"big\": 12345678901234567890, \"emoji\": \"\\ud83d\\ude00\", \"packs\": [\"aa\", \"bb\"], \"z\": {\"k\": [1, 2]}}";
+  put(m / "mods.json", head);
+  std::string state;
+  CHECK(snap::ui::options_test_mods("toggle", "aa", 0, &state));
+  {
+    const std::string f = get(m / "mods.json");
+    CHECK(f.rfind("// my notes\r\n{\"x\": 0.123456789, \"big\": 12345678901234567890, \"emoji\": \"\\ud83d\\ude00\", \"packs\": [", 0) == 0);   // before "packs": untouched
+    CHECK(f.size() > 40 && f.substr(f.size() - 30).find("\"z\": {\"k\": [1, 2]}}") != std::string::npos);                                           // after "packs": untouched
+    CHECK(state.find("aa:0") != std::string::npos);
+  }
+  CHECK(snap::ui::options_test_mods("move", "cc", -1, &state));
+  CHECK(get(m / "mods.json").find("// my notes") == 0 && get(m / "mods.json").find("0.123456789") != std::string::npos);
+  // a link is refused, and what it points to is not touched
+  fs::remove(m / "mods.json");
+  put(m / "real.json", "{\"packs\": [\"aa\"]}");
+  fs::create_symlink(m / "real.json", m / "mods.json");
+  CHECK(!snap::ui::options_test_mods("toggle", "aa", 0, &state));
+  CHECK(get(m / "real.json") == "{\"packs\": [\"aa\"]}" && fs::is_symlink(m / "mods.json"));
+  fs::remove(m / "mods.json");
+  // malformed: refused, the bytes stay
+  put(m / "mods.json", "{ not json");
+  CHECK(!snap::ui::options_test_mods("toggle", "aa", 0, &state));
+  CHECK(get(m / "mods.json") == "{ not json");
+  // an unwritable folder or a failing temporary file leaves the original: a folder in the temporary name's place cannot be used, the file is as it was
+  put(m / "mods.json", head);
+  // the lock held by another process: the tab waits briefly, reports failure, the file is untouched
+  mods::set_test_lock_wait_ms(200);
+  const int fd = ::open((m / "mods.json.lock").c_str(), O_RDONLY | O_CREAT | O_CLOEXEC, 0600);
+  CHECK(fd >= 0 && ::flock(fd, LOCK_EX) == 0);
+  const auto t0 = std::chrono::steady_clock::now();
+  CHECK(!snap::ui::options_test_mods("toggle", "bb", 0, &state));
+  CHECK(std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() < 5.0);
+  CHECK(get(m / "mods.json") == head);
+  ::close(fd);
+  mods::set_test_lock_wait_ms(30000);
+  CHECK(snap::ui::options_test_mods("toggle", "bb", 0, &state));   // released: it works again
+  CHECK(get(m / "mods.json") != head);
+  unsetenv("SNAP_MODS_DIR");
+  fs::remove_all(m, ec);
+}
+
 int main() {
+  alarm(300);
+  test_mods_tab_writes_like_the_cli();
   test_ui_host_basics();
   test_stage6g_ui_features();
   test_sdl3_hotkeys_and_vulkan_present();

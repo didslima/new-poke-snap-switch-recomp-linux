@@ -626,6 +626,10 @@ bool identify(const fs::path& f, FileIdent* id, std::string* why) {
 #endif
   return true;
 }
+std::string ident_text(const FileIdent& i) {
+  if (!i.present) return "absent";
+  return std::to_string(i.size) + ":" + std::to_string((long long)i.mtime.time_since_epoch().count()) + ":" + std::to_string(i.ino) + ":" + std::to_string(i.dev);
+}
 bool same_ident(const FileIdent& a, const FileIdent& b) { return a.present == b.present && a.size == b.size && a.mtime == b.mtime && a.ino == b.ino && a.dev == b.dev; }
 
 // A new file that nobody else can have made (O_EXCL), that is not a link (O_NOFOLLOW), with its bytes on disk before it is used.
@@ -693,7 +697,7 @@ bool take_edit_lock(const fs::path& root, EditLock* l, std::string* why) {
   return true;
 #else
   const fs::path p = root / "mods.json.lock";
-  const int fd = ::open(p.c_str(), O_RDONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+  const int fd = ::open(p.c_str(), O_RDONLY | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0600);   // O_NONBLOCK: a pipe with this name is refused below, not waited for
   if (fd < 0) { *why = "could not open the lock file " + p.string() + ": " + std::strerror(errno) + ". A link or a folder with that name is refused"; return false; }
   struct stat sb;
   if (::fstat(fd, &sb) != 0 || !S_ISREG(sb.st_mode)) { ::close(fd); *why = p.string() + " is not a plain file, so it cannot be the lock"; return false; }
@@ -717,7 +721,7 @@ void set_test_hook_before_replace(void (*hook)(const std::string&)) { g_before_r
 void set_test_lock_wait_ms(int ms) { g_lock_wait_ms = ms; }
 
 // The write itself. The caller holds the edit lock (a command takes it BEFORE it reads the order it is going to change; see cli()).
-static bool save_order_locked(const std::string& root, const std::vector<OrderEntry>& visible, std::string* err) {
+static bool save_order_locked(const std::string& root, const std::vector<OrderEntry>& visible, std::string* err, const std::string* loaded_stamp = nullptr) {
   auto refuse = [&](const std::string& m) { if (err) *err = m; return false; };
   const fs::path f = fs::path(root) / "mods.json";
   std::string why;
@@ -728,6 +732,8 @@ static bool save_order_locked(const std::string& root, const std::vector<OrderEn
   }
   FileIdent before;
   if (!identify(f, &before, &why)) return refuse(why);
+  if (loaded_stamp && ident_text(before) != *loaded_stamp)
+    return refuse(f.string() + " was changed by something else since the list you changed was read, so your change was not saved and the file is as that other change left it. Look at the list again and repeat the change");
   std::string text;
   hle::Json doc = hle::Json::object();
   if (before.present) {
@@ -834,13 +840,20 @@ static bool save_order_locked(const std::string& root, const std::vector<OrderEn
   return true;
 }
 
-bool save_order(const std::string& root, const std::vector<OrderEntry>& visible, std::string* err) {
+std::string file_stamp(const std::string& root) {
+  FileIdent id;
+  std::string why;
+  if (!identify(fs::path(root) / "mods.json", &id, &why)) return "unreadable";
+  return ident_text(id);
+}
+
+bool save_order(const std::string& root, const std::vector<OrderEntry>& visible, std::string* err, const std::string* loaded_stamp) {
   std::error_code dec;
   fs::create_directories(fs::path(root), dec);
   EditLock lock;
   std::string why;
   if (dec || !take_edit_lock(fs::path(root), &lock, &why)) { if (err) *err = dec ? "cannot create " + root + ": " + dec.message() : why; return false; }
-  return save_order_locked(root, visible, err);
+  return save_order_locked(root, visible, err, loaded_stamp);
 }
 
 std::vector<PairCount> conflict_pairs(const Index& ix) {
@@ -870,6 +883,18 @@ std::string cli(const std::string& root, const std::vector<std::string>& args, i
       "The first pack wins when two change the same file. These commands only edit mods.json (order and on/off); a build that loads packs reads it at its next start.\n"
       "mods.json is never overwritten when it cannot be read: fix the reported error and run the command again.\n";
   const std::string verb = args.empty() ? "list" : lower(args[0]);
+  {   // the command's own syntax first: a mistyped command creates nothing (no folder, no lock file) and exits with the usage code
+    const bool writes = verb == "enable" || verb == "disable" || verb == "order" || verb == "move";
+    bool syntax_ok = true;
+    if (verb == "enable" || verb == "disable" || verb == "order") syntax_ok = args.size() >= 2;
+    else if (verb == "move") {
+      const std::string w = args.size() == 3 ? lower(args[2]) : std::string();
+      syntax_ok = args.size() == 3 && (w == "up" || w == "down" || w == "top" || w == "bottom" || (!w.empty() && w.size() < 5 && w.find_first_not_of("0123456789") == std::string::npos));
+    }
+    if (writes && !syntax_ok) { out += usage + "\n"; *code = 2; return out; }
+    std::error_code dec;
+    if (writes && !fs::is_directory(fs::path(root), dec)) { out += "no such pack: " + args[1] + "\n"; *code = 2; return out; }   // no mods folder: no pack to name, nothing to lock
+  }
   // An edit is one step: read the order, change it, write it. The lock is taken before the read, so a change another command makes in between cannot be lost.
   EditLock edit_lock;
   if (verb == "enable" || verb == "disable" || verb == "order" || verb == "move") {

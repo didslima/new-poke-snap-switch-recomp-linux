@@ -2,12 +2,14 @@
 // `--mods` on Linux (host/linux/mods_cli_linux.cpp over runtime/mods/mods_core.cpp): the folder it picks, and the behaviours that only exist on a
 // case-sensitive file system. The command's own logic (list/conflicts/order/move/enable/disable) is covered by tests/mods/mods_tests.cpp.
 #include <fcntl.h>
+#include <chrono>
 #include <signal.h>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -40,6 +42,7 @@ static std::vector<std::vector<std::string>> writers_for_case() {
 }
 
 int main() {
+  alarm(240);   // nothing in this test may wait forever: a hang is killed by the signal and shows as a failed test
   const fs::path base = fs::temp_directory_path() / ("snap_mods_cli_" + std::to_string((unsigned long long)getpid()));
   fs::remove_all(base);
   // Never touch the real user data: the HLE config derives its data folder from XDG_DATA_HOME / HOME, so point both at the test's own folder first.
@@ -507,6 +510,187 @@ int main() {
       struct stat sb;
       CHECK(::stat(lk.c_str(), &sb) == 0 && S_ISREG(sb.st_mode) && (sb.st_mode & 0777) == 0600);   // made by the first successful edit, private to the user
     }
+    setenv("SNAP_MODS_DIR", (base / "m").c_str(), 1);
+  }
+
+  // 6f. (F-C) a lock file that is not a plain file is refused at once; (F-D) a mistyped command creates nothing
+  {
+    const fs::path m6 = base / "m6";
+    setenv("SNAP_MODS_DIR", m6.c_str(), 1);
+    // F-D: no mods folder at all
+    fs::remove_all(m6);
+    for (const auto& a : std::vector<std::vector<std::string>>{{"enable"}, {"disable"}, {"order"}, {"move"}, {"move", "aa"}, {"move", "aa", "sideways"}, {"move", "aa", "top", "extra"}, {"move", "aa", "123456"}}) {
+      std::string o = run(a, &code);
+      CHECK_EQ(code, 2);
+      CHECK(has(o, "usage:"));
+      CHECK(!fs::exists(m6));   // no folder, no lock file, no mods.json
+    }
+    for (const auto& a : std::vector<std::vector<std::string>>{{"enable", "aa"}, {"disable", "aa"}, {"order", "aa"}, {"move", "aa", "top"}}) {
+      std::string o = run(a, &code);
+      CHECK_EQ(code, 2);
+      CHECK(has(o, "no such pack"));
+      CHECK(!fs::exists(m6));
+    }
+    // F-D: a folder with packs and a mods.json: nothing is created or changed either
+    reset_packs(m6);
+    const std::string mj = "// keep\n{\"packs\": [\"aa\"], \"n\": 1.50}";
+    put(m6 / "mods.json", mj);
+    auto snapshot = [&]() { std::string r; std::vector<std::string> v; for (auto& e : fs::recursive_directory_iterator(m6)) v.push_back(e.path().string() + (e.is_regular_file() ? ":" + std::to_string(fs::file_size(e.path())) : "")); std::sort(v.begin(), v.end()); for (auto& x : v) r += x + "\n"; return r; };
+    const std::string snap0 = snapshot();
+    for (const auto& a : std::vector<std::vector<std::string>>{{"enable"}, {"disable"}, {"order"}, {"move"}, {"move", "aa"}, {"move", "aa", "sideways"}, {"move", "aa", "top", "x"}}) {
+      std::string o = run(a, &code);
+      CHECK_EQ(code, 2);
+      CHECK(has(o, "usage:"));
+      CHECK(snapshot() == snap0 && get(m6 / "mods.json") == mj);
+      CHECK(!fs::exists(m6 / "mods.json.lock"));
+    }
+    // F-C: a pipe, a link, a folder and a plain file with the lock's name
+    {
+      const fs::path lk = m6 / "mods.json.lock";
+      CHECK(::mkfifo(lk.c_str(), 0600) == 0);
+      const auto t0 = std::chrono::steady_clock::now();
+      std::string o = run({"disable", "aa"}, &code);
+      const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+      CHECK(code == 1 && has(o, "lock") && secs < 5.0);
+      CHECK(get(m6 / "mods.json") == mj);
+      fs::remove(lk);
+      fs::create_symlink(base / "no_target", lk);
+      o = run({"disable", "aa"}, &code);
+      CHECK(code == 1 && has(o, "lock file") && !fs::exists(base / "no_target") && get(m6 / "mods.json") == mj);
+      fs::remove(lk);
+      fs::create_directory(lk);
+      o = run({"disable", "aa"}, &code);
+      CHECK(code == 1 && get(m6 / "mods.json") == mj);
+      fs::remove(lk);
+      run({"disable", "aa"}, &code);   // a plain file (made by this run) works, with its private mode
+      CHECK_EQ(code, 0);
+      struct stat sb;
+      CHECK(::stat(lk.c_str(), &sb) == 0 && S_ISREG(sb.st_mode) && (sb.st_mode & 0777) == 0600);
+      // held: the wait ends with the documented message
+      mods::set_test_lock_wait_ms(200);
+      const int fd = ::open(lk.c_str(), O_RDONLY | O_CLOEXEC);
+      CHECK(fd >= 0 && ::flock(fd, LOCK_EX) == 0);
+      const std::string before = get(m6 / "mods.json");
+      o = run({"enable", "aa"}, &code);
+      CHECK(code == 1 && has(o, "another --mods command") && get(m6 / "mods.json") == before);
+      ::close(fd);
+      mods::set_test_lock_wait_ms(30000);
+    }
+    setenv("SNAP_MODS_DIR", (base / "m").c_str(), 1);
+  }
+
+  // 6g. (F-A) the in-game Mods tab writes through mods::save_order: same lock, same text-preserving write. Here the function it calls, with the staleness stamp,
+  // and CLI writers mixed with writers that behave like the tab (read the list and the stamp, change one row, save with the stamp, repeat when told it changed).
+  {
+    const fs::path m7 = base / "m7";
+    setenv("SNAP_MODS_DIR", m7.c_str(), 1);
+    auto setup = [&]() {
+      fs::remove_all(m7);
+      for (int i = 0; i < 6; ++i) put(m7 / ("p" + std::to_string(i)) / "pack.json", "{}");
+      put(m7 / "mods.json", "// head\n{\"x\": 0.123456789, \"big\": 12345678901234567890, \"packs\": []}");
+    };
+    // the stamp: a list read before a change cannot overwrite it
+    setup();
+    {
+      const std::string root = m7.string();
+      std::vector<std::string> warn;
+      const std::string stamp = mods::file_stamp(root);
+      auto rows = mods::list_order(root, warn);
+      CHECK(rows.size() == 6);
+      run({"enable", "p3"}, &code);                       // somebody else changes the file after the list was read
+      CHECK_EQ(code, 0);
+      const std::string after_other = get(m7 / "mods.json");
+      rows[0].enabled = !rows[0].enabled;
+      std::string err;
+      CHECK(!mods::save_order(root, rows, &err, &stamp));
+      CHECK(has(err.c_str(), "changed by something else"));
+      CHECK(get(m7 / "mods.json") == after_other);       // the file is as the other change left it
+      const std::string stamp2 = mods::file_stamp(root);
+      auto rows2 = mods::list_order(root, warn);
+      rows2[0].enabled = !rows2[0].enabled;
+      CHECK(mods::save_order(root, rows2, &err, &stamp2));
+      CHECK(get(m7 / "mods.json").rfind("// head\n{\"x\": 0.123456789, \"big\": 12345678901234567890, \"packs\": [", 0) == 0);   // outside "packs": the same bytes
+      // a symlinked mods.json is refused through this path too, and nothing it points to changes
+      fs::remove(m7 / "mods.json");
+      put(base / "m7_target.json", "{\"packs\": []}");
+      fs::create_symlink(base / "m7_target.json", m7 / "mods.json");
+      CHECK(!mods::save_order(root, rows2, &err, nullptr) && has(err.c_str(), "symbolic link"));
+      CHECK(get(base / "m7_target.json") == "{\"packs\": []}");
+      // the lock: held by another process, the save waits, gives up, and writes nothing
+      fs::remove(m7 / "mods.json");
+      put(m7 / "mods.json", "{\"packs\": []}");
+      mods::set_test_lock_wait_ms(150);
+      const int fd = ::open((m7 / "mods.json.lock").c_str(), O_RDONLY | O_CREAT | O_CLOEXEC, 0600);
+      CHECK(fd >= 0 && ::flock(fd, LOCK_EX) == 0);
+      CHECK(!mods::save_order(root, rows2, &err, nullptr) && has(err.c_str(), "another --mods command"));
+      CHECK(get(m7 / "mods.json") == "{\"packs\": []}");
+      ::close(fd);
+      mods::set_test_lock_wait_ms(30000);
+    }
+    // mixed writers: p0-p2 by the command line, p3-p5 the way the tab works. Every writer ends with "enable" of its own pack; the final file must say so for all six.
+    int refusals_total = 0;
+    const int kReps = 4;
+    for (int rep = 0; rep < kReps; ++rep) {
+      setup();
+      std::fflush(nullptr);
+      std::vector<pid_t> kids;
+      int pfd[2];
+      CHECK(::pipe(pfd) == 0);
+      for (int w = 0; w < 6; ++w) {
+        const pid_t pid = fork();
+        if (pid == 0) {
+          int bad = 0, refused = 0;
+          const std::string id = "p" + std::to_string(w);
+          for (int i = 0; i < 30; ++i) {
+            for (int phase = 0; phase < 2; ++phase) {
+              const bool want = phase == 1;
+              if (w < 3) {
+                int rc = 0;
+                run({want ? "enable" : "disable", id}, &rc);
+                if (rc != 0) ++bad;
+              } else {
+                bool done = false;
+                for (int attempt = 0; attempt < 500 && !done; ++attempt) {
+                  const std::string root = m7.string();
+                  std::vector<std::string> warn;
+                  const std::string stamp = mods::file_stamp(root);
+                  auto rows = mods::list_order(root, warn);
+                  for (auto& r : rows) if (r.id == id) r.enabled = want;
+                  std::string err;
+                  if (mods::save_order(root, rows, &err, &stamp)) done = true;
+                  else if (err.find("changed by something else") != std::string::npos) ++refused;   // not silent: the tab says so and the player repeats
+                  else { ++bad; break; }
+                }
+                if (!done) ++bad;
+              }
+            }
+          }
+          const int r2 = refused > 250 ? 250 : refused;
+          (void)!::write(pfd[1], &r2, sizeof r2);
+          _exit(bad > 100 ? 100 : bad);
+        }
+        kids.push_back(pid);
+      }
+      int failed = 0;
+      for (pid_t k : kids) { int st = 0; waitpid(k, &st, 0); failed += WIFEXITED(st) ? WEXITSTATUS(st) : 100; }
+      for (int w = 0; w < 6; ++w) { int r2 = 0; if (::read(pfd[0], &r2, sizeof r2) == (ssize_t)sizeof r2) refusals_total += r2; }
+      ::close(pfd[0]); ::close(pfd[1]);
+      CHECK_EQ(failed, 0);
+      const std::string fin = get(m7 / "mods.json");
+      CHECK(fin.rfind("// head\n{\"x\": 0.123456789, \"big\": 12345678901234567890, \"packs\": [", 0) == 0);
+      hle::Json j; std::string pe;
+      CHECK(hle::json_parse(fin, j, pe));
+      const hle::Json* pk = j.get("packs");
+      int seen[6] = {0, 0, 0, 0, 0, 0};
+      CHECK(pk && pk->a.size() == 6);
+      if (pk) for (const auto& e : pk->a) {
+        const std::string id = e.get("id") ? e.get("id")->s : "";
+        if (id.size() == 2 && id[1] >= '0' && id[1] <= '5') { ++seen[id[1] - '0']; CHECK(e.get("enabled") && e.get("enabled")->b); }
+      }
+      for (int i = 0; i < 6; ++i) CHECK_EQ(seen[i], 1);
+      CHECK_EQ(tmp_files(m7), 0);
+    }
+    std::printf("    mixed CLI/tab writers: %d repetitions, tab saves refused as stale and repeated %d times, final state correct\n", kReps, refusals_total);
     setenv("SNAP_MODS_DIR", (base / "m").c_str(), 1);
   }
 
