@@ -449,6 +449,9 @@ if(UNIX AND NOT APPLE)
 
   set(SNAP_LINUX_NVN_RENDERER_SOURCES ${SNAP_LINUX_SOURCES})
   list(FILTER SNAP_LINUX_NVN_RENDERER_SOURCES INCLUDE REGEX "^runtime/(nvn|fx/ocean_fft|os|hle|audio|ui|mods)/")
+  # runtime/hle/fs.cpp is classed `windows` in cmake/source_manifest.txt (it has an #ifdef _WIN32 branch), so the selection above leaves it out; this library needs its Linux (#else) branch
+  # (hle::register_fs, snap_fs_state_save), as the save sources are listed explicitly where they are used.
+  list(APPEND SNAP_LINUX_NVN_RENDERER_SOURCES runtime/hle/fs.cpp)
   add_library(snap_nvn_renderer_linux STATIC
     ${SNAP_LINUX_NVN_RENDERER_SOURCES}
     host/linux/window_opts_linux.cpp)
