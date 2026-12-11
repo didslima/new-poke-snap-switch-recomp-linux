@@ -73,8 +73,20 @@ in one top folder (a zipped pack folder works as is). Stored and deflate zips ar
   logged for the first case).
 - Without a `mods.json`, no pack is on except `native-options` (the PC tabs of the options menu), which is on unless
   `mods.json` lists it as disabled.
-- Changes apply at the next game start. There is no hot reload. Nothing in the game files is modified, so turning a pack
-  off is the whole rollback.
+- On Windows, changes apply at the next game start. There is no hot reload. Nothing in the game files is modified, so turning a pack
+  off is the whole rollback. On Linux see the next section.
+
+## Linux
+
+The Linux build has the `--mods` command (`list`, `conflicts`, `order`, `move`, `enable`, `disable`) and nothing else of this system: it reads the packs
+and edits `mods.json`, but **does not load or apply packs when the game runs** yet. What the command prints is the order a build that loads packs would use.
+
+- The mods folder is `$SNAP_MODS_DIR`, else `$XDG_DATA_HOME/SnapRecomp/mods` (`~/.local/share/SnapRecomp/mods`). `--data-dir` does not move it.
+- An edit **never replaces a `mods.json` it cannot read**. If the file is not valid JSON (a trailing comma, a missing bracket) or is not an object, the command
+  prints the file, the parse problem and its offset, exits with status 1 and leaves the file byte for byte as it was. Fix or delete it, then run the command again.
+  Keys other than `packs` (notes, unknown settings) are kept when the file is valid.
+- Pack ids are matched without regard to case (as on Windows). Two packs whose folders differ only in capitals (`foo` and `Foo`) cannot both be ordered, so the
+  command refuses to save, names both, and changes nothing. Rename one of them.
 
 ## Conflicts
 
@@ -117,7 +129,7 @@ One loader, one `mods.json`: every way below reads and writes the same file and 
 
 **On Linux.** Only the command line is available: `snap_boot_linux --mods list|conflicts|order|move|enable|disable` (or the same arguments after the
 AppImage), with the same output and exit codes. There is no launcher page, no Which pack wins preview and no F1 conflict list in this build. The
-mods folder is `$SNAP_MODS_DIR`, else `<data folder>/mods` (`$XDG_DATA_HOME/SnapRecomp/mods`; `--data-dir` moves it). Ids are compared without case, as
+mods folder is `$SNAP_MODS_DIR`, else `<data folder>/mods` (`$XDG_DATA_HOME/SnapRecomp/mods`; on Windows `--data-dir` moves it, on Linux it does not). Ids are compared without case, as
 on Windows, so on a case-sensitive file system two folders that differ only in capitals (`Foo` and `foo`) count as one pack: the first is ordered and the
 command prints a warning that the other is not listed. **The Linux build does not apply DRP entry packs yet** (the `rt_mod_entry` hook is a no-op in
 `host/linux/hooks_mods_stub.cpp`), so on Linux this command orders and checks `mods.json` for packs that you also use elsewhere, and it does not change

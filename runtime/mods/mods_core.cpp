@@ -445,9 +445,38 @@ std::vector<OrderEntry> list_order(const std::string& root, std::vector<std::str
   return v;
 }
 
+// Saving never guesses. If mods.json exists and cannot be read as a JSON object, or two pack ids differ only in capitals (ids are matched without
+// case, so one of them would silently drop out of the order), nothing is written and the reason is returned. The old file is never replaced
+// in those cases: the bytes on disk stay exactly as they were.
 bool save_order(const std::string& root, const std::vector<OrderEntry>& visible, std::string* err) {
+  auto refuse = [&](const std::string& m) { if (err) *err = m; return false; };
+  const fs::path f = fs::path(root) / "mods.json", tmp = fs::path(root) / "mods.json.tmp";
+  std::error_code ec;
+  hle::Json doc = hle::Json::object();
+  const bool present = fs::exists(f, ec) || (ec && ec != std::errc::no_such_file_or_directory);   // an error other than "not there" is not "absent"
+  if (present) {
+    std::string txt, perr;
+    if (!read_text(f, &txt)) return refuse("could not read " + f.string() + ", so it was left as it is");
+    hle::Json old;
+    if (!hle::json_parse(txt, old, perr))
+      return refuse(f.string() + " is not valid JSON (" + perr + "); it was left exactly as it is. Fix or delete the file and run the command again");
+    if (old.type != hle::Json::Obj)
+      return refuse(f.string() + " is valid JSON but not an object ({ ... }); it was left exactly as it is. Fix or delete the file and run the command again");
+    doc = std::move(old);
+  }
   std::vector<std::string> warn;
   std::vector<std::pair<std::string, bool>> raw = read_order_raw(root, warn);
+  {   // ids that differ only in capitals
+    std::vector<std::string> ids;
+    for (auto& e : visible) ids.push_back(e.id);
+    for (auto& r : raw) ids.push_back(r.first);
+    for (auto& d : packs_on_disk(root)) ids.push_back(d);
+    for (size_t i = 0; i < ids.size(); i++)
+      for (size_t k = i + 1; k < ids.size(); k++)
+        if (ids[i] != ids[k] && lower(ids[i]) == lower(ids[k]))
+          return refuse("the pack ids \"" + ids[i] + "\" and \"" + ids[k] + "\" differ only in capitals and pack ids are matched without case, so mods.json cannot order both; "
+                        "rename one of them. mods.json was not changed");
+  }
   auto shown = [&](const std::string& id) { for (auto& e : visible) if (lower(e.id) == lower(id)) return true; return false; };
   hle::Json arr = hle::Json::array();
   auto put = [&](const std::string& id, bool on) {
@@ -465,25 +494,23 @@ bool save_order(const std::string& root, const std::vector<OrderEntry>& visible,
     done.push_back(r.first);
     put(r.first, r.second);
   }
-  hle::Json doc = hle::Json::object();
-  std::string txt;
-  hle::Json old;
-  std::string perr;
-  if (read_text(fs::path(root) / "mods.json", &txt) && hle::json_parse(txt, old, perr) && old.type == hle::Json::Obj) doc = old;
-  doc.set("packs", arr);
+  doc.set("packs", arr);   // every other key (notes, unknown settings) stays, in its place
   std::string out;
   hle::json_dump(doc, out);
-  std::error_code ec;
+  ec.clear();
   fs::create_directories(fs::path(root), ec);
-  fs::path f = fs::path(root) / "mods.json", tmp = fs::path(root) / "mods.json.tmp";
   {
     std::ofstream o(tmp, std::ios::binary | std::ios::trunc);
     o << out << "\n";
-    if (!o) { if (err) *err = "could not write " + tmp.string(); return false; }
+    o.flush();
+    if (!o) { o.close(); fs::remove(tmp, ec); return refuse("could not write " + tmp.string()); }
   }
-  fs::rename(tmp, f, ec);
-  if (ec) { ec.clear(); fs::remove(f, ec); ec.clear(); fs::rename(tmp, f, ec); }
-  if (ec) { if (err) *err = "could not replace mods.json: " + ec.message(); return false; }
+  ec.clear();
+  fs::rename(tmp, f, ec);   // atomic where the file system is POSIX
+  if (ec) {   // Windows cannot rename over an existing file
+    ec.clear(); fs::remove(f, ec); ec.clear(); fs::rename(tmp, f, ec);
+  }
+  if (ec) { std::error_code e2; fs::remove(tmp, e2); return refuse("could not replace mods.json: " + ec.message()); }
   return true;
 }
 
@@ -511,7 +538,8 @@ std::string cli(const std::string& root, const std::vector<std::string>& args, i
       "       --mods order <id> [<id> ...]      put these packs on top, in this order\n"
       "       --mods move <id> up|down|top|bottom|<position>\n"
       "       --mods enable|disable <id> [<id> ...]\n"
-      "The first pack wins when two change the same file. Changes apply at the next game start.\n";
+      "The first pack wins when two change the same file. These commands only edit mods.json (order and on/off); a build that loads packs reads it at its next start.\n"
+      "mods.json is never overwritten when it cannot be read: fix the reported error and run the command again.\n";
   const std::string verb = args.empty() ? "list" : lower(args[0]);
   std::vector<std::string> warn;
   std::vector<OrderEntry> v = list_order(root, warn);

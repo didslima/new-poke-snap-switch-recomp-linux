@@ -28,6 +28,10 @@ static std::string run(const std::vector<std::string>& a, int* code) {
   return out;
 }
 
+static std::vector<std::vector<std::string>> writers_for_case() {
+  return {{"enable", "zz"}, {"disable", "foo"}, {"order", "zz"}, {"move", "zz", "top"}};
+}
+
 int main() {
   const fs::path base = fs::temp_directory_path() / ("snap_mods_cli_" + std::to_string((unsigned long long)getpid()));
   fs::remove_all(base);
@@ -74,6 +78,9 @@ int main() {
   for (const char* s : {"Dup", "dup"}) { const size_t k = o.find(std::string("] ") + s + "  (not in mods.json)"); if (k != std::string::npos) ++dups; }
   CHECK(dups == 1);
 
+  fs::remove_all(base / "m" / "Dup");   // the collision is covered by 4 and by section 7; section 5 is about the folder being read-only
+  fs::remove_all(base / "m" / "dup");
+
   // 5. a read-only mods.json folder: a change fails with code 1 and does not corrupt the file
   fs::permissions(base / "m", fs::perms::owner_read | fs::perms::owner_exec, fs::perm_options::replace);
   if (geteuid() != 0) {
@@ -83,6 +90,99 @@ int main() {
     CHECK(get(base / "m" / "mods.json") == before);
   }
   fs::permissions(base / "m", fs::perms::owner_all, fs::perm_options::replace);
+
+  // 6. a mods.json that cannot be read is never replaced (audit F2): the bytes stay exactly as they were, the exit status is nonzero, the message names the
+  //    file and the problem, and no temporary file is left. Every command that writes is checked; the read-only ones still work.
+  {
+    const fs::path m2 = base / "m2";
+    setenv("SNAP_MODS_DIR", m2.c_str(), 1);
+    for (const char* id : {"aa", "bb"}) put(m2 / id / "pack.json", std::string("{\"name\":\"Pack ") + id + "\"}");
+    const std::string valid =
+        "// a note\n{\"note\": \"keep me\", \"extra\": {\"k\": [1, 2, 3]}, \"packs\": [{\"id\":\"aa\",\"enabled\":true,\"comment\":\"x\"}, \"bb\"]}";
+    // 6a. valid file: modified, other keys kept, status 0
+    put(m2 / "mods.json", valid);
+    o = run({"disable", "aa"}, &code);
+    CHECK(code == 0);
+    std::string after = get(m2 / "mods.json");
+    CHECK(has(after, "\"note\": \"keep me\"") && has(after, "\"extra\"") && has(after, "[1, 2, 3]"));   // unknown keys and the note survive
+    CHECK(has(after, "\"id\": \"aa\"") && has(after, "\"enabled\": false") && has(after, "\"id\": \"bb\""));
+    CHECK(!fs::exists(m2 / "mods.json.tmp"));
+    o = run({"list"}, &code);
+    CHECK(code == 0 && has(o, "[off] aa") && has(o, "[on ] bb"));
+    // 6b. malformed files of several kinds, each against every writing command
+    const std::pair<const char*, std::string> bad[] = {
+        {"trailing comma", "{\"note\": \"keep\", \"packs\": [{\"id\": \"aa\", \"enabled\": true},], \"x\": 1}"},
+        {"trailing comma in an object", "{\"note\": \"keep\", \"packs\": [\"aa\"],}"},
+        {"missing delimiter", "{\"note\": \"keep\" \"packs\": [\"aa\", \"bb\"]}"},
+        {"unclosed", "{\"note\": \"keep\", \"packs\": [\"aa\", \"bb\""},
+        {"not an object", "[\"aa\", \"bb\"]"},
+        {"empty file", ""},
+        {"garbage", "\x01\x02 not json at all \xff"},
+    };
+    const std::vector<std::string> writers[] = {{"enable", "aa"}, {"disable", "bb"}, {"order", "bb", "aa"}, {"move", "bb", "top"}};
+    for (const auto& b : bad) {
+      for (const auto& w : writers) {
+        put(m2 / "mods.json", b.second);
+        o = run(w, &code);
+        CHECK(code != 0);                                          // nonzero status
+        CHECK(get(m2 / "mods.json") == b.second);                  // byte for byte
+        CHECK(has(o, "mods.json") && (has(o, "not valid JSON") || has(o, "not an object")));   // names the file and the problem
+        CHECK(has(o, "was not changed"));
+        CHECK(!has(o, "mods.json saved"));                         // never reports success
+        CHECK(!fs::exists(m2 / "mods.json.tmp"));
+      }
+      put(m2 / "mods.json", b.second);
+      o = run({"list"}, &code);                                    // a read-only command still works, and says what is wrong
+      CHECK(code == 0);
+      CHECK(get(m2 / "mods.json") == b.second);
+    }
+    put(m2 / "mods.json", bad[0].second);
+    o = run({"enable", "aa"}, &code);
+    CHECK(has(o, "offset"));                                       // where the parser stopped
+    // 6c. a file that exists but cannot be read is refused too (not treated as "absent")
+    if (geteuid() != 0) {
+      put(m2 / "mods.json", valid);
+      fs::permissions(m2 / "mods.json", fs::perms::none, fs::perm_options::replace);
+      o = run({"disable", "aa"}, &code);
+      CHECK(code != 0);
+      fs::permissions(m2 / "mods.json", fs::perms::owner_read | fs::perms::owner_write, fs::perm_options::replace);
+      CHECK(get(m2 / "mods.json") == valid);
+    }
+    // 6d. no mods.json at all: it is created
+    fs::remove(m2 / "mods.json");
+    o = run({"enable", "aa"}, &code);
+    CHECK(code == 0 && fs::exists(m2 / "mods.json"));
+  }
+
+  // 7. case-sensitive collisions (this file system tells "foo" from "Foo"): refused, named, nothing written or lost
+  {
+    const fs::path m3 = base / "m3";
+    setenv("SNAP_MODS_DIR", m3.c_str(), 1);
+    put(m3 / "foo" / "pack.json", "{}");
+    put(m3 / "Foo" / "pack.json", "{}");
+    put(m3 / "zz" / "pack.json", "{}");
+    const std::string mj3 = "{\"note\": \"n\", \"packs\": [{\"id\": \"foo\", \"enabled\": true}, {\"id\": \"zz\", \"enabled\": true}]}";
+    put(m3 / "mods.json", mj3);
+    for (const auto& w : writers_for_case()) {
+      o = run(w, &code);
+      CHECK(code != 0);
+      CHECK(get(m3 / "mods.json") == mj3);
+      CHECK(has(o, "\"foo\"") && has(o, "\"Foo\"") && has(o, "only in capitals") && has(o, "was not changed"));
+      CHECK(!fs::exists(m3 / "mods.json.tmp"));
+    }
+    o = run({"list"}, &code);   // read-only: still lists, with the warning
+    CHECK(code == 0 && has(o, "only in capitals"));
+    // the same two ids written into mods.json by hand, with only one folder on disk
+    fs::remove_all(m3 / "Foo");
+    const std::string mj4 = "{\"packs\": [\"foo\", \"Foo\", \"zz\"]}";
+    put(m3 / "mods.json", mj4);
+    o = run({"disable", "zz"}, &code);
+    CHECK(code != 0 && get(m3 / "mods.json") == mj4 && has(o, "only in capitals"));
+    // with the collision gone the same command works
+    put(m3 / "mods.json", mj3);
+    o = run({"disable", "zz"}, &code);
+    CHECK(code == 0 && has(get(m3 / "mods.json"), "\"note\""));
+  }
 
   fs::remove_all(base);
   std::printf("mods_cli_linux_test: %d checks, %d failed\n", g_n, g_fail);
