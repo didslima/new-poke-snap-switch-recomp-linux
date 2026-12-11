@@ -88,7 +88,9 @@ std::vector<OrderEntry> list_order(const std::string& root, std::vector<std::str
 // The same function is what the in-game Mods tab uses (nothing else writes mods.json): it takes mods.json.lock before it looks at the file and holds it until the
 // rename is done. `loaded_stamp` (from file_stamp() when the list was read) makes the write refuse, with the file untouched, when mods.json is no longer the file the
 // list was read from (a --mods command or an editor changed it since), so a list on screen cannot silently undo a newer change.
-bool save_order(const std::string& root, const std::vector<OrderEntry>& visible, std::string* err, const std::string* loaded_stamp = nullptr);
+// `committed_stamp` (optional) receives file_stamp() of the file this call wrote, read while the lock is still held, so a caller that keeps a stamp for its next save
+// never adopts somebody else's later write by reading the stamp afterwards.
+bool save_order(const std::string& root, const std::vector<OrderEntry>& visible, std::string* err, const std::string* loaded_stamp = nullptr, std::string* committed_stamp = nullptr);
 // A short text that changes when mods.json is replaced or edited (size, time, inode); "absent" when there is no file; "unreadable" when it is a link or not a plain file.
 std::string file_stamp(const std::string& root);
 // Tests only: called with the path of the finished temporary file just before it replaces mods.json (nullptr: none).

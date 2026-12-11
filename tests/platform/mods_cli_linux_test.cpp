@@ -2,6 +2,7 @@
 // `--mods` on Linux (host/linux/mods_cli_linux.cpp over runtime/mods/mods_core.cpp): the folder it picks, and the behaviours that only exist on a
 // case-sensitive file system. The command's own logic (list/conflicts/order/move/enable/disable) is covered by tests/mods/mods_tests.cpp.
 #include <fcntl.h>
+#include <poll.h>
 #include <chrono>
 #include <signal.h>
 #include <sys/file.h>
@@ -427,32 +428,45 @@ int main() {
     setup();
     const std::string before = get(m5 / "mods.json");
     mods::set_test_lock_wait_ms(150);
-    int pipefd[2];
-    CHECK(::pipe(pipefd) == 0);
+    // Two pipes, one direction each (audit N2: with one shared pipe the holder could read its own "ready" byte back and both sides waited forever):
+    // ready: holder -> parent ("I hold the lock"); release: parent -> holder ("let go"). Every wait is bounded, and the holder is always reaped.
+    int ready[2], release[2];
+    CHECK(::pipe(ready) == 0 && ::pipe(release) == 0);
     std::fflush(nullptr);
     const pid_t holder = fork();
     if (holder == 0) {
+      ::close(ready[0]); ::close(release[1]);
       const int fd = ::open((m5 / "mods.json.lock").c_str(), O_RDONLY | O_CREAT | O_CLOEXEC, 0600);
       const bool ok = fd >= 0 && ::flock(fd, LOCK_EX) == 0;
       const char c = ok ? 'k' : 'n';
-      (void)!::write(pipefd[1], &c, 1);
-      char x;
-      (void)!::read(pipefd[0], &x, 1);   // held until the parent says so
+      (void)!::write(ready[1], &c, 1);
+      struct pollfd pf = {release[0], POLLIN, 0};
+      (void)::poll(&pf, 1, 60000);   // held until the parent says so (or 60 s: never forever)
       _exit(0);
     }
+    ::close(ready[1]); ::close(release[0]);
+    auto wait_byte = [](int fd, int ms, char* out) { struct pollfd pf = {fd, POLLIN, 0}; return ::poll(&pf, 1, ms) == 1 && ::read(fd, out, 1) == 1; };
     char c = 0;
-    CHECK(::read(pipefd[0], &c, 1) == 1 && c == 'k');
-    for (const auto& w : std::vector<std::vector<std::string>>{{"enable", "p1"}, {"disable", "p1"}, {"order", "p2", "p1"}, {"move", "p1", "top"}}) {
-      std::string o = run(w, &code);
-      CHECK(code == 1);
-      CHECK(has(o, "mods mods.json.lock") || has(o, "mods.json.lock"));
-      CHECK(has(o, "another --mods command"));
-      CHECK(get(m5 / "mods.json") == before);
-      CHECK_EQ(tmp_files(m5), 0);
+    const bool holding = wait_byte(ready[0], 10000, &c) && c == 'k';
+    CHECK(holding);
+    if (holding) {
+      for (const auto& w : std::vector<std::vector<std::string>>{{"enable", "p1"}, {"disable", "p1"}, {"order", "p2", "p1"}, {"move", "p1", "top"}}) {
+        std::string o = run(w, &code);
+        CHECK(code == 1);
+        CHECK(has(o, "mods mods.json.lock") || has(o, "mods.json.lock"));
+        CHECK(has(o, "another --mods command"));
+        CHECK(get(m5 / "mods.json") == before);
+        CHECK_EQ(tmp_files(m5), 0);
+      }
     }
-    (void)!::write(pipefd[1], "x", 1);
-    { int st = 0; waitpid(holder, &st, 0); }
-    ::close(pipefd[0]); ::close(pipefd[1]);
+    (void)!::write(release[1], "x", 1);
+    {   // reap it; if it does not end by itself it is killed, so a failed run leaves no process behind
+      int st = 0;
+      pid_t r = 0;
+      for (int i = 0; i < 200 && r == 0; ++i) { r = waitpid(holder, &st, WNOHANG); if (r == 0) ::usleep(50000); }
+      if (r == 0) { ::kill(holder, SIGKILL); waitpid(holder, &st, 0); CHECK(false); }
+    }
+    ::close(ready[0]); ::close(release[1]);
     mods::set_test_lock_wait_ms(30000);
     for (const auto& w : std::vector<std::vector<std::string>>{{"enable", "p1"}, {"disable", "p1"}, {"order", "p2", "p1"}, {"move", "p1", "top"}}) {
       run(w, &code);
@@ -673,8 +687,9 @@ int main() {
       }
       int failed = 0;
       for (pid_t k : kids) { int st = 0; waitpid(k, &st, 0); failed += WIFEXITED(st) ? WEXITSTATUS(st) : 100; }
+      ::close(pfd[1]);   // every child is gone: a child that died without reporting gives end-of-file below, not a wait for ever
       for (int w = 0; w < 6; ++w) { int r2 = 0; if (::read(pfd[0], &r2, sizeof r2) == (ssize_t)sizeof r2) refusals_total += r2; }
-      ::close(pfd[0]); ::close(pfd[1]);
+      ::close(pfd[0]);
       CHECK_EQ(failed, 0);
       const std::string fin = get(m7 / "mods.json");
       CHECK(fin.rfind("// head\n{\"x\": 0.123456789, \"big\": 12345678901234567890, \"packs\": [", 0) == 0);

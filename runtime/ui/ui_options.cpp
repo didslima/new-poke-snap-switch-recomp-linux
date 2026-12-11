@@ -1229,8 +1229,8 @@ bool mods_save() {
     e.enabled = r.enabled;
     rows.push_back(e);
   }
-  std::string err;
-  if (!mods::save_order(g_mods_root, rows, &err, &g_mods_stamp)) {
+  std::string err, committed;
+  if (!mods::save_order(g_mods_root, rows, &err, &g_mods_stamp, &committed)) {
     const bool changed = err.find("changed by something else") != std::string::npos;
     g_mods_msg = changed ? tr("mods.json was changed by something else since this list was read, so your change was not saved. The list shows the file as it is now.")
                          : sub(tr("Could not save mods.json: %s"), err);
@@ -1238,7 +1238,7 @@ bool mods_save() {
     if (changed) mods_reload();
     return false;
   }
-  g_mods_stamp = mods::file_stamp(g_mods_root);
+  g_mods_stamp = committed;   // taken by the writer under the lock: the next save compares with this very file, not with whatever is there by now
   g_mods_msg = tr("Saved mods.json. The change applies after a restart.");
   g_mods_err = false;
   return true;
@@ -1448,6 +1448,25 @@ bool options_test_option_when(const std::string& key, std::string* when) {
   return true;
 }
 bool options_test_mods(const std::string& op, const std::string& id, int arg, std::string* state) {
+  // The Mods tab as the player uses it, on the list that is already on screen (no reload first, unlike toggle/move below): "load" is the tab opening or Rescan,
+  // "ui_toggle" / "ui_move" are the on/off box and the arrows followed by the save the tab runs, "msg" is the line the tab shows. The ImGui widgets themselves are not drawn.
+  if (op == "load") { mods_reload(); *state = mods_state(); return true; }
+  if (op == "msg") { *state = std::string(g_mods_err ? "E:" : "O:") + g_mods_msg; return true; }
+  if (op == "state") { *state = mods_state(); return true; }
+  if (op == "ui_toggle" || op == "ui_move") {
+    int i = -1;
+    for (int k = 0; k < (int)g_mods.size(); ++k) if (g_mods[k].id == id) i = k;
+    if (i < 0) return false;
+    if (op == "ui_toggle") g_mods[i].enabled = !g_mods[i].enabled;
+    else {
+      const int j = i + arg;
+      if (j < 0 || j >= (int)g_mods.size()) return false;
+      std::swap(g_mods[i], g_mods[j]);
+    }
+    const bool ok = mods_save();
+    *state = mods_state();
+    return ok;
+  }
   capture_start();
   mods_reload();
   if (op == "toggle" || op == "move") {

@@ -721,7 +721,7 @@ void set_test_hook_before_replace(void (*hook)(const std::string&)) { g_before_r
 void set_test_lock_wait_ms(int ms) { g_lock_wait_ms = ms; }
 
 // The write itself. The caller holds the edit lock (a command takes it BEFORE it reads the order it is going to change; see cli()).
-static bool save_order_locked(const std::string& root, const std::vector<OrderEntry>& visible, std::string* err, const std::string* loaded_stamp = nullptr) {
+static bool save_order_locked(const std::string& root, const std::vector<OrderEntry>& visible, std::string* err, const std::string* loaded_stamp = nullptr, std::string* committed_stamp = nullptr) {
   auto refuse = [&](const std::string& m) { if (err) *err = m; return false; };
   const fs::path f = fs::path(root) / "mods.json";
   std::string why;
@@ -837,6 +837,11 @@ static bool save_order_locked(const std::string& root, const std::vector<OrderEn
 #ifdef MODS_POSIX
   { const int dfd = ::open(fs::path(root).c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC); if (dfd >= 0) { (void)::fsync(dfd); ::close(dfd); } }
 #endif
+  if (committed_stamp) {   // still under the lock: the stamp of exactly the file this call wrote (no other writer that honours the lock can have replaced it yet)
+    FileIdent mine;
+    std::string w2;
+    *committed_stamp = identify(f, &mine, &w2) ? ident_text(mine) : "unreadable";
+  }
   return true;
 }
 
@@ -847,13 +852,13 @@ std::string file_stamp(const std::string& root) {
   return ident_text(id);
 }
 
-bool save_order(const std::string& root, const std::vector<OrderEntry>& visible, std::string* err, const std::string* loaded_stamp) {
+bool save_order(const std::string& root, const std::vector<OrderEntry>& visible, std::string* err, const std::string* loaded_stamp, std::string* committed_stamp) {
   std::error_code dec;
   fs::create_directories(fs::path(root), dec);
   EditLock lock;
   std::string why;
   if (dec || !take_edit_lock(fs::path(root), &lock, &why)) { if (err) *err = dec ? "cannot create " + root + ": " + dec.message() : why; return false; }
-  return save_order_locked(root, visible, err, loaded_stamp);
+  return save_order_locked(root, visible, err, loaded_stamp, committed_stamp);
 }
 
 std::vector<PairCount> conflict_pairs(const Index& ix) {

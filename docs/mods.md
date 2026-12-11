@@ -109,7 +109,11 @@ and edits `mods.json`, but **does not load or apply packs when the game runs** y
   file since, the save is refused with the file untouched, the tab says "mods.json was changed by something else since this list was read, so your change was not saved"
   and shows the file as it is now, so a list on screen cannot silently undo a newer `--mods` change; make the change again. If the lock stays held for over 30 seconds,
   or the file is a link or not valid JSON, the tab shows "Could not save mods.json: ..." and nothing is written. The tab waits for the lock on the game's UI thread, so
-  a lock held by a stuck command freezes the menu for up to 30 seconds. Limits are the same as above: an editor that does not use the lock is not held back.
+  a lock held by a stuck command freezes the menu for up to 30 seconds. The stamp the tab keeps after its own save is read by the writer while it still holds the lock
+  (`save_order` returns it), so a command that writes right after the tab's save is refused at the tab's next change, not adopted. After a refusal the tab reloads the list
+  and the stamp itself; the next change works without a restart or Rescan, and a second change right after a save needs no reload either. The tests drive these
+  transitions through the tab's own save and reload functions; drawing the ImGui widgets and mouse or controller input are not covered by an automated test. Limits are the
+  same as above: an editor that does not use the lock is not held back.
 - **How it is written:** the new file is created next to `mods.json` under a name nobody else has (exclusive create, no links followed), flushed, checked to read
   back as the old file with only `"packs"` changed, and renamed over `mods.json` only if `mods.json` is still the file that was read (same inode, size and time).
   That last check is what protects against a hand edit made while the command runs: if the file changed, the command says so and writes nothing; run it again.
