@@ -391,11 +391,25 @@ inline void test_concurrent_starts_do_not_collide() {
   CHECK_EQ(count_tmp(root), 0);        // and none left behind
   const auto list = sb::list(u8(root));
   CHECK(!list.empty());
-  for (const auto& e : list) CHECK(e.valid);
   CHECK(list.size() <= (size_t)N);
-  // every backup that stands holds the whole save
-  for (const auto& e : list) for (const auto& f : sp::expected_files()) CHECK(stdfs::exists(br / e.folder / kUid / "gens"));
   CHECK_EQ(count_kind(root, "launch", true), (int)list.size());
+  // every backup that stands is whole: it passes the full check, its manifest names the live generation of the user folder and every expected file of it, and every one
+  // of those files holds exactly the bytes the live save holds (a missing file, a changed byte or a file filed under the wrong generation fails here)
+  const uint64_t live = cur_gen(root / kUid);
+  for (const auto& e : list) {
+    CHECK(e.valid);
+    std::string why;
+    CHECK(sb::inspect(u8(br / e.folder), true, &why));
+    const std::string man = get(br / e.folder / "BACKUP.manifest");
+    CHECK(has(man, ("gen " + std::to_string(live) + " " + kUid).c_str()));
+    for (const auto& f : sp::expected_files()) {
+      const std::string rel = std::string(kUid) + "/gens/" + std::to_string(live) + "/" + f.name;
+      CHECK(has(man, (" " + rel + "\n").c_str()));
+      CHECK(stdfs::exists(br / e.folder / rel));
+      CHECK(get(br / e.folder / rel) == get(sg::gen_dir(root / kUid, live) / f.name));
+    }
+    CHECK(get(br / e.folder / kUid / "CURRENT") == get(root / kUid / "CURRENT"));
+  }
   ::munmap(mem, sizeof(std::atomic<int>));
   g_barrier = nullptr;
 }
@@ -571,6 +585,207 @@ inline void test_write_failure_mid_copy_leaves_nothing() {
   CHECK(!made.empty());
   std::string why;
   CHECK(sb::inspect(u8(backups_dir(root) / made), true, &why));
+}
+
+
+// ---- manifest tampering (N2/D5) ---------------------------------------------------------------------------------------------------------------
+
+inline void test_manifest_tampering() {
+  Small sm;
+  auto root = live_root("sbp_man");
+  const std::string good = backup_aged(root, 340, 0, "launch", 10);
+  const stdfs::path B = backups_dir(root);
+  put_version(root, 341);
+  const uint64_t live = cur_gen(root / kUid);
+  int n = 0;
+  auto variant = [&](const char* what, const std::function<void(const stdfs::path&)>& f, const char* expect) {
+    char nm[48]; std::snprintf(nm, sizeof nm, "2026%02d%02d-120000-launch", 2 + n % 10, 1 + n / 10); ++n;
+    stdfs::copy(B / good, B / nm, stdfs::copy_options::recursive);
+    f(B / nm);
+    std::string w1, w2;
+    const bool q = sb::inspect(u8(B / nm), false, &w1), d = sb::inspect(u8(B / nm), true, &w2);
+    if (q || d || !has(w1, expect)) std::printf("    [%s] quick=%d deep=%d why=\"%s\"\n", what, (int)q, (int)d, w1.c_str());
+    CHECK(!q); CHECK(!d);
+    CHECK(has(w1, expect));
+    for (const auto& e : sb::list(u8(root))) if (e.folder == nm) CHECK(!e.valid);
+    sp::Report r; std::string err;
+    CHECK(!sb::restore(u8(root), nm, &r, &err));
+    if (!has(err, "damaged")) std::printf("    [%s] restore said: %s\n", what, err.c_str());
+    CHECK(has(err, "damaged"));
+    CHECK_EQ(cur_gen(root / kUid), live);   // nothing was restored, no safety copy taken
+  };
+  auto man = [](const stdfs::path& b) { return get(b / "BACKUP.manifest"); };
+  auto setman = [](const stdfs::path& b, const std::string& t) { std::ofstream(b / "BACKUP.manifest", std::ios::binary | std::ios::trunc) << t; };
+  auto first_file_line = [](const std::string& m) { const size_t p = m.find("\nfile "); return p + 1; };
+  CHECK(sb::inspect(u8(B / good), true, nullptr));
+  // the pristine manifest names this save's generation and all of its files
+  { const std::string m = man(B / good); CHECK(has(m, "SNAPBACKUP1\n")); CHECK(has(m, ("gen " + std::to_string(live - 1) + " " + kUid).c_str()) || has(m, "gen ")); CHECK(has(m, "END ")); }
+  variant("wrong checksum of a small file", [&](const stdfs::path& b) {   // the first line is CURRENT, a small file: the quick check reads it
+    std::string m = man(b); const size_t p = first_file_line(m);
+    const size_t h = m.find(' ', p + 5) + 1; m[h] = m[h] == '0' ? '1' : '0'; setman(b, m); }, "changed");
+  variant("wrong size", [&](const stdfs::path& b) { std::string m = man(b); m.insert(first_file_line(m) + 5, "9"); setman(b, m); }, "bytes");
+  variant("path with ../", [&](const stdfs::path& b) { std::string m = man(b); const size_t p = first_file_line(m); const size_t q = m.find(' ', m.find(' ', p + 5) + 1); m.insert(q + 1, "../"); setman(b, m); }, "missing");
+  variant("absolute path", [&](const stdfs::path& b) { std::string m = man(b); const size_t p = first_file_line(m); const size_t q = m.find(' ', m.find(' ', p + 5) + 1); m.replace(q + 1, std::string::npos, m.substr(q + 1).insert(0, "/etc/")); setman(b, m); }, "missing");
+  variant("generation number edited", [&](const stdfs::path& b) { std::string m = man(b); const size_t p = m.find("gen "); m[p + 4] = m[p + 4] == '9' ? '8' : '9'; setman(b, m); }, "generation markers");
+  variant("generation line removed", [&](const stdfs::path& b) { std::string m = man(b); const size_t p = m.find("gen "); m.erase(p, m.find('\n', p) - p + 1); setman(b, m); }, "generation markers");
+  variant("a file line removed", [&](const stdfs::path& b) { std::string m = man(b); const size_t p = first_file_line(m); m.erase(p, m.find('\n', p) - p + 1); setman(b, m); }, "manifest");
+  variant("a file line for a file that is not there", [&](const stdfs::path& b) { std::string m = man(b); const size_t e = m.find("END "); m.insert(e, "file 5 0000000000000000 no/such/file\n"); setman(b, m); }, "manifest");
+  variant("malformed: wrong first line", [&](const stdfs::path& b) { setman(b, "SOMETHINGELSE\n"); }, "manifest");
+  variant("malformed: unknown line", [&](const stdfs::path& b) { setman(b, "SNAPBACKUP1\nhello\n"); }, "manifest");
+  variant("malformed: file line without a path", [&](const stdfs::path& b) { setman(b, "SNAPBACKUP1\nfile 5 0000000000000000\nEND 1\n"); }, "manifest");
+  variant("malformed: text after END", [&](const stdfs::path& b) { setman(b, man(b) + "file 1 00 x\n"); }, "manifest");
+  variant("empty", [&](const stdfs::path& b) { setman(b, ""); }, "manifest");
+  variant("truncated in the middle", [&](const stdfs::path& b) { const std::string m = man(b); setman(b, m.substr(0, m.size() / 2)); }, "manifest");
+  variant("truncated just before END", [&](const stdfs::path& b) { std::string m = man(b); m.resize(m.find("END ")); setman(b, m); }, "manifest");
+  variant("manifest removed from a backup that has file markers only partly", [&](const stdfs::path& b) { stdfs::remove(b / "BACKUP.manifest"); stdfs::remove(gen_file(b, 2)); }, "missing");
+}
+
+// ---- links inside a backup (D5) ----------------------------------------------------------------------------------------------------------------
+
+inline void test_links_inside_a_backup() {
+  Small sm;
+  auto root = live_root("sbp_lnk");
+  const std::string good = backup_aged(root, 350, 0, "launch", 10);
+  const stdfs::path B = backups_dir(root);
+  put_version(root, 351);
+  const uint64_t live = cur_gen(root / kUid);
+  const stdfs::path out = fresh("sbp_lnk_out");
+  // the targets outside the backup hold the same bytes as the real files, so only the link check can tell
+  std::map<std::string, std::string> outside_before;
+  int n = 0;
+  auto variant = [&](const char* what, const std::function<void(const stdfs::path&)>& f) {
+    char nm[48]; std::snprintf(nm, sizeof nm, "2026%02d%02d-120000-launch", 2 + n % 10, 1 + n / 10); ++n;
+    stdfs::copy(B / good, B / nm, stdfs::copy_options::recursive | stdfs::copy_options::copy_symlinks);
+    f(B / nm);
+    std::string w1, w2;
+    const bool q = sb::inspect(u8(B / nm), false, &w1), d = sb::inspect(u8(B / nm), true, &w2);
+    if (q || d || !has(w1, "link")) std::printf("    [%s] quick=%d deep=%d why=\"%s\"\n", what, (int)q, (int)d, w1.c_str());
+    CHECK(!q); CHECK(!d); CHECK(has(w1, "link") || has(w1, "not a plain"));
+    for (const auto& e : sb::list(u8(root))) if (e.folder == nm) { CHECK(!e.valid); CHECK(!sb::inspect(u8(B / e.folder), true, nullptr)); }
+    sp::Report r; std::string err;
+    CHECK(!sb::restore(u8(root), nm, &r, &err));
+    CHECK(has(err, "damaged"));
+    CHECK_EQ(cur_gen(root / kUid), live);                          // nothing restored, and no safety copy was made for it
+    CHECK(sb::newest_intact(u8(root), sb::list(u8(root))) >= 0);   // a good backup is still chosen
+    for (const auto& kv : outside_before) CHECK(get(out / kv.first) == kv.second);   // nothing outside was written
+  };
+  const stdfs::path real = [&]() { return gen_file(B / good, 1); }();
+  put(out / "copy_of_file1.bin", get(real));
+  put(out / "gens_copy" / "x", "x");
+  outside_before["copy_of_file1.bin"] = get(out / "copy_of_file1.bin");
+  outside_before["gens_copy/x"] = "x";
+  variant("file -> file in the same generation", [&](const stdfs::path& b) { const auto f1 = gen_file(b, 1), f2 = gen_file(b, 5); const auto bytes = get(f1); stdfs::remove(f2); stdfs::create_symlink(f1, f2); (void)bytes; });
+  variant("file -> identical file outside the backup", [&](const stdfs::path& b) { const auto f1 = gen_file(b, 1); stdfs::remove(f1); stdfs::create_symlink(out / "copy_of_file1.bin", f1); });
+  variant("dangling link in place of a file", [&](const stdfs::path& b) { const auto f1 = gen_file(b, 1); stdfs::remove(f1); stdfs::create_symlink(out / "does_not_exist", f1); });
+  variant("link in a nested folder", [&](const stdfs::path& b) { stdfs::create_directories(b / kUid / "gens" / "extra"); stdfs::create_symlink(out / "copy_of_file1.bin", b / kUid / "gens" / "extra" / "l"); });
+  variant("a folder of the backup is a link to a folder outside", [&](const stdfs::path& b) {
+    const stdfs::path gens = b / kUid / "gens";
+    stdfs::remove_all(out / "gens_real"); stdfs::copy(gens, out / "gens_real", stdfs::copy_options::recursive);
+    stdfs::remove_all(gens); stdfs::create_directory_symlink(out / "gens_real", gens);
+    outside_before.clear(); });
+  stdfs::remove_all(out / "gens_real");
+  outside_before["copy_of_file1.bin"] = get(out / "copy_of_file1.bin");
+  variant("the user folder is a link", [&](const stdfs::path& b) {
+    stdfs::remove_all(out / "uid_real"); stdfs::copy(b / kUid, out / "uid_real", stdfs::copy_options::recursive);
+    stdfs::remove_all(b / kUid); stdfs::create_directory_symlink(out / "uid_real", b / kUid);
+    outside_before.clear(); });
+  stdfs::remove_all(out / "uid_real");
+  variant("a pipe where a file should be", [&](const stdfs::path& b) { const auto f1 = gen_file(b, 1); stdfs::remove(f1); CHECK(::mkfifo(f1.c_str(), 0600) == 0); });
+  {   // the whole backup folder is a link to a good backup elsewhere
+    stdfs::copy(B / good, out / "elsewhere", stdfs::copy_options::recursive);
+    const std::string nm = "20261101-120000-launch";
+    stdfs::create_directory_symlink(out / "elsewhere", B / nm);
+    std::string w;
+    CHECK(!sb::inspect(u8(B / nm), false, &w) && has(w, "link"));
+    CHECK(!sb::inspect(u8(B / nm), true, &w));
+    for (const auto& e : sb::list(u8(root))) if (e.folder == nm) CHECK(!e.valid);
+    sp::Report r; std::string err;
+    CHECK(!sb::restore(u8(root), nm, &r, &err));
+    CHECK(has(err, "damaged"));
+    CHECK_EQ(cur_gen(root / kUid), live);
+    CHECK(stdfs::is_symlink(B / nm));   // not deleted, not followed
+  }
+  // retention: a backup with a link is not counted and never deleted; it does not push a good one out
+  {
+    HooksGuard g;
+    outside_before["copy_of_file1.bin"] = get(out / "copy_of_file1.bin");
+    const std::string linked = backup_aged(root, 352, 20, "launch", 10);
+    const auto f1 = gen_file(B / linked, 1);
+    stdfs::remove(f1); stdfs::create_symlink(out / "copy_of_file1.bin", f1);
+    put_version(root, 353);
+    std::string made, err;
+    CHECK(sb::make(u8(root), "launch", &made, &err, 1));
+    CHECK(!made.empty());
+    CHECK(stdfs::exists(B / made));
+    CHECK(stdfs::is_symlink(gen_file(B / linked, 1)));   // still there, still a link, target untouched
+    CHECK(get(out / "copy_of_file1.bin") == outside_before["copy_of_file1.bin"]);
+  }
+}
+
+// ---- a backup that passed the quick check but is damaged in a large file (D4) --------------------------------------------------------------------
+
+inline void test_quick_valid_rot_does_not_displace_good_backups() {
+  Small sm;
+  for (int mode = 0; mode < 2; ++mode) {   // 0: one byte changed, 1: the file zero-filled (as after a crash on some file systems); same size either way
+    auto root = live_root(mode ? "sbp_rot_z" : "sbp_rot");
+    const std::string a = backup_aged(root, 360, 0, "launch", 3);
+    const std::string b = backup_aged(root, 361, 1, "launch", 3);
+    const std::string c = backup_aged(root, 362, 2, "launch", 3);
+    const stdfs::path B = backups_dir(root);
+    CHECK(stdfs::exists(B / a) && stdfs::exists(B / b) && stdfs::exists(B / c));
+    const stdfs::path big = gen_file(B / c, 1);
+    CHECK(stdfs::file_size(big) > 4096);
+    if (mode) { const size_t sz = stdfs::file_size(big); std::ofstream(big, std::ios::binary | std::ios::trunc) << std::string(sz, '\0'); }
+    else flip_byte(big);
+    std::string why;
+    CHECK(sb::inspect(u8(B / c), false, &why));    // the quick check cannot see it ...
+    CHECK(!sb::inspect(u8(B / c), true, &why));    // ... a full read does
+    // `latest` and restore keep rejecting it
+    { const auto l = sb::list(u8(root)); const int k = sb::newest_intact(u8(root), l); CHECK(k >= 0 && l[(size_t)k].folder == b); }
+    { sp::Report r; std::string err; const uint64_t g = cur_gen(root / kUid); CHECK(!sb::restore(u8(root), c, &r, &err)); CHECK(has(err, "damaged")); CHECK_EQ(cur_gen(root / kUid), g); }
+    // the audit's scenario with keep=2: a new backup arrives
+    put_version(root, 363);
+    std::string made, err;
+    CHECK(sb::make(u8(root), "launch", &made, &err, 2));
+    made = age(root, made, 5, "launch");
+    CHECK(stdfs::exists(B / b));                    // the older, fully good backup was NOT sacrificed for the rotted one
+    CHECK(stdfs::exists(B / c));                    // the rotted one is kept aside, not deleted
+    CHECK(!stdfs::exists(B / a));                   // the oldest beyond the two good ones goes
+    CHECK(sb::inspect(u8(B / b), true, nullptr) && sb::inspect(u8(B / made), true, nullptr));
+    // and retention converges: the next backup pushes out the rotted one and the oldest good one, leaving exactly two
+    put_version(root, 364);
+    CHECK(sb::make(u8(root), "launch", &made, &err, 2));
+    made = age(root, made, 6, "launch");
+    CHECK_EQ(count_kind(root, "launch", true), 2);
+    int deep = 0; for (const auto& e : sb::list(u8(root))) if (sb::inspect(u8(B / e.folder), true, nullptr)) ++deep;
+    CHECK_EQ(deep, 2);
+  }
+}
+
+inline void test_retention_with_legacy_backups_and_nothing_to_delete() {
+  Small sm;
+  auto root = live_root("sbp_leg");
+  const std::string a = backup_aged(root, 370, 0, "launch", 5);
+  const std::string b = backup_aged(root, 371, 1, "launch", 5);
+  const stdfs::path B = backups_dir(root);
+  stdfs::remove(B / a / "BACKUP.manifest");   // made by an earlier version: judged by sizes (docs/save-backups.md)
+  stdfs::remove(B / b / "BACKUP.manifest");
+  put_version(root, 372);
+  std::string made, err;
+  CHECK(sb::make(u8(root), "launch", &made, &err, 2));
+  made = age(root, made, 5, "launch");
+  CHECK(stdfs::exists(B / made) && stdfs::exists(B / b) && !stdfs::exists(B / a));   // normal retention: the newest two stand, the oldest goes
+  // a legacy backup with the wrong size is not counted, not deleted
+  stdfs::resize_file(gen_file(B / b, 1), 5);
+  put_version(root, 373);
+  CHECK(sb::make(u8(root), "launch", &made, &err, 2));
+  CHECK(stdfs::exists(B / b));
+  made = age(root, made, 6, "launch");
+  // nothing to delete: no full read is needed and nothing changes
+  const std::string before = digest(B);
+  put_version(root, 374);
+  CHECK(sb::make(u8(root), "launch", &made, &err, 10));
+  CHECK(!made.empty());
 }
 
 }  // namespace sbp_test

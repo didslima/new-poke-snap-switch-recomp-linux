@@ -3,6 +3,7 @@
 #include "save_backup.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <thread>
 #include <cctype>
@@ -142,11 +143,28 @@ static bool hash_file(const fs::path& p, uint64_t* h, uint64_t* size) {
 }
 
 // relative path (generic, UTF-8) -> size, for every regular file below `dir` except the manifest. false: the tree could not be read completely.
+// A backup holds plain folders and plain files. A link (to a file or a folder, dangling or not), a pipe, a device: none of it is ours, and none is ever followed.
+// true = the backup folder or something in it is not plain; *what says what.
+static bool tree_has_odd_entry(const fs::path& dir, std::string* what) {
+  std::error_code ec;
+  if (fs::symlink_status(dir, ec).type() != fs::file_type::directory) { *what = "the backup folder is a link or not a folder"; return true; }
+  for (fs::recursive_directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {   // does not enter linked folders
+    std::error_code e2;
+    const fs::file_type t = fs::symlink_status(it->path(), e2).type();
+    if (e2) { *what = "it could not be read completely"; return true; }
+    if (t == fs::file_type::directory || t == fs::file_type::regular) continue;
+    *what = S(it->path().lexically_relative(dir).generic_u8string()) + (t == fs::file_type::symlink ? " is a link, and a backup holds none" : " is not a plain file");
+    return true;
+  }
+  if (ec) { *what = "it could not be read completely"; return true; }
+  return false;
+}
+
 static bool file_sizes(const fs::path& dir, std::map<std::string, uint64_t>* out, bool skip_manifest) {
   std::error_code ec;
   for (fs::recursive_directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
     std::error_code e2;
-    if (!it->is_regular_file(e2)) continue;
+    if (fs::symlink_status(it->path(), e2).type() != fs::file_type::regular) continue;
     const std::string rel = S(it->path().lexically_relative(dir).generic_u8string());
     if (skip_manifest && rel == kManifestName) continue;
     const uint64_t n = (uint64_t)it->file_size(e2);
@@ -217,6 +235,7 @@ bool inspect(const std::string& backup_folder, bool deep, std::string* problem) 
   std::string& why = problem ? *problem : dummy;
   why.clear();
   const fs::path dir = P(backup_folder);
+  if (tree_has_odd_entry(dir, &why)) return false;   // before anything is read through it
   const auto gens = generations(dir);
   if (gens.empty()) { why = "it holds no loadable save"; return false; }
   Manifest m;
@@ -271,16 +290,27 @@ std::vector<Entry> list(const std::string& save_root) {
 // default is small, can never push out the copy taken before a destructive step. One kind never prunes the other. Only backups that hold a loadable
 // save are counted and deleted: with keep >= 1 the newest valid backup of a kind always stays, and a damaged folder is never counted as a backup nor
 // deleted here (it holds nothing a restore could use, but it is the user's file; restore() refuses it).
-static void prune(const std::string& save_root, int keep, bool safety_kind) {
+// `fresh` is the backup this call just made and checked (its manifest was written from a read of every byte): it needs no second read.
+// The quick check cannot see a changed byte in a large file, so before anything is deleted the backups that are to be KEPT are read in full: one that fails is not
+// counted (it stays on disk for the player to look at, like any damaged backup) and the next older one takes its place. A backup that merely passed the quick check
+// therefore never costs a fully verified one its place. The reading is only done when something is about to be deleted.
+static void prune(const std::string& save_root, int keep, bool safety_kind, const std::string& fresh) {
   keep = std::max(1, keep);
   if (safety_kind) keep = std::max(keep, kSafetyKeep);
+  std::vector<Entry> mine;
+  for (const Entry& e : list(save_root))   // newest first
+    if ((e.reason != "launch") == safety_kind && e.valid) mine.push_back(e);
+  if ((int)mine.size() <= keep) return;
   int n = 0;
   std::error_code ec;
-  for (const Entry& e : list(save_root)) {   // newest first
-    if ((e.reason != "launch") != safety_kind) continue;
-    if (!e.valid) continue;
-    if (++n <= keep) continue;
+  for (const Entry& e : mine) {
     const fs::path d = P(backup_root(save_root)) / e.folder;
+    if (n < keep) {
+      std::string why;
+      if (e.folder == fresh || inspect(S(d), true, &why)) { ++n; continue; }
+      log("save backup: %s failed its full check (%s); it is kept aside for you to look at and does not count toward the %d kept", e.folder.c_str(), why.c_str(), keep);
+      continue;
+    }
     fs::remove_all(d, ec);
     log("save backup: removed the oldest %s backup %s (keeping %d)", safety_kind ? "safety" : "launch", e.folder.c_str(), keep);
   }
@@ -487,7 +517,7 @@ bool make(const std::string& save_root, const char* reason, std::string* made, s
     return false;
   }
   if (made) *made = name;
-  prune(save_root, keep, std::strcmp(reason, "launch") != 0);
+  prune(save_root, keep, std::strcmp(reason, "launch") != 0, name);
   return true;
 }
 
@@ -510,6 +540,10 @@ bool restore(const std::string& save_root, const std::string& folder, saveport::
   const fs::path src = P(backup_root(save_root)) / folder;
   std::error_code ec;
   if (!fs::is_directory(src, ec)) { E = "That backup is gone."; return false; }
+  {   // nothing is read through a link, not even to find out what the backup holds
+    std::string odd;
+    if (tree_has_odd_entry(src, &odd)) { E = "That backup is damaged (" + odd + "), so it was not restored and nothing was changed."; return false; }
+  }
   const auto gens = generations(src);
   if (gens.empty()) { E = "That backup holds no save."; return false; }
   {   // read all of it first: a damaged backup must not replace a good save, and the safety copy below should not be spent on it
@@ -578,19 +612,27 @@ bool queued_restore_info(const std::string& save_root, RestoreRequest* out) {
   std::ifstream f(pending_file(save_root), std::ios::binary);
   std::string l1, l2;
   std::getline(f, l1);
-  if (std::getline(f, l2) && l2.rfind("queued ", 0) == 0) {
-    char* end = nullptr;
-    const long long t = std::strtoll(l2.c_str() + 7, &end, 10);
-    if (end != l2.c_str() + 7 && t > 0) { r.queued_at = t; r.stamped = true; }
-  }
   const int64_t now = (int64_t)std::time(nullptr);
+  if (std::getline(f, l2) && l2.rfind("queued ", 0) == 0) {
+    while (!l2.empty() && (l2.back() == '\r' || l2.back() == ' ')) l2.pop_back();
+    const std::string digits = l2.size() > 7 ? l2.substr(7) : std::string();   // (a bare "queued " has none: untrusted, below)
+    r.stamped = true;
+    if (digits.empty() || digits.find_first_not_of("0123456789") != std::string::npos) { r.queued_at = now; r.future = true; r.why = "its date is not a number"; }
+    else {
+      errno = 0;
+      const long long t = std::strtoll(digits.c_str(), nullptr, 10);
+      if (errno == ERANGE || t <= 0) { r.queued_at = now; r.future = true; r.why = "its date is out of range"; }
+      else r.queued_at = t;
+    }
+  }
   if (!r.stamped) {
     std::error_code ec;
     const auto ft = fs::last_write_time(pending_file(save_root), ec);
     if (!ec) r.queued_at = now - (int64_t)std::chrono::duration_cast<std::chrono::seconds>(fs::file_time_type::clock::now() - ft).count();
     else r.queued_at = now;   // unknown: do not call it old
   }
-  r.age_seconds = std::max<int64_t>(0, now - r.queued_at);   // a clock that went backwards counts as brand new
+  if (!r.future && r.queued_at > now + (int64_t)kRestoreRequestClockSkewHours * 3600) { r.future = true; r.why = "it is dated more than " + std::to_string(kRestoreRequestClockSkewHours) + " hours ahead of this computer's clock"; }   // a stamp from a clock that was far ahead: not believed
+  r.age_seconds = std::max<int64_t>(0, now - r.queued_at);   // a little ahead (clock drift) counts as brand new
   r.stale = r.age_seconds > (int64_t)kRestoreRequestMaxAgeHours * 3600;
   if (out) *out = r;
   return true;
@@ -620,7 +662,13 @@ void apply_queued_restore() {
   const std::string name = queued_restore(root);
   if (name.empty()) return;
   RestoreRequest req;
-  if (kKeepRequestUntilDone && queued_restore_info(root, &req) && req.stale) {
+  if (kKeepRequestUntilDone && queued_restore_info(root, &req) && req.future) {
+    log("save restore: NOT applied: the request to restore %s cannot be trusted (%s), so it is not known how old it is. Your save is unchanged. "
+        "To apply it anyway run --restore-backup pending confirm, then start again; to drop it run --restore-backup pending cancel (or delete %s)",
+        name.c_str(), req.why.c_str(), S(pending_file(root)).c_str());
+    return;
+  }
+  if (kKeepRequestUntilDone && req.stale) {
     // not applied, not deleted: the request, the backup it names and every safety backup stay exactly as they are
     const std::string when = profiles::format_time(req.queued_at);
     log("save restore: NOT applied: the request to restore %s was made %s (%lld hours ago%s), longer ago than the %d hours a request stays valid. Your save is unchanged. "

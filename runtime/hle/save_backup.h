@@ -79,12 +79,15 @@ void cancel_queued_restore(const std::string& save_root);
 // backup back unasked is the one thing this must not do. It stays, untouched, until the player confirms it (renew) or cancels it. A request from an older
 // version has no time; its file's modification time stands in. Windows keeps its single try and has no age rule.
 constexpr int kRestoreRequestMaxAgeHours = 24;
+constexpr int kRestoreRequestClockSkewHours = 24;   // a request dated this far ahead or less is "just made" (clocks drift); beyond it the time is not believed
 struct RestoreRequest {
   std::string folder;
   int64_t queued_at = 0;     // unix seconds
   bool stamped = false;      // false: taken from the file's modification time
   int64_t age_seconds = 0;   // now - queued_at (never negative)
   bool stale = false;        // older than kRestoreRequestMaxAgeHours
+  bool future = false;       // the date cannot be trusted (see `why`): never applied by itself, never deleted
+  std::string why;           // for `future`: ahead of the clock by more than kRestoreRequestClockSkewHours, not a number, or beyond what a time can hold
 };
 bool queued_restore_info(const std::string& save_root, RestoreRequest* out);   // false: nothing is queued
 bool renew_queued_restore(const std::string& save_root, std::string* err);     // confirms a stale request: stamps it now, so the next start applies it

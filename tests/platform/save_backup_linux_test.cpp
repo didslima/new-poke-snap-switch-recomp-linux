@@ -579,19 +579,88 @@ inline void test_stale_restore_request() {
   CHECK(sp::import_save(u8(newer), root, "", &r, &err));
   gen = sb_test::cur_gen(uid);
 
-  // a clock that moved back (a request "from the future") or a damaged stamp is not an old request
-  write_request(root, made, ("queued " + std::to_string((long long)now + 9999999) + "\n").c_str());
-  CHECK(hle::savebackup::queued_restore_info(root, &rq) && !rq.stale && rq.age_seconds == 0);
-  write_request(root, made, "queued banana\n", 0);
-  CHECK(hle::savebackup::queued_restore_info(root, &rq) && !rq.stamped && !rq.stale);
-  hle::savebackup::cancel_queued_restore(root);
-
   // the confirmation of a request whose backup is gone is refused
   queue_at(48 * 3600);
   stdfs::rename(B / made, B / "20200101-000000-launch");
   CHECK_EQ(run({"pending", "confirm"}), 1);
   CHECK(has(joined(o), "gone"));
   hle::savebackup::cancel_queued_restore(root);
+  unsetenv("SNAP_PROFILES_DIR");
+}
+
+// A date that cannot be believed (far ahead of the clock, a number too big for a time, text) must not make a request look young: it is not applied, not deleted,
+// and the player is told what to do (audit D2). A little ahead (clock drift) is just "now".
+inline void test_untrusted_request_dates() {
+  Small sm;
+  const stdfs::path base = fresh("lx13_base");
+  setenv("SNAP_PROFILES_DIR", u8(base / "profiles").c_str(), 1);
+  unsetenv("SNAP_SAVE_DIR"); unsetenv("SNAP_PROFILE"); unsetenv("SNAP_SAVE_BACKUP_KEEP");
+  std::vector<std::string> o;
+  std::string label;
+  const std::string root = hle::tool_save_root("", &label);
+  hle::config().save_root = root;
+  auto run = [&](const std::vector<std::string>& a) { o.clear(); const int rc = snap_linux::run_restore_backup_command(a, [&](const std::string& l) { o.push_back(l); }); hle::config().save_root = root; return rc; };
+  const stdfs::path uid = stdfs::path(root) / "534e4150524543310000000000000001";
+  const stdfs::path pf = stdfs::path(hle::savebackup::backup_root(root)) / "restore.pending";
+  auto src = fresh("lx13_src"); make_save(src, 131);
+  auto newer = fresh("lx13_newer"); make_save(newer, 132);
+  sp::Report r; std::string err, made;
+  CHECK(sp::import_save(u8(src), root, "", &r, &err));
+  CHECK(hle::savebackup::make(root, "launch", &made, &err, 10));
+  CHECK(sp::import_save(u8(newer), root, "", &r, &err));
+  const long long now = (long long)std::time(nullptr);
+  struct Case { std::string line; bool trusted; bool stale; const char* what; };
+  const std::vector<Case> cases = {
+      {"queued " + std::to_string(now), true, false, "now"},
+      {"queued " + std::to_string(now + 3600), true, false, "one hour ahead (clock drift)"},
+      {"queued " + std::to_string(now + 23 * 3600), true, false, "23 hours ahead"},
+      {"queued " + std::to_string(now + 25 * 3600), false, false, "25 hours ahead"},
+      {"queued " + std::to_string(now + 30LL * 86400), false, false, "30 days ahead"},
+      {"queued " + std::to_string(now + 5LL * 365 * 86400), false, false, "5 years ahead"},
+      {"queued 9223372036854775807", false, false, "the largest 64-bit time"},
+      {"queued 99999999999999999999", false, false, "overflows 64 bits"},
+      {"queued 0", false, false, "zero"},
+      {"queued -5", false, false, "negative"},
+      {"queued banana", false, false, "text"},
+      {"queued 12abc", false, false, "digits then text"},
+      {"queued ", false, false, "empty"},
+      {"queued " + std::to_string(now - 25 * 3600), true, true, "25 hours old (the existing rule)"},
+  };
+  for (const Case& c : cases) {
+    { std::ofstream f(pf, std::ios::binary | std::ios::trunc); f << made << "\n" << c.line << "\n"; }
+    const std::string bytes = get(pf);
+    uint64_t gen = sb_test::cur_gen(uid);
+    hle::savebackup::RestoreRequest rq;
+    CHECK(hle::savebackup::queued_restore_info(root, &rq));
+    if (rq.future == c.trusted || rq.stale != c.stale) std::printf("    case \"%s\": future=%d stale=%d\n", c.what, (int)rq.future, (int)rq.stale);
+    CHECK(rq.future == !c.trusted);
+    CHECK(rq.stale == c.stale);
+    CHECK(rq.future == false || !rq.why.empty());
+    hle::savebackup::apply_queued_restore();
+    if (c.trusted && !c.stale) {
+      CHECK(!stdfs::exists(pf));                                    // believed and young: applied, request consumed
+      CHECK(sb_test::cur_gen(uid) > gen);
+      CHECK(sp::import_save(u8(newer), root, "", &r, &err));        // back to the newer save for the next case
+    } else {
+      CHECK(stdfs::exists(pf) && get(pf) == bytes);                 // not applied, not deleted, not rewritten
+      CHECK_EQ(sb_test::cur_gen(uid), gen);
+      CHECK(same_save(newer, sg::gen_dir(uid, gen)));
+      CHECK_EQ(run({"pending"}), 0);                                // inspectable, with what to do
+      CHECK(has(joined(o), "NOT apply") && has(joined(o), "pending confirm") && has(joined(o), "pending cancel"));
+      CHECK(stdfs::exists(pf) && get(pf) == bytes);
+    }
+  }
+  // an untrusted request is confirmable (stamped now, then applied) and cancellable
+  { std::ofstream f(pf, std::ios::binary | std::ios::trunc); f << made << "\nqueued 99999999999999999999\n"; }
+  CHECK_EQ(run({"pending", "cancel"}), 0);
+  CHECK(!stdfs::exists(pf));
+  { std::ofstream f(pf, std::ios::binary | std::ios::trunc); f << made << "\nqueued " << (now + 5LL * 365 * 86400) << "\n"; }
+  const uint64_t gen = sb_test::cur_gen(uid);
+  CHECK_EQ(run({"pending", "confirm"}), 0);
+  hle::savebackup::RestoreRequest rq;
+  CHECK(hle::savebackup::queued_restore_info(root, &rq) && !rq.future && !rq.stale);
+  hle::savebackup::apply_queued_restore();
+  CHECK(!stdfs::exists(pf) && sb_test::cur_gen(uid) > gen && same_save(src, sg::gen_dir(uid, sb_test::cur_gen(uid))));
   unsetenv("SNAP_PROFILES_DIR");
 }
 
@@ -733,6 +802,10 @@ int main() {
       {"backup_policy.damaged_newer_kept_out", sbp_test::test_damaged_newer_backup_does_not_displace_good_ones},
       {"backup_policy.photos_hd_estimate", sbp_test::test_photos_hd_counts_toward_the_space_estimate},
       {"backup_policy.write_failure_mid_copy", sbp_test::test_write_failure_mid_copy_leaves_nothing},
+      {"backup_policy.manifest_tampering", sbp_test::test_manifest_tampering},
+      {"backup_policy.links_inside_backup", sbp_test::test_links_inside_a_backup},
+      {"backup_policy.quick_valid_rot", sbp_test::test_quick_valid_rot_does_not_displace_good_backups},
+      {"backup_policy.legacy_retention", sbp_test::test_retention_with_legacy_backups_and_nothing_to_delete},
       {"syncbackup.settings", sy_test::test_sha_and_settings},
       {"syncbackup.zip", sy_test::test_backup_zip_and_manifest},
       {"syncbackup.zip64", sy_test::test_zip64},
@@ -758,6 +831,7 @@ int main() {
       {"linux.restore_latest_skips_damaged", lx_test::test_restore_latest_skips_damaged_backups},
       {"linux.stale_restore_request", lx_test::test_stale_restore_request},
       {"linux.restore_interrupted_in_import", lx_test::test_restore_interrupted_in_the_import},
+      {"linux.untrusted_request_dates", lx_test::test_untrusted_request_dates},
       {"linux.spawn_after_exit", lx_test::test_spawn_after_exit},
   };
   int ran = 0, bad_before = 0;

@@ -61,14 +61,22 @@ start where it changed** (default 3 kept on Linux; `save_backup_keep = 0` or `SN
   start finds one older than 24 hours it applies nothing and deletes nothing (the request, the backup it names, the save and every safety backup stay as they are)
   and the log says what to do: `--restore-backup pending` shows it, `--restore-backup pending confirm` stamps it again so the **next** start applies it (your
   current save is backed up first), `--restore-backup pending cancel` drops it. 24 hours is long enough to quit for the night after queueing and short enough
-  that a request forgotten for a weekend is not applied unasked. A clock set backwards, or a damaged stamp, counts as new, never as old. Windows has no age rule
-  because it never keeps a request.
-- **Durability.** An import and a restore are flushed to disk (`fsync` of every file and the pointer, `save_port.cpp`) before they are reported done. A
-  **backup is not**: its files are copied and the stream is flushed (the bytes are handed to the operating system), but no `fsync` is made, so after a power
-  loss or a crash of the whole machine, as opposed to a crash of the game, a backup that was being made, or made a moment before, may be incomplete although
-  its folder exists. What protects you is the check, not the sync: the next time backups are listed, a backup whose files are shorter than recorded or missing is
-  marked damaged and never used (see "What counts as a good backup"), and a restore first reads every byte. A backup made long before the crash is on disk like
-  any other file. If you need a backup that survives a power cut, copy the backup folder yourself and `sync`.
+  that a request forgotten for a weekend is not applied unasked. A date a little ahead of the clock (up to 24 hours: clocks drift) counts as just made. A date **more than 24 hours ahead**, a number too big
+  to be a time, or text where the number should be cannot be trusted, because it would make an old request look young: such a request is treated like an old one
+  (not applied, not deleted, the log says why and what to do; `pending confirm` stamps it again). A file from an older version, with no date at all, falls back
+  to its modification time. Windows has no age rule because it never keeps a request.
+- **Durability: what is and is not promised.** Three different things get called "saved", and only the first two are done here.
+  *Flushed to the operating system* (the stream is flushed, the bytes are in the kernel's cache): everything that is written. *Atomic rename* (another process
+  sees the old name or the new one, never half): a backup is built in a temporary folder and renamed into place; a restore or import publishes by renaming
+  `CURRENT.tmp` over `CURRENT`. That protects against a crash of the game; it says nothing about the disk. *Durable after a power loss or a kernel crash*
+  (`fsync`): an **import and a restore** try to `fsync` every file they write, the generation marker and `CURRENT.tmp` before the rename. They do **not** `fsync` the
+  folder afterwards, so after a power loss the rename itself may not have reached the disk: the save then still points at the generation it had before (that one
+  is intact, because the new one was fully written first), and the restore or import is simply not there. A **backup** is not `fsync`ed at all, neither its files, its
+  manifest nor the folder after the final rename: after a power loss a backup made just before may be missing, or may exist with files that are shorter than
+  recorded or zeroed. The manifest check is what protects you then, not the sync: the next listing marks such a backup damaged and never uses it, and a restore reads
+  every byte first (see "What counts as a good backup"). A backup made long before the crash is on disk like any other file. If you need a backup that survives a
+  power cut, copy the backup folder yourself and run `sync`. The `fsync` calls of an import and a restore are best effort: their result is not checked, so an `fsync` that fails (an I/O error, a file
+  system that does not support it) does not stop the import or restore and is not reported. Nothing here reports a failed `fsync` as a failed backup.
 - Save paths are the ones the Linux build already used (`$XDG_DATA_HOME/SnapRecomp` unless `--data-dir` / `SNAP_SAVE_ROOT` say otherwise).
   The profile folders above are `profiles/<id>/save` and `profiles/<id>/backup` under it.
 - Finding an emulator's save to import (Ryujinx, yuzu) is not done on Linux: pass the folder or zip yourself.
@@ -111,10 +119,18 @@ is why the Linux default is **3** launch backups (Windows keeps its 10).
 
 Every backup made by this version has `BACKUP.manifest`: every file with its size and a checksum, and the generation each user folder committed. A backup is
 **intact** when its files are exactly the listed ones with the listed sizes, the generation markers still name the listed generations, and the small metadata files
-(`CURRENT`, the `.ok` markers, saves up to 4 KB) still match their checksums. That is the quick check used for the list, for the limit and when a backup is made.
+(`CURRENT`, the `.ok` markers, saves up to 4 KB) still match their checksums. That is the quick check used for the list and when a backup is made. A backup holds only plain folders and plain files: a **link** anywhere in it (to a file or a folder,
+dangling or not), a pipe or a device, or a backup folder that is itself a link, makes it damaged, and nothing is ever read through it.
 A **deep** check also reads every file and compares its checksum; restore does that before it touches anything, and `--restore-backup latest` uses it to choose.
 A backup without a manifest (made by an earlier version) is judged by the importer's own rules: all 15 save files present with the sizes of the current or the
 older save layout, not mixed.
+
+**Retention reads before it deletes.** The quick check cannot see a changed byte in a large file, so it must not decide which backup to sacrifice. When a new
+backup is made and an old one would be deleted, the backups that are to be **kept** are first read in full (the new one is not: its manifest was just made from a read
+of every byte); one that fails is not counted, stays on disk for you to look at, and the next older good backup takes its place. So a damaged newer backup never costs you
+a good older one. If nothing is to be deleted, nothing extra is read. The cost is one full read of each older backup that is kept (with the default of 3, two of them), at a
+start where the save changed and a new backup was made; for a 1.6 GB save that is about 3.2 GB read (see the measurements in the pull request). A backup that fails the full
+check is not deleted automatically while it is among the newest; it ages out like the others once newer good ones fill the limit.
 
 What this catches: a truncated or missing file, a changed marker or pointer, a file added or removed, and (deep) a byte that changed. What it cannot tell you
 is whether the game would **load** the data; that needs the game, and nothing here loads it. The checksum is for accidents (a torn write, bit rot), not tampering.

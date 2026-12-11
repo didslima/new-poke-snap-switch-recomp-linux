@@ -139,8 +139,9 @@ int run_restore_backup_command(const std::vector<std::string>& args, const std::
       say("The restore of " + rq.folder + " (queued " + when + ") is confirmed. It is applied the next time the game starts; your current save is backed up first.");
       return 0;
     }
-    say("A restore of " + rq.folder + " of " + label + " is queued (" + when + (rq.stamped ? "" : ", from the file's date") + ", " + std::to_string(rq.age_seconds / 3600) + " hours ago).");
-    if (rq.stale) say("It is older than " + std::to_string(hle::savebackup::kRestoreRequestMaxAgeHours) + " hours, so the game will NOT apply it by itself. Run --restore-backup pending confirm to apply it at the next start, or --restore-backup pending cancel to drop it.");
+    say("A restore of " + rq.folder + " of " + label + " is queued (" + (rq.future ? std::string("date not trusted") : when + (rq.stamped ? "" : ", from the file's date") + ", " + std::to_string(rq.age_seconds / 3600) + " hours ago") + ").");
+    if (rq.future) say("Its date cannot be trusted (" + rq.why + "), so the game will NOT apply it by itself. Run --restore-backup pending confirm to apply it at the next start, or --restore-backup pending cancel to drop it.");
+    else if (rq.stale) say("It is older than " + std::to_string(hle::savebackup::kRestoreRequestMaxAgeHours) + " hours, so the game will NOT apply it by itself. Run --restore-backup pending confirm to apply it at the next start, or --restore-backup pending cancel to drop it.");
     else say("It is applied the next time the game starts. Run --restore-backup pending cancel to drop it.");
     return 0;
   }
