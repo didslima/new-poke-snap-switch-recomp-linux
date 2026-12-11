@@ -13,7 +13,7 @@ NTFS compression of HD packs, Windows-only frame-generation fixes. What each ite
 | Lighting / Look | Help text no longer claims photo scoring is untouched (it was not measured) | [hd-shadows.md](hd-shadows.md) |
 | HD photos | An allocation failure while exporting a photo is caught instead of ending the game | `host/mods/photoexport.cpp` |
 | HDR photos | `<photo>.hdr.png` (16-bit PQ / BT.2020) next to the exported PNG; `--hdr-photos`, Photos row | [hdr-photos.md](hdr-photos.md) |
-| Save backups | The save is copied at every start on Linux (it was not before); import and restore take the same `flock` as the game, fsync, and refuse while the game runs | [save-backups.md](save-backups.md) |
+| Save backups | The save is copied at every start on Linux (it was not before; 3 kept, a free-space check first, see "Disk use" in save-backups.md); import and restore take the same `flock` as the game, fsync, and refuse while the game runs | [save-backups.md](save-backups.md) |
 | Profile backups | zip of the profile to a sync folder after the game closes: `--backup*`, `--backups list/now/config/verify/restore` | [sync-backups.md](sync-backups.md) |
 | Mod packs | `--mods` order and conflict command (this build does not apply packs) | [mods.md](mods.md) |
 | Crash recovery | A notice at the next start after an unclean exit, the damaged-save check, `--restore-backup`, `--crash-prompt` | [crash-resume.md](crash-resume.md) |

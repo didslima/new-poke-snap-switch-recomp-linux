@@ -24,7 +24,7 @@ save folder.
 
 | Setting | Effect |
 | --- | --- |
-| `save_backup_keep` in the HLE config (`hle.json`, or `config.json` next to a release exe) | how many of each kind to keep, default 10; 0 turns backups off |
+| `save_backup_keep` in the HLE config (`hle.json`, or `config.json` next to a release exe), or `SNAP_SAVE_BACKUP_KEEP` | how many launch backups to keep, default **3 on Linux** and 10 on Windows; 0 turns backups off. Import and restore backups keep at least 10 (see "Disk use") |
 | `SNAP_SAVE_BACKUP_KEEP=<n>` | the same, from the environment (wins over the config file) |
 | `SNAP_SAVE_BACKUP=1` | back up even when `SNAP_SAVE_DIR` is set (test runs skip it otherwise) |
 
@@ -47,7 +47,7 @@ Code: `runtime/hle/save_backup.{h,cpp}`. Tests: `savebackup.*` in `tests/hle/hle
 
 The Linux build makes the same `launch` backups and applies a queued restore, in the same place in the start: right after the profile is chosen, before
 the game opens the save (`host/linux/init_linux.cpp`). Before this was ported the Linux start made no backup at all, so **a save is now copied at every
-start where it changed** (default 10 kept; `save_backup_keep = 0` or `SNAP_SAVE_BACKUP_KEEP=0` turns it off).
+start where it changed** (default 3 kept on Linux; `save_backup_keep = 0` or `SNAP_SAVE_BACKUP_KEEP=0` turns it off).
 
 - The "is the game running" check is the same `flock` on `<save folder>/.snap.lock` the game takes (`hle_host_posix.cpp`). An import or restore refuses
   while any process holds it, and the lock goes away when that process dies, so a crashed game never blocks a restore.
@@ -58,3 +58,28 @@ start where it changed** (default 10 kept; `save_backup_keep = 0` or `SNAP_SAVE_
 - Finding an emulator's save to import (Ryujinx, yuzu) is not done on Linux: pass the folder or zip yourself.
 
 Tests: `ctest -R save_backup_linux` (upstream's `savebackup.*`, `saveport.*` bodies plus the "game holds the save" cases, in this process and from another one).
+
+### Disk use
+
+Each backup is a full copy of the **current generation** of every user folder (plus `photos_hd`), not of all the old generations. For a save that has been
+played for a long time that is large: one audited save had a 1.6 GB current generation. Ten of those, plus the safety copies, would be tens of gigabytes, which
+is why the Linux default is **3** launch backups (Windows keeps its 10).
+
+- **Launch backups** (`<time>-launch`): the newest `save_backup_keep` (default 3). Set a bigger number in `hle.json` / `config.json`, or `SNAP_SAVE_BACKUP_KEEP=<n>`
+  for one run, if you have the room. A start with nothing new to copy makes no backup.
+- **Safety backups** (`<time>-import`, `<time>-restore`): taken before an import or a restore replaces the save. The newest **10** are kept (or `save_backup_keep`,
+  if that is more), whatever the launch default is, and a launch backup never removes one. They are rare, so they cost little, and they are the copy you go back to
+  if the restore was a mistake.
+- Only a backup that holds a loadable save counts and is ever deleted. A folder in the backup folder that holds none (cut short, or damaged from outside) is
+  listed as damaged, is never counted toward the limit, is never deleted by the game, and cannot be restored: delete it yourself when you have looked at it.
+  `--restore-backup latest` picks the newest loadable one.
+- A new backup is built as `<time>-<kind>.tmp`, checked against the save (every user folder is there, every copied generation has the size of its source), and only
+  then renamed and counted. The older backups that fall outside the limit are removed **after** that, never before. A copy that fails the check is thrown away.
+  Unfinished `.tmp` copies older than an hour (a killed start) are removed at the next backup.
+- **Free space:** before copying, the start estimates the size (the generations to copy plus `photos_hd`) and asks the file system for the free space of the backup
+  folder. If it is less than the estimate plus a margin (the larger of 10% and 16 MB) no copy is started, the log says how much is needed and how much is free,
+  and the game starts anyway with its save untouched. Nothing is ever deleted to make room: the limit above is the only thing that removes backups. If the file
+  system cannot report its free space, the copy goes ahead; a disk that fills up during the copy fails it, and the half copy is removed.
+- A backup that fails for any reason (space, permissions, a failed check) is one log line (`save backup: FAILED ... (the game starts anyway; the save was not changed)`);
+  the live save is only ever read. There is no on-screen message yet, so check the log if backups matter to you.
+- While a new backup is made the old ones still exist, so the peak is one more copy than the limit (4 launch copies with the default).

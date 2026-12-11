@@ -43,6 +43,7 @@ static int _putenv_s(const char* k, const char* v) { return (v && *v) ? ::setenv
 
 #include "../hle/save_port_tests.h"
 #include "../hle/save_backup_tests.h"
+#include "../hle/save_backup_policy_tests.h"
 #include "../hle/sync_backup_tests.h"
 #include "../hle/crash_resume_tests.h"
 
@@ -417,6 +418,16 @@ int main() {
       {"savebackup.make", sb_test::test_make_and_list},
       {"savebackup.prune", sb_test::test_prune_and_off},
       {"savebackup.restore", sb_test::test_restore},
+      {"backup_policy.default_three", sbp_test::test_default_retention_is_three},
+      {"backup_policy.prune_launch", sbp_test::test_prune_launch_beyond_three},
+      {"backup_policy.safety_separate", sbp_test::test_safety_backups_are_separate},
+      {"backup_policy.damaged_not_valid", sbp_test::test_damaged_backups_are_not_valid},
+      {"backup_policy.verify_before_prune", sbp_test::test_new_backup_is_verified_before_old_ones_go},
+      {"backup_policy.failed_copy", sbp_test::test_failed_copy_keeps_the_save_and_the_backups},
+      {"backup_policy.not_enough_space", sbp_test::test_not_enough_space_starts_no_copy},
+      {"backup_policy.unknown_space", sbp_test::test_unknown_free_space_does_not_block},
+      {"backup_policy.launch_failure", sbp_test::test_launch_failure_leaves_the_save_and_does_not_throw},
+      {"backup_policy.stale_tmp", sbp_test::test_stale_unfinished_copies_are_removed},
       {"syncbackup.settings", sy_test::test_sha_and_settings},
       {"syncbackup.zip", sy_test::test_backup_zip_and_manifest},
       {"syncbackup.zip64", sy_test::test_zip64},

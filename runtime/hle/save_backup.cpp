@@ -7,6 +7,7 @@
 #include <thread>
 #include <cctype>
 #include <cstdio>
+#include <cstring>
 #include <cstdlib>
 #include <ctime>
 #include <filesystem>
@@ -112,22 +113,91 @@ std::vector<Entry> list(const std::string& save_root) {
     e.folder = it->path().filename().string();
     if (!parse_name(e.folder, &e.reason, &e.when)) continue;   // .tmp folders and anything else are not ours to list
     e.bytes = tree_bytes(it->path());
+    e.valid = !generations(it->path()).empty();   // a loadable save inside; a folder cut short or damaged from outside is listed, but is not a backup
     out.push_back(e);
   }
   std::sort(out.begin(), out.end(), [](const Entry& a, const Entry& b) { return a.folder > b.folder; });
   return out;
 }
 
-static void prune(const std::string& save_root, int keep) {
-  if (keep <= 0) return;
-  int launch = 0, safety = 0;
+// Retention for one kind: "launch" backups keep the newest `keep`; the import/restore (safety) kind keeps at least kSafetyKeep, so launches, whose
+// default is small, can never push out the copy taken before a destructive step. One kind never prunes the other. Only backups that hold a loadable
+// save are counted and deleted: with keep >= 1 the newest valid backup of a kind always stays, and a damaged folder is never counted as a backup nor
+// deleted here (it holds nothing a restore could use, but it is the user's file; restore() refuses it).
+static void prune(const std::string& save_root, int keep, bool safety_kind) {
+  keep = std::max(1, keep);
+  if (safety_kind) keep = std::max(keep, kSafetyKeep);
+  int n = 0;
   std::error_code ec;
   for (const Entry& e : list(save_root)) {   // newest first
-    int& n = e.reason == "launch" ? launch : safety;
+    if ((e.reason != "launch") != safety_kind) continue;
+    if (!e.valid) continue;
     if (++n <= keep) continue;
     const fs::path d = P(backup_root(save_root)) / e.folder;
     fs::remove_all(d, ec);
-    log("save backup: removed the oldest backup %s (keeping %d)", e.folder.c_str(), keep);
+    log("save backup: removed the oldest %s backup %s (keeping %d)", safety_kind ? "safety" : "launch", e.folder.c_str(), keep);
+  }
+}
+
+static TestHooks g_hooks;
+void set_test_hooks(const TestHooks& h) { g_hooks = h; }
+
+static std::string human_bytes(uint64_t b) {
+  char t[40];
+  if (b >= (1ull << 30)) std::snprintf(t, sizeof t, "%.1f GB", (double)b / (double)(1ull << 30));
+  else std::snprintf(t, sizeof t, "%.1f MB", (double)b / (double)(1ull << 20));
+  return t;
+}
+
+uint64_t estimate_backup_bytes(const std::string& save_root) {
+  const fs::path root = P(save_root);
+  uint64_t n = 0;
+  for (const auto& g : generations(root)) n += (uint64_t)tree_bytes(sg::gen_dir(root / P(g.first), g.second));
+  std::error_code ec;
+  if (fs::is_directory(root / "photos_hd", ec)) n += (uint64_t)tree_bytes(root / "photos_hd");
+  return n;
+}
+
+static bool free_space(const fs::path& dir, uint64_t* avail) {
+  if (g_hooks.free_space) return g_hooks.free_space(S(dir), avail);
+  std::error_code ec;
+  const fs::space_info si = fs::space(dir, ec);
+  if (ec || si.available == (uintmax_t)-1) return false;   // unknown: do not guess
+  *avail = (uint64_t)si.available;
+  return true;
+}
+
+// The finished copy against the live save: every user folder is there with a loadable generation, and each copied generation is the size of its source.
+static bool verify_backup_copy(const fs::path& live_root, const fs::path& copy, std::string* err) {
+  const auto got = generations(copy);
+  if (got.empty()) { *err = "the copy holds no loadable save generation"; return false; }
+  for (const auto& w : generations(live_root)) {
+    bool have = false;
+    for (const auto& g : got) if (g.first == w.first) have = true;
+    if (!have) { *err = "the copy has no user folder " + w.first; return false; }
+  }
+  for (const auto& g : got) {
+    const fs::path src = sg::gen_dir(live_root / P(g.first), g.second);
+    std::error_code ec;
+    if (sg::gen_valid(live_root / P(g.first), g.second) && fs::is_directory(src, ec) && tree_bytes(src) != tree_bytes(sg::gen_dir(copy / P(g.first), g.second))) {
+      *err = "the copy of generation " + std::to_string(g.second) + " of " + g.first + " does not match its source";
+      return false;
+    }
+  }
+  return true;
+}
+
+// A copy cut short by a kill leaves "<name>.tmp"; nobody finishes it. Only old ones go (a start in another process may be copying right now).
+static void remove_stale_tmp(const fs::path& br) {
+  std::error_code ec;
+  for (fs::directory_iterator it(br, ec), end; !ec && it != end; it.increment(ec)) {
+    std::error_code e2;
+    const std::string n = it->path().filename().string();
+    if (n.size() < 5 || n.compare(n.size() - 4, 4, ".tmp") != 0 || !it->is_directory(e2)) continue;
+    const auto lw = fs::last_write_time(it->path(), e2);
+    if (e2 || fs::file_time_type::clock::now() - lw < std::chrono::hours(1)) continue;
+    fs::remove_all(it->path(), e2);
+    log("save backup: removed the unfinished copy %s", n.c_str());
   }
 }
 
@@ -176,16 +246,34 @@ bool make(const std::string& save_root, const char* reason, std::string* made, s
   fs::path fin = br / name;
   if (fs::exists(fin, ec)) return true;   // one taken this second for the same reason already
   fs::path tmp = br / (name + ".tmp");
+  remove_stale_tmp(br);
   fs::remove_all(tmp, ec);
+  {   // do not start a copy the disk clearly cannot hold; nothing is deleted to make room (retention is the only thing that deletes)
+    const uint64_t need = estimate_backup_bytes(save_root);
+    const uint64_t margin = std::max<uint64_t>(need / 10, 16ull << 20);
+    uint64_t avail = 0;
+    if (free_space(br, &avail) && avail < need + margin) {
+      E = "not enough free space for a backup: it needs about " + human_bytes(need + margin) + " and " + human_bytes(avail) + " is free in " + S(br) +
+          ". Nothing was copied and the save was not touched. Free some space, or lower save_backup_keep (docs/save-backups.md)";
+      return false;
+    }
+  }
   if (!profiles::copy_consistent(save_root, S(tmp), &E)) {
     fs::remove_all(tmp, ec);
     if (E.empty()) E = "the copy failed";
     return false;
   }
+  if (g_hooks.after_copy) g_hooks.after_copy(S(tmp));
+  std::string verr;
+  if (!verify_backup_copy(P(save_root), tmp, &verr)) {   // before it gets a final name, and before any older backup is touched
+    fs::remove_all(tmp, ec);
+    E = "the new backup did not verify, so it was thrown away: " + verr;
+    return false;
+  }
   fs::rename(tmp, fin, ec);
   if (ec) { E = "cannot finish " + name + ": " + ec.message(); fs::remove_all(tmp, ec); return false; }
   if (made) *made = name;
-  prune(save_root, keep);
+  prune(save_root, keep, std::strcmp(reason, "launch") != 0);
   return true;
 }
 
@@ -278,7 +366,7 @@ void backup_at_launch() {
   if (keep == 0) { log("save backup: off (save_backup_keep 0)"); return; }
   const std::string root = config().save_root;
   std::string made, err;
-  if (!make(root, "launch", &made, &err, keep)) { log("save backup: FAILED for %s: %s (the game starts anyway)", root.c_str(), err.c_str()); return; }
+  if (!make(root, "launch", &made, &err, keep)) { log("save backup: FAILED for %s: %s (the game starts anyway; the save was not changed)", root.c_str(), err.c_str()); return; }
   const size_t n = list(root).size();
   if (!made.empty()) log("save backup: %s (%zu kept, newest %d per kind)", made.c_str(), n, keep);
   else log("save backup: nothing new to copy (%zu kept)", n);

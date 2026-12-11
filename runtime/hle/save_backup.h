@@ -5,8 +5,12 @@
 // <save_root> is <profiles>\<id>\save for a profile (so the backups sit in <profiles>\<id>\backup), else <save_root>-backup.
 // Reasons: "launch" (every start, before the game mounts the save; skipped when the newest backup already holds the same
 // generations), "import" and "restore" (before a save import or a restore replaces the current save).
-// Retention: the newest `keep` launch backups, and separately the newest `keep` import/restore backups (so ten launches never push out
-// the copy taken before an import). keep = hle.json "save_backup_keep" / env SNAP_SAVE_BACKUP_KEEP, default 10; 0 turns it all off.
+// Retention: the newest `keep` launch backups, and separately the newest max(`keep`, kSafetyKeep) import/restore backups (so launches never push
+// out the copy taken before an import, and a launch never prunes them at all). keep = hle.json "save_backup_keep" / env SNAP_SAVE_BACKUP_KEEP,
+// default kDefaultKeep (3 on Linux, where one generation of a long-played save is over a gigabyte; 10 on Windows); 0 turns it all off.
+// Only backups that hold a loadable save count toward `keep` and are ever deleted; a folder that holds none is left alone. A new backup is
+// checked (sizes, generations) before it gets its final name and before any older one is removed, and nothing is started when the disk is clearly
+// too full for it (see FreeSpaceProbe).
 // Nothing here deletes or rewrites the live save: restore goes through saveport::import_save, which writes a new generation and
 // keeps the one that was current.
 #pragma once
@@ -19,17 +23,32 @@
 namespace hle {
 namespace savebackup {
 
-constexpr int kDefaultKeep = 10;
+#ifdef _WIN32
+constexpr int kDefaultKeep = 10;   // launch backups kept
+#else
+constexpr int kDefaultKeep = 3;    // Linux: each copy can be over a gigabyte (docs/save-backups.md "Disk use")
+#endif
+constexpr int kSafetyKeep = 10;    // import/restore backups kept at least, on every platform: the copy taken before a destructive step is never pruned to the launch count
 
 struct Entry {
   std::string folder;   // directory name under backup_root (also what restore() takes)
   std::string reason;   // launch | import | restore
   int64_t when = 0;     // unix seconds (from the folder name)
   int64_t bytes = 0;
+  bool valid = true;    // holds at least one loadable save generation (false: damaged or incomplete; never counted, never pruned, restore refuses it)
 };
 
-int keep_count();                                          // env SNAP_SAVE_BACKUP_KEEP, else config().save_backup_keep, else 10
+int keep_count();                                          // env SNAP_SAVE_BACKUP_KEEP, else config().save_backup_keep, else kDefaultKeep
 std::string backup_root(const std::string& save_root);     // where the backups of that save live
+// Free space probe: returns true and sets *available (bytes) when it knows; false = unknown (the copy then goes ahead and a full disk is handled as a copy
+// failure). nullptr = the real one (std::filesystem::space). `after_copy` runs on the finished temporary copy, before it is verified (tests damage it here).
+struct TestHooks {
+  bool (*free_space)(const std::string& dir, uint64_t* available) = nullptr;
+  void (*after_copy)(const std::string& tmp_dir) = nullptr;
+};
+void set_test_hooks(const TestHooks& h);
+// Bytes a backup of this save will need (the committed generation of every user folder, plus photos_hd), without the safety margin.
+uint64_t estimate_backup_bytes(const std::string& save_root);
 // Copies the current save. `made` gets the new folder name, or stays empty when there was nothing to copy or the newest backup is
 // identical. False (err set) only when a copy was needed and failed; callers log it and carry on, a failed backup never blocks the game.
 bool make(const std::string& save_root, const char* reason, std::string* made, std::string* err, int keep = -1);
