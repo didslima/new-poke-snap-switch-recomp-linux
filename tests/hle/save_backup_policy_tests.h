@@ -6,7 +6,9 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <signal.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 
 #include <atomic>
 #include <functional>
@@ -529,6 +531,46 @@ inline void test_photos_hd_counts_toward_the_space_estimate() {
   CHECK(sb::inspect(u8(backups_dir(root) / made), true, &why));
   flip_byte(backups_dir(root) / made / "photos_hd" / "p1.png");
   CHECK(!sb::inspect(u8(backups_dir(root) / made), true, &why));
+}
+
+// The disk fills up (or a file size limit is hit) in the middle of the copy: the write fails with a real error from the file system, the half-written
+// copy is removed, no backup that looks valid is left, the older backups and the save are as they were, and the start is told it failed. Done in a child
+// process with a file size limit (RLIMIT_FSIZE), so nothing here depends on the disk this runs on being full.
+inline void test_write_failure_mid_copy_leaves_nothing() {
+  Small sm;
+  auto root = live_root("sbp_enospc");
+  for (int i = 0; i < 2; ++i) backup_aged(root, 330 + i, i, "launch", 3);
+  put_version(root, 335);
+  put(live_gen(root) / "extra_big.bin", std::string(3u << 20, 'z'));   // beyond the limit below: the copy has to fail inside this file
+  const std::string big = get(live_gen(root) / "extra_big.bin");
+  const auto before = sb::list(u8(root));
+  const std::string digest_before = digest(backups_dir(root));
+  const std::string pointer = get(root / kUid / "CURRENT");
+  std::fflush(nullptr);
+  const pid_t pid = fork();
+  if (pid == 0) {
+    ::signal(SIGXFSZ, SIG_IGN);                      // the write must fail with EFBIG instead of killing the process
+    struct rlimit rl{512u << 10, 512u << 10};
+    ::setrlimit(RLIMIT_FSIZE, &rl);
+    std::string made, err;
+    const bool ok = sb::make(u8(root), "launch", &made, &err, 3);
+    ::_exit(ok ? 5 : (made.empty() && !err.empty() ? 0 : 6));
+  }
+  int st = 0;
+  CHECK(waitpid(pid, &st, 0) == pid);
+  CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);      // it failed, said why, and reported no backup
+  CHECK_EQ(count_tmp(root), 0);                      // the half copy is gone
+  CHECK(digest(backups_dir(root)) == digest_before); // nothing new, nothing removed, nothing changed in the backup folder
+  const auto after = sb::list(u8(root));
+  CHECK_EQ(after.size(), before.size());
+  for (const auto& e : after) CHECK(e.valid);
+  CHECK(get(live_gen(root) / "extra_big.bin") == big && get(root / kUid / "CURRENT") == pointer);   // the save was only read
+  // with the limit gone the same call works: nothing was left behind that gets in its way
+  std::string made, err;
+  CHECK(sb::make(u8(root), "launch", &made, &err, 3));
+  CHECK(!made.empty());
+  std::string why;
+  CHECK(sb::inspect(u8(backups_dir(root) / made), true, &why));
 }
 
 }  // namespace sbp_test

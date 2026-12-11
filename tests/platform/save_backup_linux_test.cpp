@@ -732,6 +732,7 @@ int main() {
       {"backup_policy.integrity", sbp_test::test_backup_integrity},
       {"backup_policy.damaged_newer_kept_out", sbp_test::test_damaged_newer_backup_does_not_displace_good_ones},
       {"backup_policy.photos_hd_estimate", sbp_test::test_photos_hd_counts_toward_the_space_estimate},
+      {"backup_policy.write_failure_mid_copy", sbp_test::test_write_failure_mid_copy_leaves_nothing},
       {"syncbackup.settings", sy_test::test_sha_and_settings},
       {"syncbackup.zip", sy_test::test_backup_zip_and_manifest},
       {"syncbackup.zip64", sy_test::test_zip64},
