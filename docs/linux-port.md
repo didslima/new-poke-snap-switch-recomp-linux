@@ -30,7 +30,7 @@ Checked on 2026-11-18 in the `snap-recomp-linux` distrobox (Fedora 43 container 
 | NVN to Vulkan renderer | builds; **not exercised on a GPU in the test run** | `runtime/nvn/`, `runtime/nvn/linux/` | `nvn_os_host_linux`, `nvn_renderer_linux` (skip branch), `window_sdl3_linux` (skip branch) |
 | SDL3 window, event loop, swapchain size | ported | `host/linux/window_sdl3.*` | `window_sdl3_linux` (skip branch), `init_linux` |
 | ImGui overlay (ImGui 1.93.0, Vulkan + SDL3 backends) | builds; not exercised on a GPU in the test run | `runtime/ui/`, `runtime/ui/linux/` | `ui_overlay_linux` (skip branch) |
-| ShaderHarness (shader translation) run as a child process | implemented; not run here (needs the separately built .NET harness) | `runtime/nvn/linux/nvn_os_host_posix.cpp` `run_shader_harness` | `nvn_os_host_linux` (child-process cases with stand-in scripts, not the real harness) |
+| ShaderHarness (shader translation) run as a child process | implemented; the AppImage bundles a self-contained linux-x64 harness (`scripts/build-shader-harness.sh`) | `runtime/nvn/linux/nvn_os_host_posix.cpp` `run_shader_harness` | `nvn_os_host_linux` (child-process cases with stand-in scripts, not the real harness) |
 | Ultrawide 32:9 | experimental, see below | `runtime/nvn/nvn_wide.cpp`, `host/linux/hooks_mods_stub.cpp`, `host/linux/window_sdl3.cpp` | none automated |
 
 ### Stubbed or not ported (explicit, not silent)
@@ -77,6 +77,14 @@ Notes from the runs above:
 
 - Several tests create their files under a **fixed `/tmp`** and ignore `TMPDIR`. If `/tmp` is full or read-only, `init_linux` cannot write its synthetic ELFs; it now says so and stops, where it used to continue into a crash. That failure was reproduced on purpose with a 4 KiB `/tmp` and is what an earlier "known failure" of this test turned out to be; it has nothing to do with SDL's dummy driver.
 - `source_classification` calls `git ls-files`, so it needs a git checkout (it fails in an exported tree).
+
+### Packaging the AppImage and the ShaderHarness
+
+The game translates its shaders at run time by starting `<exe dir>/shader_harness/ShaderHarness.exe` (`RunHarness` in `runtime/nvn/nvn_shader.cpp`; the name is the Windows release's, and the runtime also accepts `ShaderHarness` and, through `dotnet`, `ShaderHarness.dll`). On Linux it is the .NET apphost, an ELF file, started with `execvp`. Without it every draw ends with `shader harness failed or is unavailable` and the screen stays black.
+
+- `scripts/build-shader-harness.sh` publishes `scripts/shader_harness` self-contained for `linux-x64` into `build/shader_harness/publish`. The player needs no .NET install; the build needs the .NET 10 SDK and the Ryubing Ryujinx translator tree at `tools/ref/ryubing-ryujinx` (or `RYUJINX_DIR`), cloned by hand as README.md describes. The tree is copied first and never written to. It records the translator commit in `NOTICE.txt` and runs `ShaderHarness.exe` once as a start check.
+- `scripts/build-appimage.sh` packages that folder as `usr/bin/shader_harness/` and **stops with an error** when the harness is missing, is not a self-contained Linux x86-64 build, or cannot be built. It builds it first when `build/shader_harness/publish` does not exist. `SNAP_SHADER_HARNESS_DIR` points it at another published folder.
+- The harness files need glibc 2.27 and `libstdc++` `GLIBCXX_3.4.22` at most, inside the AppImage's glibc 2.35 target. The harness is built with `InvariantGlobalization`, so it needs no `libicu`.
 
 ### Running the guest (experimental)
 
