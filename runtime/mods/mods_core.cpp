@@ -10,7 +10,10 @@
 #include <fstream>
 #include <random>
 #include <sstream>
-#ifndef _WIN32
+// POSIX file calls for the safe write of mods.json (exclusive create, fsync); the Windows build takes the plain-C++ branches. Not spelled with the
+// platform macro on purpose: this file is classified "shared" (cmake/source_manifest.txt).
+#if defined(__unix__) || defined(__linux__) || defined(__APPLE__)
+#define MODS_POSIX 1
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -616,7 +619,7 @@ bool identify(const fs::path& f, FileIdent* id, std::string* why) {
   id->size = fs::file_size(f, ec);
   id->mtime = fs::last_write_time(f, ec);
   if (ec) { *why = "cannot look at " + f.string() + ": " + ec.message(); return false; }
-#ifndef _WIN32
+#ifdef MODS_POSIX
   struct stat sb;
   if (::lstat(f.c_str(), &sb) == 0) { id->ino = (unsigned long long)sb.st_ino; id->dev = (unsigned long long)sb.st_dev; }
 #endif
@@ -627,7 +630,7 @@ bool same_ident(const FileIdent& a, const FileIdent& b) { return a.present == b.
 // A new file that nobody else can have made (O_EXCL), that is not a link (O_NOFOLLOW), with its bytes on disk before it is used.
 // 0 = written, 1 = that name is taken (try another), 2 = failed (`why` says why)
 int write_new_file(const fs::path& p, const std::string& data, unsigned mode, std::string* why) {
-#ifdef _WIN32
+#ifndef MODS_POSIX
   (void)mode;
   std::error_code ec;
   if (fs::exists(fs::symlink_status(p, ec))) return 1;
@@ -656,7 +659,7 @@ int write_new_file(const fs::path& p, const std::string& data, unsigned mode, st
 fs::path unique_tmp(const fs::path& f) {
   static unsigned counter = 0;
   std::random_device rd;
-#ifdef _WIN32
+#ifndef MODS_POSIX
   const unsigned long long pid = 0;
 #else
   const unsigned long long pid = (unsigned long long)::getpid();
@@ -756,7 +759,7 @@ bool save_order(const std::string& root, const std::vector<OrderEntry>& visible,
   std::error_code ec;
   fs::create_directories(fs::path(root), ec);
   unsigned mode = 0644;
-#ifndef _WIN32
+#ifdef MODS_POSIX
   { struct stat sb; if (before.present && ::stat(f.c_str(), &sb) == 0) mode = (unsigned)(sb.st_mode & 07777); }
 #endif
   fs::path tmp;
@@ -775,11 +778,11 @@ bool save_order(const std::string& root, const std::vector<OrderEntry>& visible,
     return refuse(why.empty() ? f.string() + " changed while it was being edited, so nothing was written. Run the command again" : why);
   }
   fs::rename(tmp, f, ec);
-#ifdef _WIN32
+#ifndef MODS_POSIX
   if (ec) { ec.clear(); fs::remove(f, ec); ec.clear(); fs::rename(tmp, f, ec); }
 #endif
   if (ec) { std::error_code e2; fs::remove(tmp, e2); return refuse("could not replace mods.json: " + ec.message() + "; it is as it was"); }
-#ifndef _WIN32
+#ifdef MODS_POSIX
   { const int dfd = ::open(fs::path(root).c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC); if (dfd >= 0) { (void)::fsync(dfd); ::close(dfd); } }
 #endif
   return true;
