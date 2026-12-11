@@ -129,6 +129,13 @@ int main() {
     CHECK(!snap_cli::parse({"--play", "--backups", "now"}).error.empty());
     CHECK(std::string(snap_cli::help_text()).find("--backups") != std::string::npos);
   }
+  {   // --mods owns what follows it (order and conflicts of the mod packs)
+    auto m = snap_cli::parse({"--data-dir", "/d", "--mods", "move", "bb", "top"});
+    CHECK(m.error.empty() && m.action == "mods" && m.action_args == V({"move", "bb", "top"}) && m.data_dir == "/d" && m.rest.empty());
+    CHECK(snap_cli::parse({"--mods"}).action == "mods" && snap_cli::parse({"--mods"}).action_args.empty());
+    CHECK(!snap_cli::parse({"--play", "--mods", "list"}).error.empty());
+    CHECK(std::string(snap_cli::help_text()).find("--mods") != std::string::npos);
+  }
   {   // --restore-backup, --upscalers and --hdtex run without a window: what follows them is theirs, word for word
     auto p = snap_cli::parse({"--data-dir", "D:\\Snap", "--restore-backup", "latest"});
     CHECK(p.error.empty() && p.action == "restore-backup" && p.action_args == V({"latest"}) && p.data_dir == "D:\\Snap" && p.rest.empty());

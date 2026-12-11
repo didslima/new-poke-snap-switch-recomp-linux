@@ -234,6 +234,8 @@ if(UNIX AND NOT APPLE)
 
   # Whole-save backups, save import/export and the zip reader. These files carry the Windows branch too (#ifdef _WIN32, which is why the
   # manifest classes them "windows"); the POSIX branches use the same flock as the game (hle_host_posix.cpp try_acquire_save_lock) and fsync.
+  # The `--mods` command: pack order and conflicts (the pack loader itself, runtime/mods/mods.cpp, is Windows-only; this reads and writes mods.json only).
+  set(SNAP_LINUX_MODS_SOURCES host/linux/mods_cli_linux.cpp runtime/mods/mods_core.cpp)
   set(SNAP_LINUX_SAVE_SOURCES host/linux/backups_linux.cpp runtime/hle/save_backup.cpp runtime/hle/save_port.cpp runtime/hle/sync_backup.cpp runtime/hle/zip_read.cpp)
 
   set(SNAP_LINUX_AUDIO_SOURCES
@@ -248,7 +250,7 @@ if(UNIX AND NOT APPLE)
                  host/linux/init_linux.cpp host/linux/hooks_mods_stub.cpp host/linux/window_sdl3.cpp
                  host/loader.cpp host/hooks.cpp host/guest_tls_hooks.cpp host/mods/drpfast.cpp host/mods/uipace.cpp host/mods/ride_mouse_cam.cpp
                  host/mods/photoexport.cpp host/linux/photoexport_posix.cpp
-                 ${SNAP_LINUX_SAVE_SOURCES}
+                 ${SNAP_LINUX_SAVE_SOURCES} ${SNAP_LINUX_MODS_SOURCES}
                  host/abi_audio.cpp runtime/audio/linux/audio_sdl3.cpp runtime/hle/linux/input_backend_sdl3.cpp
                  generated/unimplemented.cpp generated/boot/nvn_bridge.cpp)
     target_compile_definitions(snap_boot_linux PRIVATE SNAP_LINUX_HAS_AOT=1)
@@ -302,6 +304,16 @@ if(UNIX AND NOT APPLE)
   target_compile_options(snap_init_linux_test PRIVATE -w)
   target_link_libraries(snap_init_linux_test PRIVATE snap_nvn_renderer_linux)
   add_test(NAME init_linux COMMAND snap_init_linux_test)
+
+  # Mod pack order and conflicts (runtime/mods/mods_core.cpp): upstream's own test bodies, plus the Linux `--mods` command.
+  add_executable(snap_mods_linux_test tests/mods/mods_tests.cpp runtime/mods/mods_core.cpp runtime/hle/zip_read.cpp)
+  target_include_directories(snap_mods_linux_test PRIVATE runtime)
+  target_compile_options(snap_mods_linux_test PRIVATE -w)
+  add_test(NAME mods_linux COMMAND snap_mods_linux_test)
+  snap_os_test(snap_mods_cli_linux_test tests/platform/mods_cli_linux_test.cpp ${SNAP_LINUX_MODS_SOURCES} runtime/hle/zip_read.cpp ${SNAP_LINUX_HLE_CORE_SOURCES} runtime/os/perf.cpp runtime/os/linux/os_host_posix.cpp)
+  target_include_directories(snap_mods_cli_linux_test PRIVATE host runtime)
+  target_compile_options(snap_mods_cli_linux_test PRIVATE -w)
+  add_test(NAME mods_cli_linux COMMAND snap_mods_cli_linux_test)
 
   # Player command-line flags (host/cli_flags.h), shared with the Windows launcher; header-only.
   add_executable(snap_cli_flags_linux_test tests/hle/cli_flags_test.cpp)

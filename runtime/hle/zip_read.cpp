@@ -248,9 +248,9 @@ bool list(const fs::path& zp, std::vector<Entry>& out, std::string* err, uint64_
     uint64_t cs = rd32(&cd[p + 20]), us = rd32(&cd[p + 24]), lho = rd32(&cd[p + 42]);
     size_t nl = rd16(&cd[p + 28]), el = rd16(&cd[p + 30]), cl = rd16(&cd[p + 32]);
     if (p + 46 + nl + el + cl > cd.size()) { *err = "That zip file is damaged (entry overruns the directory)."; return false; }
-    std::string name((const char*)&cd[p + 46], nl);
+    std::string name((const char*)(cd.data() + p + 46), nl);
     for (char& c : name) if (c == '\\') c = '/';
-    const uint8_t* ex = &cd[p + 46 + nl];
+    const uint8_t* ex = cd.data() + p + 46 + nl;   // not &cd[...]: with no extra field in the last entry this is one past the end, and operator[] aborts under _GLIBCXX_ASSERTIONS (hardened distro builds)
     for (size_t q = 0; q + 4 <= el;) {
       uint16_t id = rd16(ex + q), sz = rd16(ex + q + 2);
       if (q + 4 + sz > el) break;
