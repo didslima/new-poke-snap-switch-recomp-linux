@@ -85,7 +85,9 @@ struct Source {
 
 int64_t to_unix(fs::file_time_type t) {
   using namespace std::chrono;
-  return (int64_t)duration_cast<seconds>(clock_cast<system_clock>(t).time_since_epoch()).count();
+  // clock_cast is C++20 libstdc++ 13+; the Ubuntu 22.04 baseline has GCC 11. This shifts the file clock to the system clock instead.
+  const auto sys = system_clock::now() + duration_cast<system_clock::duration>(t - fs::file_time_type::clock::now());
+  return (int64_t)duration_cast<seconds>(sys.time_since_epoch()).count();
 }
 
 bool list_zip(const fs::path& zp, Source& src, std::string* err) {

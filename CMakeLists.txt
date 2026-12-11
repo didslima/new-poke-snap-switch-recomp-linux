@@ -308,6 +308,7 @@ if(UNIX AND NOT APPLE)
   # Mod pack order and conflicts (runtime/mods/mods_core.cpp): upstream's own test bodies, plus the Linux `--mods` command.
   add_executable(snap_mods_linux_test tests/mods/mods_tests.cpp runtime/mods/mods_core.cpp runtime/hle/zip_read.cpp)
   target_include_directories(snap_mods_linux_test PRIVATE runtime)
+  target_compile_features(snap_mods_linux_test PRIVATE cxx_std_20)   # clang 14 (Ubuntu 22.04) defaults to C++14
   target_compile_options(snap_mods_linux_test PRIVATE -w)
   add_test(NAME mods_linux COMMAND snap_mods_linux_test)
   snap_os_test(snap_mods_cli_linux_test tests/platform/mods_cli_linux_test.cpp ${SNAP_LINUX_MODS_SOURCES} runtime/hle/zip_read.cpp ${SNAP_LINUX_HLE_CORE_SOURCES} runtime/os/perf.cpp runtime/os/linux/os_host_posix.cpp)
