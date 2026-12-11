@@ -13,7 +13,7 @@
 //   --profile <name or id>        the profile to play (also the profile of --import-save / --export-save)
 //   --set <key>=<value>           one settings key for this run only (repeatable); a name that starts with SNAP_ sets that variable
 //   --romfs <folder>              extracted RomFS folder (sets SNAP_ROMFS; overrides env and extracted/romfs-v262144 fallback)
-//   --data-dir <folder>           one folder for saves, settings, mods, caches and logs
+//   --data-dir <folder>           Windows: one folder for saves, settings, mods, caches and logs. Linux: the config and save folders only (docs/command-line.md)
 //   --vsync on|adaptive|fast|off  --aniso off|2|4|8|16  --hdr-photos on|off  --shiny off|on|<n>   (SNAP_VSYNC, SNAP_ANISO, SNAP_HDR_PHOTOS, SNAP_SHINY[_ODDS]; this run only)
 //   --crash-prompt on|off         the "closed unexpectedly" notice and the session marker behind it (SNAP_CRASH_PROMPT); this run only
 //   --backup on|off  --backup-folder <folder>  --backup-keep <n>  --backup-include <saves,settings,photos>
@@ -241,7 +241,11 @@ inline const char* help_text() {
          "  --romfs <folder>             extracted RomFS folder (overrides SNAP_ROMFS)\n"
          "  --set <key>=<value>          one setting for this start only, repeatable (keys: docs/command-line.md);\n"
          "                               a name that starts with SNAP_ sets that environment variable\n"
+#ifdef _WIN32
          "  --data-dir <folder>          keep saves, settings, mods, caches and logs in this folder\n"
+#else
+         "  --data-dir <folder>          keep the config and the saves in this folder (<folder>/config, <folder>/save); mods, caches and logs stay where they are\n"
+#endif
          "  --vsync on|adaptive|fast|off  swapchain present mode (fast = mailbox); a mode the driver lacks falls back and is logged\n"
          "  --aniso off|2|4|8|16          anisotropic filtering (off = the game's own)\n"
          "  --hdr-photos on|off           also write an HDR PNG copy of each exported photo (needs HDR output)\n"

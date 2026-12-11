@@ -63,7 +63,7 @@ std::string describe(const Entry& e);                      // "2026-11-15 23:10 
 bool queue_restore(const std::string& save_root, const std::string& folder, std::string* err);
 std::string queued_restore(const std::string& save_root);       // the folder name waiting for the next start, or ""
 void cancel_queued_restore(const std::string& save_root);
-void apply_queued_restore();                                    // at start; logs one line; a failed restore never blocks the game
+void apply_queued_restore();                                    // at start; logs one line; a failed restore never blocks the game. Linux: the request is removed only after success
 
 // Crash resume (host/crash_resume.h): true when a user folder of the save has files but no generation a mount could load, or CURRENT names an
 // incomplete generation. A kill in the middle of a commit is not damage (the mount handles the leftover CURRENT.tmp and the unpublished generation).

@@ -339,11 +339,20 @@ std::string queued_restore(const std::string& save_root) {
 
 void cancel_queued_restore(const std::string& save_root) { std::error_code ec; fs::remove(pending_file(save_root), ec); }
 
+// Linux keeps the request until the restore has succeeded (a failure, a game still closing, or a kill in the middle leaves it for the next start; the
+// restore itself publishes a new generation atomically and takes a safety backup first, so a retry is safe). The Windows build keeps upstream's
+// "one try" (the request is removed before the attempt), unchanged.
+#ifdef _WIN32
+constexpr bool kKeepRequestUntilDone = false;
+#else
+constexpr bool kKeepRequestUntilDone = true;
+#endif
+
 void apply_queued_restore() {
   const std::string root = config().save_root;
   const std::string name = queued_restore(root);
   if (name.empty()) return;
-  cancel_queued_restore(root);   // one try: a restore that fails must not run again at every start
+  if (!kKeepRequestUntilDone) cancel_queued_restore(root);   // one try: a restore that fails must not run again at every start
   std::string err;
   bool running = false;
   saveport::Report rep;
@@ -354,8 +363,15 @@ void apply_queued_restore() {
     if (ok || !running) break;
     std::this_thread::sleep_for(std::chrono::milliseconds(500));   // the loop below must really wait on every OS (it did nothing off Windows)
   }
-  if (ok) log("save restore: %s put back as a new generation (the previous save is kept as an older generation and as a restore backup)", name.c_str());
-  else log("save restore: FAILED for %s: %s (the save was not changed)", name.c_str(), err.c_str());
+  if (ok) {
+    if (kKeepRequestUntilDone) cancel_queued_restore(root);   // only now
+    log("save restore: %s put back as a new generation (the previous save is kept as an older generation and as a restore backup)", name.c_str());
+  } else if (kKeepRequestUntilDone) {
+    log("save restore: FAILED for %s: %s (the save was not changed; the request stays for the next start. Remove %s to drop it)", name.c_str(), err.c_str(),
+        S(pending_file(root)).c_str());
+  } else {
+    log("save restore: FAILED for %s: %s (the save was not changed)", name.c_str(), err.c_str());
+  }
 }
 
 void backup_at_launch() {

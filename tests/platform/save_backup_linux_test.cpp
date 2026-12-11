@@ -155,6 +155,86 @@ inline void test_queued_restore_waits_for_the_closing_game() {
   CHECK(sb_test::cur_gen(uid) > gen);                    // and the queued restore was applied
   CHECK(sb::queued_restore(u8(root)).empty());
 }
+// The queued restore request is removed only after the restore succeeded (audit F3): kept when the restore fails, when the game still holds the save,
+// and when the process dies in the middle; consumed by a success.
+static void kill_in_copy(const std::string&) { ::_exit(42); }   // runs inside make() of the restore's safety backup: the process "dies" there
+inline std::string pending_path(const stdfs::path& root) { return u8(stdfs::path(sb::backup_root(u8(root))) / "restore.pending"); }
+inline void test_queued_restore_is_consumed_only_on_success() {
+  Small sm;
+  auto root = sb_test::live_root("lx5_q");
+  std::string made, err;
+  sb_test::put_version(root, 80);
+  CHECK(sb::make(u8(root), "launch", &made, &err, 10));
+  sb_test::put_version(root, 81);
+  const auto uid = root / sb_test::kUid;
+  const uint64_t gen = sb_test::cur_gen(uid);
+  hle::config().save_root = u8(root);
+
+  // failure: the named backup is gone by the next start (queue_restore itself refuses a name that does not exist). The request stays, the save is as it was.
+  std::string gone;
+  CHECK(sb::make(u8(root), "import", &gone, &err, 10));
+  CHECK(sb::queue_restore(u8(root), gone, &err));
+  stdfs::remove_all(stdfs::path(sb::backup_root(u8(root))) / gone);
+  const std::string req = get(pending_path(root));
+  sb::apply_queued_restore();
+  CHECK(stdfs::exists(pending_path(root)) && get(pending_path(root)) == req);
+  CHECK(sb::queued_restore(u8(root)) == gone);
+  CHECK_EQ(sb_test::cur_gen(uid), gen);
+  sb::apply_queued_restore();   // and the next start tries again, with the same result: it does not turn into something else
+  CHECK(stdfs::exists(pending_path(root)));
+  CHECK_EQ(sb_test::cur_gen(uid), gen);
+
+  // failure: a damaged backup folder (nothing loadable inside) is refused the same way
+  stdfs::create_directories(stdfs::path(sb::backup_root(u8(root))) / "20200102-000000-launch" / sb_test::kUid);
+  CHECK(sb::queue_restore(u8(root), "20200102-000000-launch", &err));   // (a folder that exists is accepted; the restore itself refuses it)
+  sb::apply_queued_restore();
+  CHECK(stdfs::exists(pending_path(root)));
+  CHECK_EQ(sb_test::cur_gen(uid), gen);
+
+  // interruption: the process dies inside the restore (here: while it copies the safety backup). The request is still there afterwards, the save is
+  // intact, and the next start finishes the job and removes the request.
+  CHECK(sb::queue_restore(u8(root), made, &err));
+  fflush(nullptr);
+  const pid_t pid = fork();
+  if (pid == 0) {
+    sb::TestHooks h; h.after_copy = &kill_in_copy;
+    sb::set_test_hooks(h);
+    sb::apply_queued_restore();
+    ::_exit(0);   // not reached when the hook fires
+  }
+  int st = 0;
+  CHECK(waitpid(pid, &st, 0) == pid);
+  CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 42);   // it did die inside the restore
+  CHECK(stdfs::exists(pending_path(root)) && sb::queued_restore(u8(root)) == made);
+  CHECK_EQ(sb_test::cur_gen(uid), gen);
+  CHECK(sg::gen_valid(uid, gen));
+  for (const auto& e : sb::list(u8(root))) CHECK(e.folder != "" );   // listing still works with the dead process's leftovers
+  sb::apply_queued_restore();
+  CHECK(!stdfs::exists(pending_path(root)));
+  CHECK(sb_test::cur_gen(uid) > gen);   // the restore happened, as a new generation
+  CHECK(sg::gen_valid(uid, sb_test::cur_gen(uid)));
+}
+// the game still holds the save for the whole wait: the restore does not happen and the request stays
+inline void test_queued_restore_kept_while_game_runs() {
+  Small sm;
+  auto root = sb_test::live_root("lx5_run");
+  std::string made, err;
+  sb_test::put_version(root, 90);
+  CHECK(sb::make(u8(root), "launch", &made, &err, 10));
+  sb_test::put_version(root, 91);
+  const auto uid = root / sb_test::kUid;
+  const uint64_t gen = sb_test::cur_gen(uid);
+  CHECK(sb::queue_restore(u8(root), made, &err));
+  hle::config().save_root = u8(root);
+  GameHoldsSave game(root);
+  sb::apply_queued_restore();   // waits ~6 s, then gives up
+  CHECK(stdfs::exists(pending_path(root)));
+  CHECK_EQ(sb_test::cur_gen(uid), gen);
+  game.release();
+  sb::apply_queued_restore();   // once the game is gone the same request goes through
+  CHECK(!stdfs::exists(pending_path(root)));
+  CHECK(sb_test::cur_gen(uid) > gen);
+}
 // --backups (host/linux/backups_linux.cpp) end to end on real folders under the temp directory: now / list / verify / restore, the refusals,
 // "auto" being a no-op when backups are off, and the process that starts after the game closes.
 inline std::string joined(const std::vector<std::string>& v) { std::string r; for (auto& l : v) r += l + "\n"; return r; }
@@ -443,6 +523,8 @@ int main() {
       {"linux.restore_refused_while_running", lx_test::test_restore_refused_while_running},
       {"linux.lock_held_by_another_process", lx_test::test_lock_held_by_another_process},
       {"linux.queued_restore_waits", lx_test::test_queued_restore_waits_for_the_closing_game},
+      {"linux.queued_restore_consumed_on_success", lx_test::test_queued_restore_is_consumed_only_on_success},
+      {"linux.queued_restore_kept_while_running", lx_test::test_queued_restore_kept_while_game_runs},
       {"linux.backups_command", lx_test::test_backups_command},
       {"linux.session_marker", lx_test::test_session_marker_lifecycle},
       {"linux.session_kill_clean", lx_test::test_session_after_kill_and_clean_exit},

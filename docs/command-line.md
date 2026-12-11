@@ -20,7 +20,7 @@ SnapRecomp.exe --play [options]     start the game without the launcher window
 | `--width <px>`, `--height <px>` | Window size. |
 | `--profile <name>` | The profile to play, or the one `--import-save` and `--export-save` use. |
 | `--set <key>=<value>` | One setting for this start only. Repeat it for more settings. The settings file is not changed. |
-| `--data-dir <folder>` | Keeps saves, settings, mods, caches and logs in this folder. The folder is created when it is missing. |
+| `--data-dir <folder>` | Windows: keeps saves, settings, mods, caches and logs in this folder. **Linux:** moves only the config (`<folder>/config`, `SNAP_CONFIG_DIR`) and the saves (`<folder>/save`, `SNAP_SAVE_ROOT`), so their whole-save backups go to `<folder>/backup`. The mods folder (`SNAP_MODS_DIR`, else `$XDG_DATA_HOME/SnapRecomp/mods`), caches, logs and the crash marker (`<data root>/logs`) stay where they were; set `SNAP_MODS_DIR` yourself to move the mods. The folder is created when it is missing. |
 | `--vsync on\|adaptive\|fast\|off` | The present mode (`SNAP_VSYNC`). `fast` is MAILBOX (`mailbox` is accepted too). A mode the driver does not offer falls back to FIFO and says so in the log and under the Vsync row. |
 | `--aniso off\|2\|4\|8\|16` | Anisotropic filtering (`SNAP_ANISO`); `off` leaves the game's own filtering. |
 | `--hdr-photos on\|off` | An HDR PNG copy next to each exported photo (`SNAP_HDR_PHOTOS`, [hdr-photos.md](hdr-photos.md)); needs HDR output. |
@@ -84,7 +84,7 @@ Each of these does one launcher job without the launcher window. The game does n
 | `--restore-backup` | Prints the save backups, newest first. `--restore-backup latest` or `--restore-backup <number>` puts that one back; the current save is backed up first. Exit code 0 done, 1 not restored, 2 wrong argument. |
 | `--restore-backup` (Linux) | Same as above on Linux: lists the whole-save backups, or puts one back. Refused while the game runs. |
 | `--backups` | The profile backups to a sync folder: `--backups list`, `now`, `config`, `verify [<n>]`, `restore <n\|latest> [--into-current --yes]` ([sync-backups.md](sync-backups.md)). The `--backup`, `--backup-folder`, `--backup-keep` and `--backup-include` flags go before it. On Linux this is the only launcher action that runs; the others print "unsupported Windows launcher option". |
-| `--mods` | Mod pack order and conflicts: `--mods list`, `conflicts [--files] [<id>]`, `order <id>...`, `move <id> up\|down\|top\|bottom\|<n>`, `enable <id>...`, `disable <id>...` ([mods.md](mods.md)). Linux: edits `mods.json` only; this build does not apply packs yet. |
+| `--mods` | Mod pack order and conflicts: `--mods list`, `conflicts [--files] [<id>]`, `order <id>...`, `move <id> up\|down\|top\|bottom\|<n>`, `enable <id>...`, `disable <id>...` ([mods.md](mods.md)). Linux: edits and checks `mods.json` only (the order and on/off flags) and never applies packs, because this build does not load them yet; it refuses to change a `mods.json` it cannot parse and exits with a nonzero status ([mods.md](mods.md#linux)). |
 | `--upscalers` | Prints DLSS, FSR and XeSS, whether each is installed, and where its license is. `--upscalers <name> --accept-license <name>` downloads that one from the vendor. Without `--accept-license` nothing is downloaded: the license is yours to accept. |
 | `--hdtex` | Prints the HD texture state. With options it runs the HD texture tool with them, for example `--hdtex --level hd --dry-run`; `builder\HD-TEXTURES.md` lists the options. The exit code is the tool's. |
 

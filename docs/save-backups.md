@@ -51,7 +51,11 @@ start where it changed** (default 3 kept on Linux; `save_backup_keep = 0` or `SN
 
 - The "is the game running" check is the same `flock` on `<save folder>/.snap.lock` the game takes (`hle_host_posix.cpp`). An import or restore refuses
   while any process holds it, and the lock goes away when that process dies, so a crashed game never blocks a restore.
-- A queued restore waits up to a few seconds for a game that is still closing, then gives up and leaves the request for the next start.
+- A queued restore waits up to a few seconds for a game that is still closing, then gives up. **On Linux the request (`restore.pending`) is removed only after the
+  restore succeeded:** if it fails, or the process dies in the middle, the request stays and is tried again at the next start (the save is not changed by a failed
+  attempt; a restore publishes a new generation in one step and takes a restore backup first). The log says so and names the file; delete it, or press Cancel in
+  F1 > Saves, to drop a request that can never work (for example, its backup folder was deleted). The Windows build keeps upstream's single try: it removes the
+  request before the attempt.
 - Everything written (the backup, an import, a restore) is fsynced before it is reported as done.
 - Save paths are the ones the Linux build already used (`$XDG_DATA_HOME/SnapRecomp` unless `--data-dir` / `SNAP_SAVE_ROOT` say otherwise).
   The profile folders above are `profiles/<id>/save` and `profiles/<id>/backup` under it.
