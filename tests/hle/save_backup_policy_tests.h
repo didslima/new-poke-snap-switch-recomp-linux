@@ -67,7 +67,8 @@ inline void test_default_retention_is_three() {
   Small sm;
   unsetenv("SNAP_SAVE_BACKUP_KEEP");
   CHECK_EQ(sb::kDefaultKeep, 3);
-  CHECK_EQ(hle::config().save_backup_keep, 3);   // the config default (a hle.json that says nothing)
+  CHECK_EQ(hle::config().save_backup_keep, -1);  // a hle.json that says nothing: the platform default, which keep_count() resolves to kDefaultKeep
+  hle::config().save_backup_keep = -1;
   CHECK_EQ(sb::keep_count(), 3);
   setenv("SNAP_SAVE_BACKUP_KEEP", "5", 1);       // still configurable, as documented
   CHECK_EQ(sb::keep_count(), 5);
