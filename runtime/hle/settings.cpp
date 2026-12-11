@@ -113,7 +113,7 @@ const struct { const char* key; const char* env; } kEnvKeys[] = {
     {"water_ssr", "SNAP_WATER_SSR"}, {"water_caustics", "SNAP_WATER_CAUSTICS"}, {"water_foam", "SNAP_WATER_FOAM"}, {"water_ocean", "SNAP_WATER_OCEAN"},   // water rows ("1" or unset; live through snap_water_fx_set, runtime/nvn/nvn_ssr.cpp)
     {"fps_overlay", "SNAP_FPS_OVERLAY"},                 // performance overlay "fps" / "detailed" or unset (live, runtime/ui/ui_fps.cpp)
     {"fps_overlay_corner", "SNAP_FPS_OVERLAY_CORNER"},   // tl / tr / bl / br, unset = tr   // Contact shadows row: "1" or unset (live through snap_contact_shadows_set)
-    {"photo_export", "SNAP_PHOTO_EXPORT"},    {"photo_dir", "SNAP_PHOTO_DIR"}, {"hd_photos", "SNAP_HD_PHOTOS"},    {"neo_speed", "SNAP_NEO_SPEED"}, {"film", "SNAP_FILM"},
+    {"photo_export", "SNAP_PHOTO_EXPORT"},    {"photo_dir", "SNAP_PHOTO_DIR"}, {"hd_photos", "SNAP_HD_PHOTOS"},    {"hdr_photos", "SNAP_HDR_PHOTOS"},    {"neo_speed", "SNAP_NEO_SPEED"}, {"film", "SNAP_FILM"},
     {"freecam", "SNAP_FREECAM"}, {"freecam_freeze", "SNAP_FREECAM_FREEZE"},   // free camera rows (host/mods/freecam.cpp, docs/freecam.md)
     {"atmos_shafts", "SNAP_ATMOS_SHAFTS"}, {"atmos_fog", "SNAP_ATMOS_FOG"}, {"atmos_exposure", "SNAP_ATMOS_EXPOSURE"}, {"atmos_bloom", "SNAP_ATMOS_BLOOM"}, {"atmos_clouds", "SNAP_ATMOS_CLOUDS"}, {"atmos_sky", "SNAP_ATMOS_SKY"},   // atmosphere rows (runtime/nvn/nvn_atmos.cpp; "1" or unset; restart)
     {"skip_cutscenes", "SNAP_SKIP_CUTSCENES"},

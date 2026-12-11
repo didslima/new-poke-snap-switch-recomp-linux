@@ -67,6 +67,12 @@ if(UNIX AND NOT APPLE)
   target_compile_features(snap_pipe_policy_test PRIVATE cxx_std_20)
   add_test(NAME pipe_policy COMMAND snap_pipe_policy_test)
 
+  # HDR photo copies: the pure conversion (runtime/nvn/hdrphoto_core.h) and the Linux writer that puts <name>.hdr.png beside the SDR PNG.
+  add_executable(snap_hdrphoto_linux_test tests/platform/hdrphoto_linux_test.cpp host/linux/photoexport_posix.cpp)
+  target_include_directories(snap_hdrphoto_linux_test PRIVATE host)
+  target_compile_features(snap_hdrphoto_linux_test PRIVATE cxx_std_20)
+  add_test(NAME hdrphoto_linux COMMAND snap_hdrphoto_linux_test)
+
   # The neutral OS interface with the POSIX headers included first (the R_OK macro collision of stage 2) and the HostCtx layout contract.
   add_executable(snap_os_posix_header_test tests/platform/os_posix_header_test.cpp)
   target_include_directories(snap_os_posix_header_test PRIVATE runtime)
