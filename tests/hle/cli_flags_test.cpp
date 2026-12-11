@@ -129,6 +129,11 @@ int main() {
     CHECK(!snap_cli::parse({"--play", "--backups", "now"}).error.empty());
     CHECK(std::string(snap_cli::help_text()).find("--backups") != std::string::npos);
   }
+  {   // --crash-prompt on|off sets SNAP_CRASH_PROMPT for this run
+    CHECK(env_of(snap_cli::parse({"--crash-prompt", "off"}), "SNAP_CRASH_PROMPT") == "0");
+    CHECK(env_of(snap_cli::parse({"--crash-prompt", "on"}), "SNAP_CRASH_PROMPT") == "1");
+    CHECK(!snap_cli::parse({"--crash-prompt", "later"}).error.empty());
+  }
   {   // --mods owns what follows it (order and conflicts of the mod packs)
     auto m = snap_cli::parse({"--data-dir", "/d", "--mods", "move", "bb", "top"});
     CHECK(m.error.empty() && m.action == "mods" && m.action_args == V({"move", "bb", "top"}) && m.data_dir == "/d" && m.rest.empty());

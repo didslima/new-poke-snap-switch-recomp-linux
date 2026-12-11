@@ -3,6 +3,7 @@
 // Runs upstream v1.5.0's own test bodies (tests/hle/{save_port,save_backup,sync_backup}_tests.h, unchanged) and adds what those only run on Windows:
 // "a running game holds the save folder" through the same flock the game takes (hle_host_posix.cpp), in this process and from another one.
 // Every folder is under the temp directory; nothing reads or writes real user data.
+#include <signal.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -27,6 +28,7 @@
 #include "hle/save_gen.h"
 #include "hle/sync_backup.h"
 #include "linux/backups_linux.h"
+#include "linux/session_linux.h"
 
 namespace stdfs = std::filesystem;
 extern "C" void os_get_stats(void*) {}
@@ -42,6 +44,7 @@ static int _putenv_s(const char* k, const char* v) { return (v && *v) ? ::setenv
 #include "../hle/save_port_tests.h"
 #include "../hle/save_backup_tests.h"
 #include "../hle/sync_backup_tests.h"
+#include "../hle/crash_resume_tests.h"
 
 namespace lx_test {
 using namespace sp_test;
@@ -258,6 +261,135 @@ inline void test_spawn_after_exit() {
   CHECK(p != std::string::npos && q != std::string::npos && text.substr(p + 4, q - p - 4) == text.substr(q + 5, text.find('\n') - q - 5));
   unsetenv("APPIMAGE"); unsetenv("SNAP_SYNC_BACKUP"); unsetenv("SNAP_SYNC_BACKUP_FOLDER"); unsetenv("SNAP_CONFIG_DIR");
 }
+// ---- crash resume on Linux (host/linux/session_linux.cpp) --------------------------------------------------------------------------------------
+inline void set_crash_dir(const stdfs::path& d) { stdfs::create_directories(d); setenv("SNAP_CRASH_DIR", u8(d).c_str(), 1); unsetenv("SNAP_CRASH_PROMPT"); }
+
+inline void test_session_marker_lifecycle() {
+  const stdfs::path d = fresh("lx6_dir");
+  set_crash_dir(d);
+  CHECK(snap_linux::session_enabled());
+  CHECK(!snap_linux::session_previous("").found);                    // nothing yet
+  CHECK(snap_linux::session_begin());
+  CHECK(stdfs::exists(d / "session.marker") && !stdfs::exists(d / "session.marker.tmp"));
+  auto p = snap_linux::session_previous("");
+  CHECK(p.found && p.running && !p.unclean);                         // this process owns it and is alive: nothing to report
+  CHECK(snap_linux::process_start_ticks(getpid()) != 0);
+  snap_session_end();                                                // clean exit removes it
+  CHECK(!stdfs::exists(d / "session.marker"));
+  CHECK(!snap_linux::session_previous("").found);
+  snap_session_end();                                                // twice, or with no marker: harmless
+}
+
+// A game that is killed (no handler, no cleanup: SIGKILL) leaves the marker, and the next start sees it with the dead owner.
+inline void test_session_after_kill_and_clean_exit() {
+  const stdfs::path d = fresh("lx7_dir");
+  set_crash_dir(d);
+  int up[2];
+  CHECK(pipe(up) == 0);
+  pid_t pid = fork();
+  if (pid == 0) { const char ok = snap_linux::session_begin() ? 'y' : 'n'; (void)!write(up[1], &ok, 1); for (;;) pause(); }
+  char c = 0;
+  CHECK(read(up[0], &c, 1) == 1 && c == 'y');
+  auto live = snap_linux::session_previous("");
+  CHECK(live.found && live.running && !live.unclean);                // the game is still running
+  CHECK(!snap_linux::session_begin());                               // a second one must not take the marker of a live game
+  kill(pid, SIGKILL);
+  int st = 0; waitpid(pid, &st, 0);
+  auto dead = snap_linux::session_previous("");
+  CHECK(dead.found && dead.unclean && !dead.running);
+  CHECK(has(snap_linux::session_notice(dead), "closed unexpectedly") && has(snap_linux::session_notice(dead), "intact"));
+  snap_session_end();                                                // not the owner: leaves another process's marker alone
+  CHECK(stdfs::exists(d / "session.marker"));
+  snap_linux::session_acknowledge();                                 // told once, then gone
+  CHECK(!snap_linux::session_previous("").found);
+  // a game that exits cleanly (child calls the clean-exit hook) leaves nothing
+  pid = fork();
+  if (pid == 0) { snap_linux::session_begin(); snap_session_end(); _exit(0); }
+  waitpid(pid, &st, 0);
+  CHECK(!snap_linux::session_previous("").found);
+  close(up[0]); close(up[1]);
+}
+
+inline void test_session_stale_pid_torn_marker_and_switch() {
+  const stdfs::path d = fresh("lx8_dir");
+  set_crash_dir(d);
+  // the pid is alive (this process) but the recorded start time is not ours: the pid was reused, so the owner is gone
+  { snap_resume::Session s; s.pid = (uint64_t)getpid(); s.start = snap_linux::process_start_ticks(getpid()) + 777; s.when = 1; std::ofstream(d / "session.marker") << snap_resume::format(s); }
+  auto p = snap_linux::session_previous("");
+  CHECK(p.found && p.unclean && !p.running);
+  // a torn marker (no pid): unclean, not "no marker"
+  { std::ofstream(d / "session.marker", std::ios::trunc) << "pid="; }
+  p = snap_linux::session_previous("");
+  CHECK(p.found && p.unclean);
+  { std::ofstream(d / "session.marker", std::ios::trunc); }
+  CHECK(snap_linux::session_previous("").unclean);
+  // a scene in the marker is named in the notice
+  { snap_resume::Session s; s.pid = 999999; s.scene = "map_select"; s.when = 1; std::ofstream(d / "session.marker", std::ios::trunc) << snap_resume::format(s); }
+  CHECK(has(snap_linux::session_notice(snap_linux::session_previous("")), "the course map"));
+  // the crash report is named when it is newer than the marker
+  std::this_thread::sleep_for(std::chrono::milliseconds(30));
+  { std::ofstream(d / "_crash.txt") << "x"; }
+  CHECK(has(snap_linux::session_notice(snap_linux::session_previous("")), "_crash.txt"));
+  // off switch: no marker is written and nothing is reported
+  setenv("SNAP_CRASH_PROMPT", "0", 1);
+  CHECK(!snap_linux::session_enabled() && !snap_linux::session_begin() && !snap_linux::session_previous("").found);
+  setenv("SNAP_CRASH_PROMPT", "off", 1);
+  CHECK(!snap_linux::session_enabled());
+  unsetenv("SNAP_CRASH_PROMPT");
+  // a save folder that is damaged is reported with how to get back; an intact one says so
+  Small sm;
+  auto root = sb_test::live_root("lx8_sb");
+  sb_test::put_version(root, 81);
+  CHECK(!snap_linux::session_previous(u8(root)).save_flagged);
+  const auto uid = root / sb_test::kUid;
+  stdfs::remove(sg::gen_ok(uid, sb_test::cur_gen(uid)));
+  { std::ofstream(uid / "CURRENT", std::ios::trunc) << "garbage"; }
+  p = snap_linux::session_previous(u8(root));
+  CHECK(p.unclean && p.save_flagged);
+  CHECK(has(snap_linux::session_notice(p), "looks damaged") && has(snap_linux::session_notice(p), "--restore-backup"));
+  unsetenv("SNAP_CRASH_DIR");
+}
+
+// --restore-backup (host/linux/backups_linux.cpp): list, restore, the refusals, and the damaged-save path it exists for.
+inline void test_restore_backup_command() {
+  Small sm;
+  const stdfs::path base = fresh("lx9_base");
+  setenv("SNAP_PROFILES_DIR", u8(base / "profiles").c_str(), 1);
+  setenv("SNAP_DATA_DIR", u8(base / "data").c_str(), 1);
+  unsetenv("SNAP_SAVE_DIR"); unsetenv("SNAP_PROFILE"); unsetenv("SNAP_SAVE_BACKUP_KEEP");
+  std::vector<std::string> o;
+  auto run = [&](const std::vector<std::string>& a) { o.clear(); return snap_linux::run_restore_backup_command(a, [&](const std::string& l) { o.push_back(l); }); };
+  std::string label;
+  const std::string root = hle::tool_save_root("", &label);
+  CHECK(!root.empty());
+  CHECK_EQ(run({}), 0);                                              // no backups yet
+  CHECK(has(joined(o), "no backups"));
+  auto src = fresh("lx9_src");
+  make_save(src, 91);
+  sp::Report r; std::string err;
+  CHECK(sp::import_save(u8(src), root, "", &r, &err));
+  std::string made;
+  CHECK(hle::savebackup::make(root, "launch", &made, &err, 10));
+  const stdfs::path uid = stdfs::path(root) / "534e4150524543310000000000000001";
+  const uint64_t gen = sb_test::cur_gen(uid);
+  CHECK_EQ(run({}), 0);
+  CHECK(has(joined(o), "newest first") && has(joined(o), "1  "));
+  CHECK_EQ(run({"zero"}), 2);
+  CHECK_EQ(run({"0"}), 2);
+  CHECK_EQ(run({"1", "2"}), 2);
+  CHECK_EQ(run({"9"}), 1);                                           // no such backup
+  // the game holds the save: refused, nothing changes
+  { GameHoldsSave game{stdfs::path(root)}; CHECK(hle::profiles::save_in_use(root)); CHECK_EQ(run({"latest"}), 1); CHECK(has(joined(o), "not restored")); CHECK_EQ(sb_test::cur_gen(uid), gen); }
+  // the damaged save this command exists for: flagged before, fine after
+  stdfs::remove(sg::gen_ok(uid, gen));
+  { std::ofstream(uid / "CURRENT", std::ios::trunc) << "garbage"; }
+  CHECK(hle::savebackup::save_flagged(root, nullptr));
+  CHECK_EQ(run({"latest"}), 0);
+  CHECK(has(joined(o), "was restored"));
+  CHECK(!hle::savebackup::save_flagged(root, nullptr));
+  CHECK(same_save(src, sg::gen_dir(uid, sb_test::cur_gen(uid))));    // the backup's content is what is current now
+  unsetenv("SNAP_PROFILES_DIR"); unsetenv("SNAP_DATA_DIR");
+}
 }  // namespace lx_test
 
 int main() {
@@ -289,11 +421,18 @@ int main() {
       {"syncbackup.not_ready", sy_test::test_save_not_ready},
       {"syncbackup.restore_new", sy_test::test_restore_new_profile},
       {"syncbackup.restore_replace", sy_test::test_restore_replace_current},
+      {"crashresume.marker", cr_test::test_marker_roundtrip},
+      {"crashresume.script", cr_test::test_targets_and_script},
+      {"crashresume.flagged", cr_test::test_save_flagged},
       {"linux.import_refused_while_running", lx_test::test_import_refused_while_running},
       {"linux.restore_refused_while_running", lx_test::test_restore_refused_while_running},
       {"linux.lock_held_by_another_process", lx_test::test_lock_held_by_another_process},
       {"linux.queued_restore_waits", lx_test::test_queued_restore_waits_for_the_closing_game},
       {"linux.backups_command", lx_test::test_backups_command},
+      {"linux.session_marker", lx_test::test_session_marker_lifecycle},
+      {"linux.session_kill_clean", lx_test::test_session_after_kill_and_clean_exit},
+      {"linux.session_stale_torn_flagged", lx_test::test_session_stale_pid_torn_marker_and_switch},
+      {"linux.restore_backup_command", lx_test::test_restore_backup_command},
       {"linux.spawn_after_exit", lx_test::test_spawn_after_exit},
   };
   int ran = 0, bad_before = 0;

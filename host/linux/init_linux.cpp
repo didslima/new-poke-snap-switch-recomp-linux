@@ -17,6 +17,7 @@
 #include "hle/live.h"
 #include "hle/save_backup.h"
 #include "backups_linux.h"
+#include "session_linux.h"
 #include "loader.h"
 #include "nvn/nvn_host.h"
 #include "os/os.h"
@@ -276,6 +277,14 @@ bool init_guest_runtime(const BootOpts &opts, bool validate_archives, InitResult
     hle::activate_profiles();
     hle::savebackup::backup_at_launch();       // copy of the save into the profile's backup folder (save_backup_keep, default 10; 0 = off); a failure never blocks the start
     hle::savebackup::apply_queued_restore();   // a restore picked in the F1 menu of the last run (docs/save-backups.md); takes the save lock and keeps the old save
+    {   // crash resume (docs/crash-resume.md): say so when the last session did not close, then keep a marker for this one until a clean exit
+        const snap_linux::PreviousSession prev = snap_linux::session_previous(hle::config().save_root);
+        if (prev.unclean) {
+            std::fprintf(stderr, "init_linux: %s\n", snap_linux::session_notice(prev).c_str());
+            snap_linux::session_acknowledge();
+        }
+        if (!snap_linux::session_begin() && snap_linux::session_enabled()) std::fprintf(stderr, "init_linux: note: the session marker could not be written (%s)\n", snap_linux::session_marker_path().c_str());
+    }
     // Apply the profile's frame-rate target before the first NVN present. The present hook also
     // calls this helper so changes made in the live options menu take effect without restarting.
     apply_frame_rate_target();

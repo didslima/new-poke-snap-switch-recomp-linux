@@ -236,7 +236,7 @@ if(UNIX AND NOT APPLE)
   # manifest classes them "windows"); the POSIX branches use the same flock as the game (hle_host_posix.cpp try_acquire_save_lock) and fsync.
   # The `--mods` command: pack order and conflicts (the pack loader itself, runtime/mods/mods.cpp, is Windows-only; this reads and writes mods.json only).
   set(SNAP_LINUX_MODS_SOURCES host/linux/mods_cli_linux.cpp runtime/mods/mods_core.cpp)
-  set(SNAP_LINUX_SAVE_SOURCES host/linux/backups_linux.cpp runtime/hle/save_backup.cpp runtime/hle/save_port.cpp runtime/hle/sync_backup.cpp runtime/hle/zip_read.cpp)
+  set(SNAP_LINUX_SAVE_SOURCES host/linux/backups_linux.cpp host/linux/session_linux.cpp runtime/hle/save_backup.cpp runtime/hle/save_port.cpp runtime/hle/sync_backup.cpp runtime/hle/zip_read.cpp)
 
   set(SNAP_LINUX_AUDIO_SOURCES
     host/abi_audio.cpp

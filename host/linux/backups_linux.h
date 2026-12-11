@@ -14,6 +14,11 @@ namespace snap_linux {
 // and it skips the run when nothing changed since the newest copy.
 int run_backups_command(const std::vector<std::string>& args, const std::function<void(const std::string&)>& say);
 
+// --restore-backup [latest | <n>]: lists the whole-save backups of the profile the next start uses (docs/save-backups.md), newest first, or puts one back.
+// The current save is backed up first, the game must not be running (it holds the save folder), and the generation that was current stays as an older one.
+// Exit code 0 done, 1 not restored, 2 the argument is wrong.
+int run_restore_backup_command(const std::vector<std::string>& args, const std::function<void(const std::string&)>& say);
+
 // Called on the way out of a game that ended normally (never after a crash): starts `<this program> --backups auto` as a separate, detached process
 // so the zip is written after the game has let go of its files and the window is gone. Does nothing unless backups are on and a folder is chosen,
 // and never starts one for a test run that has its own folders (SNAP_SAVE_DIR set) unless SNAP_SYNC_BACKUP=1. Best effort; returns whether one started.

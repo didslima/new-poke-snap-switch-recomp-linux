@@ -58,6 +58,7 @@ windows  host/benchmark.cpp   # #include <d3d11.h>, #include <dxgi.h>, #include 
 windows  host/boot.cpp   # #include <dbghelp.h>, #include <tlhelp32.h>, #include <windows.h> ...
 shared   host/hooks.cpp
 linux    host/linux/mods_cli_linux.cpp   # --mods command (pack order and conflicts) through runtime/mods/mods_core.cpp
+linux    host/linux/session_linux.cpp   # crash resume: session marker and the notice after a session that did not close
 linux    host/linux/backups_linux.cpp   # --backups command and the after-exit run for the profile backups to a sync folder
 linux    host/linux/boot_linux.cpp   # Linux runner executable entry point (stage 5B)
 linux    host/linux/crash_linux.cpp   # Linux POSIX signal handlers and async-signal-safe diagnostics (stage 5C)

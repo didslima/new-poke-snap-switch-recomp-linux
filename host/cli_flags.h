@@ -14,6 +14,7 @@
 //   --set <key>=<value>           one settings key for this run only (repeatable); a name that starts with SNAP_ sets that variable
 //   --romfs <folder>              extracted RomFS folder (sets SNAP_ROMFS; overrides env and extracted/romfs-v262144 fallback)
 //   --data-dir <folder>           one folder for saves, settings, mods, caches and logs
+//   --crash-prompt on|off         the "closed unexpectedly" notice and the session marker behind it (SNAP_CRASH_PROMPT); this run only
 //   --backup on|off  --backup-folder <folder>  --backup-keep <n>  --backup-include <saves,settings,photos>
 //                                 the profile backups to a sync folder (docs/sync-backups.md): after the game closes, and with --backups now; this run only
 //   --update | --check-install | --report | --restore-backup | --backups | --upscalers | --hdtex | --mods
@@ -103,11 +104,11 @@ inline Parsed parse(const std::vector<std::string>& args) {
       for (auto& kv : snapdeck::env()) p.env.push_back(kv);
       for (const snapdeck::Kv& kv : snapdeck::cfg()) p.sets.push_back({kv.key, kv.val});
     }
-    else if (a == "--pause-in-background" || a == "--mute-in-background" || a == "--update-check") {
+    else if (a == "--pause-in-background" || a == "--mute-in-background" || a == "--update-check" || a == "--crash-prompt") {
       if (!value(i, &v)) break;
       const std::string b = on_off(v);
       if (b.empty()) { p.error = a + " needs on or off, got \"" + v + "\""; break; }
-      p.env.push_back({a == "--pause-in-background" ? "SNAP_WINDOW_PAUSE" : a == "--mute-in-background" ? "SNAP_WINDOW_MUTE_BG" : "SNAP_UPDATE_CHECK", b});
+      p.env.push_back({a == "--pause-in-background" ? "SNAP_WINDOW_PAUSE" : a == "--mute-in-background" ? "SNAP_WINDOW_MUTE_BG" : a == "--crash-prompt" ? "SNAP_CRASH_PROMPT" : "SNAP_UPDATE_CHECK", b});
     } else if (a == "--frame-cap") {
       if (!value(i, &v)) break;
       if (!is_number(v)) { p.error = a + " needs a whole number of frames per second (0 = no extra limit), got \"" + v + "\""; break; }
@@ -219,6 +220,7 @@ inline const char* help_text() {
          "  --set <key>=<value>          one setting for this start only, repeatable (keys: docs/command-line.md);\n"
          "                               a name that starts with SNAP_ sets that environment variable\n"
          "  --data-dir <folder>          keep saves, settings, mods, caches and logs in this folder\n"
+         "  --crash-prompt on|off        tell me at the next start when the last session did not close (default on)\n"
          "  --backup on|off              copy the profile to the backup folder when the game closes\n"
          "  --backup-folder <folder>     where the backup zips go (a Syncthing, Nextcloud or Dropbox folder, for example)\n"
          "  --backup-keep <n>            backup zips kept per profile, 1 to 100 (default 3)\n"

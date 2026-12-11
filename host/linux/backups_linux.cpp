@@ -105,6 +105,38 @@ int run_backups_command(const std::vector<std::string>& args, const std::functio
   return r.outcome == sb::Outcome::Made || r.outcome == sb::Outcome::Unchanged ? 0 : 1;
 }
 
+int run_restore_backup_command(const std::vector<std::string>& args, const std::function<void(const std::string&)>& say) {
+  hle::load_config("");
+  std::string label;
+  const std::string root = hle::saveport::target_save_root("", &label);
+  if (root.empty()) { say("No save folder could be chosen: " + label); return 1; }
+  const auto backups = hle::savebackup::list(root);
+  if (args.empty()) {
+    if (backups.empty()) { say("There are no backups of " + label + " yet. A backup is made each time the game starts and before every import or restore."); return 0; }
+    say("Backups of " + label + ", newest first:");
+    for (size_t i = 0; i < backups.size(); ++i) {
+      char line[64];
+      std::snprintf(line, sizeof line, "  %zu  %.1f MB  ", i + 1, (double)backups[i].bytes / (1024.0 * 1024.0));
+      say(line + hle::savebackup::describe(backups[i]));
+    }
+    say("Put one back with --restore-backup <number> or --restore-backup latest. Your current save is backed up first.");
+    return 0;
+  }
+  size_t pick = 0;
+  if (args.size() != 1) { say("--restore-backup takes one argument: latest, or a number from its list"); return 2; }
+  if (args[0] != "latest") {
+    if (!snap_cli::is_number(args[0]) || std::atoi(args[0].c_str()) < 1) { say("--restore-backup takes latest or a number from its list, got \"" + args[0] + "\""); return 2; }
+    pick = (size_t)std::atoi(args[0].c_str()) - 1;
+  }
+  if (pick >= backups.size()) { say(backups.empty() ? "There are no backups of " + label + " yet." : "There is no backup number " + args[0] + "; the list has " + std::to_string(backups.size()) + "."); return 1; }
+  hle::saveport::Report r;
+  std::string err;
+  bool running = false;
+  if (!hle::savebackup::restore(root, backups[pick].folder, &r, &err, &running)) { say("The backup was not restored. " + err); return 1; }
+  say("The backup from " + hle::savebackup::describe(backups[pick]) + " was restored.\n" + hle::saveport::format_report(r, true));
+  return 0;
+}
+
 bool spawn_backup_after_exit() {
   const char* sd = std::getenv("SNAP_SAVE_DIR");
   const char* force = std::getenv("SNAP_SYNC_BACKUP");
