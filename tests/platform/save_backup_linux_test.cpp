@@ -664,6 +664,152 @@ inline void test_untrusted_request_dates() {
   unsetenv("SNAP_PROFILES_DIR");
 }
 
+// Restoring the oldest of ten safety backups (audit F-B): the safety copy taken first must not retire the backup being restored.
+static std::string fb_gen_bytes(const stdfs::path& gen_dir) {
+  std::string r;
+  for (const auto& f : sp::expected_files()) r += std::string(f.name) + "=" + get(gen_dir / f.name) + "\n";
+  return r;
+}
+static std::string fb_backup_bytes(const stdfs::path& backup) { const stdfs::path uid = backup / sb_test::kUid; return fb_gen_bytes(sg::gen_dir(uid, sb_test::cur_gen(uid))); }
+static std::string fb_live_bytes(const stdfs::path& root) { return fb_gen_bytes(sbp_test::live_gen(root)); }
+inline std::vector<std::string> fb_ten(const stdfs::path& root, int n = 10) {
+  std::vector<std::string> names;
+  for (int i = 0; i < n; ++i) names.push_back(sbp_test::backup_aged(root, 900 + i, i, "import", 10));
+  sb_test::put_version(root, 950);   // the live save now differs from every backup
+  return names;
+}
+inline int fb_safety(const stdfs::path& root) { return sbp_test::count_kind(root, "import") + sbp_test::count_kind(root, "restore"); }
+static stdfs::path g_fb_root;
+static void fb_prune_from_another_process(const std::string&) {   // runs inside the safety copy of the restore: another start's retention, in its own process
+  std::fflush(nullptr);
+  const pid_t pid = fork();
+  if (pid == 0) {   // two more safety copies, each followed by the retention that make() runs: with ten kept it wants the two oldest
+    sb::set_test_hooks(sb::TestHooks());
+    for (int i = 0; i < 2; ++i) { std::string made, e; sb::make(u8(g_fb_root), "import", &made, &e, 10); ::sleep(1); }
+    ::_exit(0);
+  }
+  int st = 0;
+  waitpid(pid, &st, 0);
+}
+
+inline void test_restore_of_the_oldest_safety_backup() {
+  Small sm;
+  auto root = sb_test::live_root("fb_old");
+  const auto names = fb_ten(root);
+  const stdfs::path B = sbp_test::backups_dir(root);
+  CHECK_EQ(fb_safety(root), 10);
+  const std::string oldest_bytes = fb_backup_bytes(B / names[0]);
+  const std::string pre = fb_live_bytes(root);
+  CHECK(oldest_bytes != pre);
+  sp::Report r; std::string err;
+  CHECK(sb::restore(u8(root), names[0], &r, &err));
+  CHECK(err.empty());
+  CHECK(stdfs::exists(B / names[0]));                          // the backup that was asked for is still there ...
+  CHECK(fb_live_bytes(root) == oldest_bytes);                  // ... and it is what the save is now
+  CHECK_EQ(sbp_test::count_kind(root, "restore"), 1);          // the safety copy of the save as it was before
+  for (const auto& e : sb::list(u8(root))) if (e.reason == "restore") { CHECK(e.valid); CHECK(fb_backup_bytes(B / e.folder) == pre); }
+  CHECK_EQ(fb_safety(root), 11);                               // retention did not remove the source
+  // retention is back to normal at the next safety copy: ten remain, the oldest two (the source among them) go
+  sb_test::put_version(root, 951);
+  std::string made;
+  CHECK(sb::make(u8(root), "import", &made, &err, 10));
+  CHECK(!made.empty());
+  CHECK_EQ(fb_safety(root), 10);
+  CHECK(!stdfs::exists(B / names[0]));
+  for (const auto& e : sb::list(u8(root))) CHECK(e.valid);
+}
+
+inline void test_restore_source_failures_change_nothing() {
+  Small sm;
+  // a damaged source: refused before anything is changed or copied
+  {
+    auto root = sb_test::live_root("fb_dmg");
+    const auto names = fb_ten(root);
+    const stdfs::path B = sbp_test::backups_dir(root);
+    sbp_test::flip_byte(sbp_test::gen_file(B / names[0], 1));
+    const std::string pre = fb_live_bytes(root), src = sbp_test::digest(B / names[0]);
+    sp::Report r; std::string err;
+    CHECK(!sb::restore(u8(root), names[0], &r, &err));
+    CHECK(has(err, "damaged"));
+    CHECK(fb_live_bytes(root) == pre && fb_safety(root) == 10 && sbp_test::count_kind(root, "restore") == 0);
+    CHECK(stdfs::exists(B / names[0]) && sbp_test::digest(B / names[0]) == src);   // the damaged backup is kept as it is
+  }
+  // a source that is not there
+  {
+    auto root = sb_test::live_root("fb_gone");
+    const auto names = fb_ten(root);
+    const stdfs::path B = sbp_test::backups_dir(root);
+    stdfs::remove_all(B / names[0]);
+    const std::string pre = fb_live_bytes(root);
+    sp::Report r; std::string err;
+    CHECK(!sb::restore(u8(root), names[0], &r, &err));
+    CHECK(has(err, "gone"));
+    CHECK(fb_live_bytes(root) == pre && fb_safety(root) == 9);
+  }
+  // the safety copy cannot be made: nothing is restored, the source stays
+  {
+    auto root = sb_test::live_root("fb_nospace");
+    const auto names = fb_ten(root);
+    const stdfs::path B = sbp_test::backups_dir(root);
+    const std::string pre = fb_live_bytes(root), src = sbp_test::digest(B / names[0]);
+    sbp_test::HooksGuard g;
+    sb::TestHooks h; h.free_space = &sbp_test::fake_free;
+    sb::set_test_hooks(h);
+    sbp_test::g_free_known = true;
+    sbp_test::g_free = 1;
+    sp::Report r; std::string err;
+    CHECK(!sb::restore(u8(root), names[0], &r, &err));
+    CHECK(has(err, "could not be backed up first"));
+    CHECK(fb_live_bytes(root) == pre && fb_safety(root) == 10 && sbp_test::count_kind(root, "restore") == 0);
+    CHECK(stdfs::exists(B / names[0]) && sbp_test::digest(B / names[0]) == src);
+  }
+  // the import itself is refused (the game holds the save): the save is as it was, the source survived the safety copy's retention, and a retry works
+  {
+    auto root = sb_test::live_root("fb_run");
+    const auto names = fb_ten(root);
+    const stdfs::path B = sbp_test::backups_dir(root);
+    const std::string pre = fb_live_bytes(root), src = sbp_test::digest(B / names[0]);
+    const uint64_t gen = sb_test::cur_gen(root / sb_test::kUid);
+    sp::Report r; std::string err;
+    bool running = false;
+    {
+      GameHoldsSave game(root);
+      CHECK(!sb::restore(u8(root), names[0], &r, &err, &running));
+      CHECK(running);
+    }
+    CHECK(fb_live_bytes(root) == pre && sb_test::cur_gen(root / sb_test::kUid) == gen);
+    CHECK(stdfs::exists(B / names[0]) && sbp_test::digest(B / names[0]) == src);   // not retired by the safety copy that was taken before the refusal
+    CHECK(sbp_test::count_kind(root, "restore") == 1);
+    err.clear();
+    CHECK(sb::restore(u8(root), names[0], &r, &err));
+    CHECK(fb_live_bytes(root) == fb_backup_bytes(B / names[0]));
+  }
+}
+
+inline void test_restore_source_survives_another_starts_retention() {
+  Small sm;
+  auto root = sb_test::live_root("fb_conc");
+  const auto names = fb_ten(root);
+  const stdfs::path B = sbp_test::backups_dir(root);
+  const std::string want = fb_backup_bytes(B / names[0]);
+  g_fb_root = root;
+  sbp_test::HooksGuard g;
+  sb::TestHooks h; h.after_copy = &fb_prune_from_another_process;
+  sb::set_test_hooks(h);
+  sp::Report r; std::string err;
+  const bool ok = sb::restore(u8(root), names[0], &r, &err);
+  sb::set_test_hooks(sb::TestHooks());
+  if (!ok) std::printf("    restore said: %s\n", err.c_str());
+  CHECK(ok);
+  CHECK(fb_live_bytes(root) == want);
+  CHECK(stdfs::exists(B / names[0]));                           // the other process's retention skipped it ...
+  CHECK(!stdfs::exists(B / names[1]));                          // ... and removed the one it was allowed to (so the other process's retention did run)
+  // with the restore over, the folder is free again: the next retention removes it
+  sb::prune_for_test(u8(root), 10, true);
+  CHECK(!stdfs::exists(B / names[0]));
+  CHECK(fb_safety(root) <= 10);
+}
+
 // A process that dies inside the real import (the new generation is written and marked, the pointer is not yet published) leaves the save as it was, the
 // safety copy in place and the request waiting; the next start finishes the restore.
 inline void test_restore_interrupted_in_the_import() {
@@ -832,6 +978,9 @@ int main() {
       {"linux.stale_restore_request", lx_test::test_stale_restore_request},
       {"linux.restore_interrupted_in_import", lx_test::test_restore_interrupted_in_the_import},
       {"linux.untrusted_request_dates", lx_test::test_untrusted_request_dates},
+      {"linux.restore_oldest_safety_backup", lx_test::test_restore_of_the_oldest_safety_backup},
+      {"linux.restore_source_failures", lx_test::test_restore_source_failures_change_nothing},
+      {"linux.restore_source_pinned_against_other_retention", lx_test::test_restore_source_survives_another_starts_retention},
       {"linux.spawn_after_exit", lx_test::test_spawn_after_exit},
   };
   int ran = 0, bad_before = 0;

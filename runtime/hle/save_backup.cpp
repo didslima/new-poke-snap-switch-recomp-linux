@@ -28,6 +28,11 @@
 #include <windows.h>
 #endif
 
+#ifndef _WIN32
+#include <fcntl.h>
+#include <sys/file.h>
+#endif
+
 #include "hle.h"
 #include "hle_config.h"
 #include "profiles.h"
@@ -290,6 +295,33 @@ std::vector<Entry> list(const std::string& save_root) {
 // default is small, can never push out the copy taken before a destructive step. One kind never prunes the other. Only backups that hold a loadable
 // save are counted and deleted: with keep >= 1 the newest valid backup of a kind always stays, and a damaged folder is never counted as a backup nor
 // deleted here (it holds nothing a restore could use, but it is the user's file; restore() refuses it).
+// A backup folder that a restore is reading is held with a shared flock on the folder itself; retention takes the exclusive lock before it deletes one and skips
+// the folder when it cannot (audit F-B: restoring the oldest of ten safety backups made a safety copy first, and that copy's retention deleted the very backup being
+// restored). A lock belongs to the open file, so it works between processes and goes away with the process, whatever happens to it.
+struct FolderLock {
+  int fd = -1;
+  FolderLock() = default;
+  FolderLock(const FolderLock&) = delete;
+  FolderLock& operator=(const FolderLock&) = delete;
+  ~FolderLock() {
+#ifndef _WIN32
+    if (fd >= 0) ::close(fd);
+#endif
+  }
+  bool take(const fs::path& d, bool exclusive) {
+#ifndef _WIN32
+    const int f = ::open(d.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (f < 0) return false;
+    if (::flock(f, (exclusive ? LOCK_EX : LOCK_SH) | LOCK_NB) != 0) { ::close(f); return false; }
+    fd = f;
+    return true;
+#else
+    (void)d; (void)exclusive;
+    return true;
+#endif
+  }
+};
+
 // `fresh` is the backup this call just made and checked (its manifest was written from a read of every byte): it needs no second read.
 // The quick check cannot see a changed byte in a large file, so before anything is deleted the backups that are to be KEPT are read in full: one that fails is not
 // counted (it stays on disk for the player to look at, like any damaged backup) and the next older one takes its place. A backup that merely passed the quick check
@@ -311,12 +343,18 @@ static void prune(const std::string& save_root, int keep, bool safety_kind, cons
       log("save backup: %s failed its full check (%s); it is kept aside for you to look at and does not count toward the %d kept", e.folder.c_str(), why.c_str(), keep);
       continue;
     }
+    FolderLock held;
+    if (!held.take(d, true)) {   // a restore is reading it (or it is already gone): not now
+      log("save backup: %s is in use by a restore, so it was not removed", e.folder.c_str());
+      continue;
+    }
     fs::remove_all(d, ec);
     log("save backup: removed the oldest %s backup %s (keeping %d)", safety_kind ? "safety" : "launch", e.folder.c_str(), keep);
   }
 }
 
 static TestHooks g_hooks;
+void prune_for_test(const std::string& save_root, int keep, bool safety_kind) { prune(save_root, keep, safety_kind, ""); }
 void set_test_hooks(const TestHooks& h) { g_hooks = h; }
 
 static std::string human_bytes(uint64_t b) {
@@ -544,6 +582,8 @@ bool restore(const std::string& save_root, const std::string& folder, saveport::
     std::string odd;
     if (tree_has_odd_entry(src, &odd)) { E = "That backup is damaged (" + odd + "), so it was not restored and nothing was changed."; return false; }
   }
+  FolderLock pin;   // held until this function returns: retention (this process's safety copy below, or another start's) cannot delete the source meanwhile
+  if (!pin.take(src, false)) { E = "That backup is being cleaned up or is in use by another start right now. Nothing was changed; try again."; return false; }
   const auto gens = generations(src);
   if (gens.empty()) { E = "That backup holds no save."; return false; }
   {   // read all of it first: a damaged backup must not replace a good save, and the safety copy below should not be spent on it

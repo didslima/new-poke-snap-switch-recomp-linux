@@ -48,6 +48,8 @@ struct TestHooks {
   void (*after_copy)(const std::string& tmp_dir) = nullptr;
 };
 void set_test_hooks(const TestHooks& h);
+// Tests only: the retention step of make() on its own (as another process would run it), without a "fresh" backup.
+void prune_for_test(const std::string& save_root, int keep, bool safety_kind);
 // Bytes a backup of this save will need (the committed generation of every user folder, plus photos_hd), without the safety margin.
 uint64_t estimate_backup_bytes(const std::string& save_root);
 // Checks one backup folder. Without `deep` it reads no file contents: a backup made by this version carries BACKUP.manifest (every file with its size and

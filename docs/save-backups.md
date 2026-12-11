@@ -94,6 +94,11 @@ is why the Linux default is **3** launch backups (Windows keeps its 10).
 - **Safety backups** (`<time>-import`, `<time>-restore`): taken before an import or a restore replaces the save. The newest **10** are kept (or `save_backup_keep`,
   if that is more), whatever the launch default is, and a launch backup never removes one. They are rare, so they cost little, and they are the copy you go back to
   if the restore was a mistake.
+- **A restore never retires its own source.** `--restore-backup <name>` checks the chosen backup, then holds a shared lock on its folder until the restore has
+  finished; the safety copy it makes first (and any other start's retention running at the same time) skips a folder that is locked. So restoring the oldest of ten
+  safety backups works, the backup is still there afterwards, and it is removed by the next retention after the restore is over. If the lock cannot be taken (another
+  process is deleting that folder at that moment) the restore stops with "being cleaned up or is in use", changing nothing. The lock is `flock`, held by the process:
+  a crash releases it.
 - Only a backup that is intact (below) counts toward the limit and is ever deleted. A folder in the backup folder that is not (cut short, damaged, changed from
   outside) is listed as damaged with the reason, is never counted, is never deleted by the game, and cannot be restored: delete it yourself when you have looked at
   it. `--restore-backup latest` picks the newest backup that passes a full check, so a newer damaged copy never displaces an older good one.
