@@ -469,6 +469,182 @@ inline void test_restore_backup_command() {
   CHECK(same_save(src, sg::gen_dir(uid, sb_test::cur_gen(uid))));    // the backup's content is what is current now
   unsetenv("SNAP_PROFILES_DIR");
 }
+// A restore request that survives a failure must not put an old backup back unasked (audit N4): older than kRestoreRequestMaxAgeHours it is left alone until
+// the player confirms it with `--restore-backup pending confirm` or drops it with `... cancel`.
+static void die_before_publish() { ::_exit(42); }
+inline void write_request(const std::string& root, const std::string& name, const char* second_line, int hours_old_file = 0) {
+  const stdfs::path pf = stdfs::path(hle::savebackup::backup_root(root)) / "restore.pending";
+  { std::ofstream f(pf, std::ios::binary | std::ios::trunc); f << name << "\n" << second_line; }
+  if (hours_old_file) stdfs::last_write_time(pf, stdfs::file_time_type::clock::now() - std::chrono::hours(hours_old_file));
+}
+inline std::string dir_digest(const stdfs::path& d) {
+  std::map<std::string, std::string> m;
+  std::error_code ec;
+  for (stdfs::recursive_directory_iterator it(d, ec), end; !ec && it != end; it.increment(ec)) m[u8(stdfs::relative(it->path(), d))] = it->is_regular_file(ec) ? get(it->path()) : "<dir>";
+  std::string r;
+  for (auto& kv : m) r += kv.first + "\n" + kv.second + "\n--\n";
+  return r;
+}
+inline void test_stale_restore_request() {
+  Small sm;
+  const stdfs::path base = fresh("lx11_base");
+  setenv("SNAP_PROFILES_DIR", u8(base / "profiles").c_str(), 1);
+  unsetenv("SNAP_SAVE_DIR"); unsetenv("SNAP_PROFILE"); unsetenv("SNAP_SAVE_BACKUP_KEEP");
+  std::vector<std::string> o;
+  std::string label;
+  const std::string root = hle::tool_save_root("", &label);
+  hle::config().save_root = root;
+  // the command reloads the configuration (and with it the save folder), so a start that follows it must be pointed at the folder again
+  auto run = [&](const std::vector<std::string>& a) { o.clear(); const int rc = snap_linux::run_restore_backup_command(a, [&](const std::string& l) { o.push_back(l); }); hle::config().save_root = root; return rc; };
+  const stdfs::path uid = stdfs::path(root) / "534e4150524543310000000000000001";
+  const stdfs::path B = stdfs::path(hle::savebackup::backup_root(root));
+  const stdfs::path pf = B / "restore.pending";
+  auto src = fresh("lx11_src");
+  make_save(src, 111);
+  sp::Report r; std::string err, made;
+  CHECK(sp::import_save(u8(src), root, "", &r, &err));
+  CHECK(hle::savebackup::make(root, "launch", &made, &err, 10));   // the backup to restore: the save as of src
+  auto newer = fresh("lx11_newer");
+  make_save(newer, 112);
+  CHECK(sp::import_save(u8(newer), root, "", &r, &err));          // the player played on: this is the save that must not be rolled back by accident
+  uint64_t gen = sb_test::cur_gen(uid);
+  const int64_t now = (int64_t)std::time(nullptr);
+  auto queue_at = [&](int64_t ago_s) { write_request(root, made, ("queued " + std::to_string((long long)(now - ago_s)) + "\n").c_str()); };
+
+  // a request made just now is applied (a "fresh request"), and the request is consumed
+  CHECK(hle::savebackup::queue_restore(root, made, &err));
+  hle::savebackup::RestoreRequest rq;
+  CHECK(hle::savebackup::queued_restore_info(root, &rq) && rq.stamped && !rq.stale && rq.folder == made);
+  hle::savebackup::apply_queued_restore();
+  CHECK(!stdfs::exists(pf));
+  CHECK(sb_test::cur_gen(uid) > gen);
+  CHECK(same_save(src, sg::gen_dir(uid, sb_test::cur_gen(uid))));
+  // back to the newer save for the rest
+  CHECK(sp::import_save(u8(newer), root, "", &r, &err));
+  gen = sb_test::cur_gen(uid);
+
+  // the boundary: 23 hours old applies, 25 hours old does not (and nothing about it is deleted)
+  queue_at(23 * 3600);
+  CHECK(hle::savebackup::queued_restore_info(root, &rq) && !rq.stale);
+  queue_at(25 * 3600);
+  CHECK(hle::savebackup::queued_restore_info(root, &rq) && rq.stale && rq.age_seconds >= 25 * 3600);
+  const std::string req_bytes = get(pf);
+  const std::string backups_before = dir_digest(B);
+  hle::savebackup::apply_queued_restore();
+  CHECK(stdfs::exists(pf) && get(pf) == req_bytes);              // the request is untouched
+  CHECK_EQ(sb_test::cur_gen(uid), gen);                          // the newer save was not rolled back
+  CHECK(same_save(newer, sg::gen_dir(uid, gen)));
+  CHECK(dir_digest(B) == backups_before);                        // no backup was added, removed or changed by looking at it
+  hle::savebackup::apply_queued_restore();                       // and the same again at every later start
+  CHECK(stdfs::exists(pf) && get(pf) == req_bytes && sb_test::cur_gen(uid) == gen);
+
+  // the player can see it, and what to do
+  CHECK_EQ(run({"pending"}), 0);
+  CHECK(has(joined(o), made.c_str()) && has(joined(o), "will NOT apply it") && has(joined(o), "pending confirm") && has(joined(o), "pending cancel"));
+  CHECK_EQ(run({"pending", "bogus"}), 2);
+  CHECK(stdfs::exists(pf) && get(pf) == req_bytes);
+
+  // cancel: the request goes, nothing else does
+  CHECK_EQ(run({"pending", "cancel"}), 0);
+  CHECK(!stdfs::exists(pf));
+  const std::string after_cancel = dir_digest(B);
+  CHECK(after_cancel.find("restore.pending") == std::string::npos && after_cancel.find(made) != std::string::npos);
+  CHECK_EQ(sb_test::cur_gen(uid), gen);
+  CHECK_EQ(run({"pending"}), 0);
+  CHECK(has(joined(o), "No restore is queued"));
+  CHECK_EQ(run({"pending", "confirm"}), 1);                      // nothing to confirm
+
+  // confirm: the same backup, a new time; the next start applies it and the safety copy is made and kept
+  queue_at(48 * 3600);
+  CHECK_EQ(run({"pending", "confirm"}), 0);
+  CHECK(hle::savebackup::queued_restore_info(root, &rq) && !rq.stale && rq.folder == made);
+  hle::savebackup::apply_queued_restore();
+  CHECK(!stdfs::exists(pf));
+  CHECK(sb_test::cur_gen(uid) > gen && same_save(src, sg::gen_dir(uid, sb_test::cur_gen(uid))));
+  int safety = 0;
+  for (const auto& e : hle::savebackup::list(root)) if (e.reason == "restore" && e.valid) { ++safety; CHECK(same_save(newer, sg::gen_dir(B / e.folder / "534e4150524543310000000000000001", sb_test::cur_gen(B / e.folder / "534e4150524543310000000000000001")))); }
+  CHECK(safety >= 1);                                            // the save the player had is in a restore backup
+
+  // a request written by an older version has no time: its file's date counts
+  CHECK(sp::import_save(u8(newer), root, "", &r, &err));
+  gen = sb_test::cur_gen(uid);
+  write_request(root, made, "", 72);
+  CHECK(hle::savebackup::queued_restore_info(root, &rq) && !rq.stamped && rq.stale);
+  hle::savebackup::apply_queued_restore();
+  CHECK(stdfs::exists(pf) && sb_test::cur_gen(uid) == gen);
+  write_request(root, made, "", 0);
+  CHECK(hle::savebackup::queued_restore_info(root, &rq) && !rq.stamped && !rq.stale);
+  hle::savebackup::apply_queued_restore();
+  CHECK(!stdfs::exists(pf) && sb_test::cur_gen(uid) > gen);
+  CHECK(sp::import_save(u8(newer), root, "", &r, &err));
+  gen = sb_test::cur_gen(uid);
+
+  // a clock that moved back (a request "from the future") or a damaged stamp is not an old request
+  write_request(root, made, ("queued " + std::to_string((long long)now + 9999999) + "\n").c_str());
+  CHECK(hle::savebackup::queued_restore_info(root, &rq) && !rq.stale && rq.age_seconds == 0);
+  write_request(root, made, "queued banana\n", 0);
+  CHECK(hle::savebackup::queued_restore_info(root, &rq) && !rq.stamped && !rq.stale);
+  hle::savebackup::cancel_queued_restore(root);
+
+  // the confirmation of a request whose backup is gone is refused
+  queue_at(48 * 3600);
+  stdfs::rename(B / made, B / "20200101-000000-launch");
+  CHECK_EQ(run({"pending", "confirm"}), 1);
+  CHECK(has(joined(o), "gone"));
+  hle::savebackup::cancel_queued_restore(root);
+  unsetenv("SNAP_PROFILES_DIR");
+}
+
+// A process that dies inside the real import (the new generation is written and marked, the pointer is not yet published) leaves the save as it was, the
+// safety copy in place and the request waiting; the next start finishes the restore.
+inline void test_restore_interrupted_in_the_import() {
+  Small sm;
+  auto root = sb_test::live_root("lx12_q");
+  std::string made, err;
+  sb_test::put_version(root, 120);
+  CHECK(sb::make(u8(root), "launch", &made, &err, 10));
+  sb_test::put_version(root, 121);                                // the save the player has now
+  const auto uid = root / sb_test::kUid;
+  const uint64_t gen = sb_test::cur_gen(uid);
+  const std::string live_pointer = get(uid / "CURRENT");
+  hle::config().save_root = u8(root);
+  CHECK(sb::queue_restore(u8(root), made, &err));
+  const std::string pf = pending_path(root);
+  fflush(nullptr);
+  const pid_t pid = fork();
+  if (pid == 0) {
+    sp::set_test_hook_before_publish(&die_before_publish);       // the import, not the safety copy before it
+    sb::apply_queued_restore();
+    ::_exit(0);                                                  // not reached
+  }
+  int st = 0;
+  CHECK(waitpid(pid, &st, 0) == pid);
+  CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 42);
+  // what the dead process left
+  CHECK(stdfs::exists(pf) && sb::queued_restore(u8(root)) == made);   // the request is still there
+  CHECK_EQ(sb_test::cur_gen(uid), gen);                          // the pointer was never moved
+  CHECK(get(uid / "CURRENT") == live_pointer);
+  CHECK(sg::gen_valid(uid, gen));
+  int safety = 0;
+  for (const auto& e : sb::list(u8(root))) if (e.reason == "restore") { ++safety; CHECK(e.valid); }
+  CHECK_EQ(safety, 1);                                           // the safety copy had been made before the import started
+  bool unpublished = false;                                      // the half-finished import is a generation nobody points to
+  for (stdfs::directory_iterator it(uid / "gens"), end; it != end; ++it) if (it->path().filename() == std::to_string(gen + 1)) unpublished = true;
+  CHECK(unpublished);
+  // the next start
+  sb::apply_queued_restore();
+  CHECK(!stdfs::exists(pf));
+  CHECK(sb_test::cur_gen(uid) > gen);
+  CHECK(sg::gen_valid(uid, sb_test::cur_gen(uid)));
+  // the restored save is the backup's
+  auto want = fresh("lx12_want");
+  make_save(want, 120);
+  CHECK(same_save(want, sg::gen_dir(uid, sb_test::cur_gen(uid))));
+  int safety2 = 0;
+  for (const auto& e : sb::list(u8(root))) if (e.reason == "restore" && e.valid) ++safety2;
+  CHECK(safety2 >= 1);                                           // and the safety copy is still there
+}
+
 // "latest" is the newest backup that is intact, not the newest folder: damaged copies (cut short, or changed in a way only reading shows) are skipped.
 inline void test_restore_latest_skips_damaged_backups() {
   Small sm;
@@ -579,6 +755,8 @@ int main() {
       {"linux.session_stale_torn_flagged", lx_test::test_session_stale_pid_torn_marker_and_switch},
       {"linux.restore_backup_command", lx_test::test_restore_backup_command},
       {"linux.restore_latest_skips_damaged", lx_test::test_restore_latest_skips_damaged_backups},
+      {"linux.stale_restore_request", lx_test::test_stale_restore_request},
+      {"linux.restore_interrupted_in_import", lx_test::test_restore_interrupted_in_the_import},
       {"linux.spawn_after_exit", lx_test::test_spawn_after_exit},
   };
   int ran = 0, bad_before = 0;

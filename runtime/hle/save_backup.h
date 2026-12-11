@@ -74,6 +74,20 @@ std::string describe(const Entry& e);                      // "2026-11-15 23:10 
 bool queue_restore(const std::string& save_root, const std::string& folder, std::string* err);
 std::string queued_restore(const std::string& save_root);       // the folder name waiting for the next start, or ""
 void cancel_queued_restore(const std::string& save_root);
+// A request carries the time it was made ("queued <unix seconds>" under the folder name). On Linux a request older than kRestoreRequestMaxAgeHours is not
+// applied by itself at a start: the save may have moved on a lot since (a failed or blocked request is kept, see apply_queued_restore), and putting an old
+// backup back unasked is the one thing this must not do. It stays, untouched, until the player confirms it (renew) or cancels it. A request from an older
+// version has no time; its file's modification time stands in. Windows keeps its single try and has no age rule.
+constexpr int kRestoreRequestMaxAgeHours = 24;
+struct RestoreRequest {
+  std::string folder;
+  int64_t queued_at = 0;     // unix seconds
+  bool stamped = false;      // false: taken from the file's modification time
+  int64_t age_seconds = 0;   // now - queued_at (never negative)
+  bool stale = false;        // older than kRestoreRequestMaxAgeHours
+};
+bool queued_restore_info(const std::string& save_root, RestoreRequest* out);   // false: nothing is queued
+bool renew_queued_restore(const std::string& save_root, std::string* err);     // confirms a stale request: stamps it now, so the next start applies it
 void apply_queued_restore();                                    // at start; logs one line; a failed restore never blocks the game. Linux: the request is removed only after success
 
 // Crash resume (host/crash_resume.h): true when a user folder of the save has files but no generation a mount could load, or CURRENT names an

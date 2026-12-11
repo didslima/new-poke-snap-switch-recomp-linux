@@ -260,7 +260,11 @@ inline const char* help_text() {
          "  --update                     install the newest version; it runs in its own window (exit 0 = started)\n"
          "  --check-install              check the game files and print the result (exit 0 = all good, 1 = something is wrong)\n"
          "  --report                     make the problem report zip and print where it is; nothing is uploaded\n"
+#ifdef _WIN32
          "  --restore-backup [latest|<n>]\n"
+#else
+         "  --restore-backup [latest|<n>|pending [confirm|cancel]]\n"
+#endif
          "                               list the save backups, or put one back (no window)\n"
          "  --backups [list | now | config | verify [<n>] | restore <n|latest> [--into-current --yes]]\n"
          "                               the profile backups: list them, back up now, save the --backup* flags (config), check one, or restore one into a new profile (no window)\n"

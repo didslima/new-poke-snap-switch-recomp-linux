@@ -43,6 +43,9 @@ static std::string lower(std::string s) { for (char& c : s) c = (char)std::tolow
 static const std::vector<FileSpec>* g_test_table = nullptr;
 void set_expected_files_for_test(const std::vector<FileSpec>* v) { g_test_table = v; }
 
+static void (*g_before_publish)() = nullptr;
+void set_test_hook_before_publish(void (*hook)()) { g_before_publish = hook; }
+
 bool check_generation_files(const std::string& dir, std::string* why) {
   int cur = 0, old = 0;
   for (const FileSpec& f : expected_files()) {
@@ -425,6 +428,7 @@ bool import_save(const std::string& input, const std::string& save_root, const s
     if (!ok) return fail("Could not write the generation marker.");
   }
   flush_path(sg::gen_ok(uid, n));
+  if (g_before_publish) g_before_publish();
   {
     const fs::path tmp = uid / "CURRENT.tmp";
     {

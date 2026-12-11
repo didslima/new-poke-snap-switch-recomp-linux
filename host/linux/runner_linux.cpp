@@ -48,7 +48,7 @@ void print_usage(FILE *out) {
         "[--steam-deck] [--safe-mode] [--profile name] [--romfs dir] [--data-dir dir] [--set key=val] [--version] "
         "[--vsync on|adaptive|fast|off] [--aniso off|2|4|8|16] [--hdr-photos on|off] [--shiny off|on|n] [--crash-prompt on|off] "
         "[--backup on|off] [--backup-folder dir] [--backup-keep n] [--backup-include list] "
-        "[--backups list|now|auto|config|verify|restore] [--mods list|conflicts|order|move|enable|disable] [--restore-backup [latest|n]] (docs/command-line.md) "
+        "[--backups list|now|auto|config|verify|restore] [--mods list|conflicts|order|move|enable|disable] [--restore-backup [latest|n|pending [confirm|cancel]]] (docs/command-line.md) "
         "validate|info|shared|init [--probe N] [--libc]|run [--probe N] [--trace file] [--stop-after-init] [--allow-guest-exec]|"
         "eh|lua|bench [--iters N]|all\n");
 }

@@ -122,6 +122,28 @@ int run_restore_backup_command(const std::vector<std::string>& args, const std::
     say("Put one back with --restore-backup <number> or --restore-backup latest. Your current save is backed up first.");
     return 0;
   }
+  if (!args.empty() && args[0] == "pending") {   // the request queued from the game's menu: see it, confirm it when it is old, or drop it
+    const std::string sub = args.size() > 1 ? args[1] : "";
+    if (args.size() > 2 || (!sub.empty() && sub != "confirm" && sub != "cancel")) { say("usage: --restore-backup pending [confirm|cancel]"); return 2; }
+    hle::savebackup::RestoreRequest rq;
+    if (!hle::savebackup::queued_restore_info(root, &rq)) { say("No restore is queued for " + label + "."); return sub == "confirm" ? 1 : 0; }
+    if (sub == "cancel") {
+      hle::savebackup::cancel_queued_restore(root);
+      say("The queued restore of " + rq.folder + " was cancelled. Your save and your backups were not touched.");
+      return 0;
+    }
+    const std::string when = hle::profiles::format_time(rq.queued_at);
+    if (sub == "confirm") {
+      std::string err;
+      if (!hle::savebackup::renew_queued_restore(root, &err)) { say(err); return 1; }
+      say("The restore of " + rq.folder + " (queued " + when + ") is confirmed. It is applied the next time the game starts; your current save is backed up first.");
+      return 0;
+    }
+    say("A restore of " + rq.folder + " of " + label + " is queued (" + when + (rq.stamped ? "" : ", from the file's date") + ", " + std::to_string(rq.age_seconds / 3600) + " hours ago).");
+    if (rq.stale) say("It is older than " + std::to_string(hle::savebackup::kRestoreRequestMaxAgeHours) + " hours, so the game will NOT apply it by itself. Run --restore-backup pending confirm to apply it at the next start, or --restore-backup pending cancel to drop it.");
+    else say("It is applied the next time the game starts. Run --restore-backup pending cancel to drop it.");
+    return 0;
+  }
   size_t pick = 0;
   if (args.size() != 1) { say("--restore-backup takes one argument: latest, or a number from its list"); return 2; }
   if (args[0] != "latest") {

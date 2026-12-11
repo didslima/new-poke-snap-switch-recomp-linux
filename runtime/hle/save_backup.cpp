@@ -539,6 +539,17 @@ bool restore(const std::string& save_root, const std::string& folder, saveport::
 
 static fs::path pending_file(const std::string& save_root) { return P(backup_root(save_root)) / "restore.pending"; }
 
+// restore.pending: the backup folder name, then "queued <unix seconds>". Older versions wrote the name alone.
+static bool write_request(const std::string& save_root, const std::string& folder, int64_t when, std::string* E) {
+  std::error_code ec;
+  fs::create_directories(P(backup_root(save_root)), ec);
+  const fs::path tmp = pending_file(save_root).string() + ".tmp";
+  { std::ofstream f(tmp, std::ios::binary | std::ios::trunc); f << folder << "\nqueued " << (long long)when << "\n"; f.flush(); if (!f.good()) { fs::remove(tmp, ec); *E = "Could not write the restore request."; return false; } }
+  fs::rename(tmp, pending_file(save_root), ec);
+  if (ec) { fs::remove(tmp, ec); *E = "Could not write the restore request."; return false; }
+  return true;
+}
+
 bool queue_restore(const std::string& save_root, const std::string& folder, std::string* err) {
   std::string e2;
   std::string& E = err ? *err : e2;
@@ -546,11 +557,7 @@ bool queue_restore(const std::string& save_root, const std::string& folder, std:
   std::error_code ec;
   if (!fs::is_directory(P(backup_root(save_root)) / folder, ec)) { E = "That backup is gone."; return false; }
   fs::create_directories(P(backup_root(save_root)), ec);
-  const fs::path tmp = pending_file(save_root).string() + ".tmp";
-  { std::ofstream f(tmp, std::ios::binary | std::ios::trunc); f << folder << "\n"; f.flush(); if (!f.good()) { E = "Could not write the restore request."; return false; } }
-  fs::rename(tmp, pending_file(save_root), ec);
-  if (ec) { fs::remove(tmp, ec); E = "Could not write the restore request."; return false; }
-  return true;
+  return write_request(save_root, folder, (int64_t)std::time(nullptr), &E);
 }
 
 std::string queued_restore(const std::string& save_root) {
@@ -562,6 +569,42 @@ std::string queued_restore(const std::string& save_root) {
 }
 
 void cancel_queued_restore(const std::string& save_root) { std::error_code ec; fs::remove(pending_file(save_root), ec); }
+
+bool queued_restore_info(const std::string& save_root, RestoreRequest* out) {
+  const std::string name = queued_restore(save_root);
+  if (name.empty()) return false;
+  RestoreRequest r;
+  r.folder = name;
+  std::ifstream f(pending_file(save_root), std::ios::binary);
+  std::string l1, l2;
+  std::getline(f, l1);
+  if (std::getline(f, l2) && l2.rfind("queued ", 0) == 0) {
+    char* end = nullptr;
+    const long long t = std::strtoll(l2.c_str() + 7, &end, 10);
+    if (end != l2.c_str() + 7 && t > 0) { r.queued_at = t; r.stamped = true; }
+  }
+  const int64_t now = (int64_t)std::time(nullptr);
+  if (!r.stamped) {
+    std::error_code ec;
+    const auto ft = fs::last_write_time(pending_file(save_root), ec);
+    if (!ec) r.queued_at = now - (int64_t)std::chrono::duration_cast<std::chrono::seconds>(fs::file_time_type::clock::now() - ft).count();
+    else r.queued_at = now;   // unknown: do not call it old
+  }
+  r.age_seconds = std::max<int64_t>(0, now - r.queued_at);   // a clock that went backwards counts as brand new
+  r.stale = r.age_seconds > (int64_t)kRestoreRequestMaxAgeHours * 3600;
+  if (out) *out = r;
+  return true;
+}
+
+bool renew_queued_restore(const std::string& save_root, std::string* err) {
+  std::string e2;
+  std::string& E = err ? *err : e2;
+  const std::string name = queued_restore(save_root);
+  if (name.empty()) { E = "No restore is queued."; return false; }
+  std::error_code ec;
+  if (!fs::is_directory(P(backup_root(save_root)) / name, ec)) { E = "That backup is gone, so the request cannot be confirmed. Cancel it."; return false; }
+  return write_request(save_root, name, (int64_t)std::time(nullptr), &E);   // same name, new time; the safety backups are not touched
+}
 
 // Linux keeps the request until the restore has succeeded (a failure, a game still closing, or a kill in the middle leaves it for the next start; the
 // restore itself publishes a new generation atomically and takes a safety backup first, so a retry is safe). The Windows build keeps upstream's
@@ -576,6 +619,15 @@ void apply_queued_restore() {
   const std::string root = config().save_root;
   const std::string name = queued_restore(root);
   if (name.empty()) return;
+  RestoreRequest req;
+  if (kKeepRequestUntilDone && queued_restore_info(root, &req) && req.stale) {
+    // not applied, not deleted: the request, the backup it names and every safety backup stay exactly as they are
+    const std::string when = profiles::format_time(req.queued_at);
+    log("save restore: NOT applied: the request to restore %s was made %s (%lld hours ago%s), longer ago than the %d hours a request stays valid. Your save is unchanged. "
+        "To apply it anyway run --restore-backup pending confirm, then start again; to drop it run --restore-backup pending cancel (or delete %s)",
+        name.c_str(), when.c_str(), (long long)(req.age_seconds / 3600), req.stamped ? "" : ", from the file's date", kRestoreRequestMaxAgeHours, S(pending_file(root)).c_str());
+    return;
+  }
   if (!kKeepRequestUntilDone) cancel_queued_restore(root);   // one try: a restore that fails must not run again at every start
   std::string err;
   bool running = false;
