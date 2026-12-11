@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 // `--mods` on Linux (host/linux/mods_cli_linux.cpp over runtime/mods/mods_core.cpp): the folder it picks, and the behaviours that only exist on a
 // case-sensitive file system. The command's own logic (list/conflicts/order/move/enable/disable) is covered by tests/mods/mods_tests.cpp.
+#include <signal.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <cstdio>
@@ -12,11 +14,13 @@
 
 #include "linux/mods_cli_linux.h"
 #include "hle/hle_config.h"
+#include "hle/json_lite.h"
 #include "mods/mods_core.h"
 
 namespace fs = std::filesystem;
 extern "C" void os_get_stats(void*) {}
 static int g_n = 0, g_fail = 0;
+#define CHECK_EQ(a, b) do { ++g_n; const auto va = (a); const auto vb = (b); if (!(va == vb)) { ++g_fail; std::printf("FAIL %s:%d: %s == %s (got %lld vs %lld)\n", __FILE__, __LINE__, #a, #b, (long long)va, (long long)vb); } } while (0)
 #define CHECK(c) do { ++g_n; if (!(c)) { ++g_fail; std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)
 
 static void put(const fs::path& p, const std::string& s) { fs::create_directories(p.parent_path()); std::ofstream(p, std::ios::binary) << s; }
@@ -93,22 +97,13 @@ int main() {
 
   // 6. a mods.json that cannot be read is never replaced (audit F2): the bytes stay exactly as they were, the exit status is nonzero, the message names the
   //    file and the problem, and no temporary file is left. Every command that writes is checked; the read-only ones still work.
+  const std::vector<std::string> writers[] = {{"enable", "aa"}, {"disable", "bb"}, {"order", "bb", "aa"}, {"move", "bb", "top"}};
+  const fs::path m2 = base / "m2";
+  auto tmp_files = [&](const fs::path& d) { int n = 0; for (auto& e : fs::directory_iterator(d)) if (e.path().extension() == ".tmp") ++n; return n; };
+  auto reset_packs = [&](const fs::path& d) { for (const char* id : {"aa", "bb"}) put(d / id / "pack.json", std::string("{\"name\":\"Pack ") + id + "\"}"); };
   {
-    const fs::path m2 = base / "m2";
     setenv("SNAP_MODS_DIR", m2.c_str(), 1);
-    for (const char* id : {"aa", "bb"}) put(m2 / id / "pack.json", std::string("{\"name\":\"Pack ") + id + "\"}");
-    const std::string valid =
-        "// a note\n{\"note\": \"keep me\", \"extra\": {\"k\": [1, 2, 3]}, \"packs\": [{\"id\":\"aa\",\"enabled\":true,\"comment\":\"x\"}, \"bb\"]}";
-    // 6a. valid file: modified, other keys kept, status 0
-    put(m2 / "mods.json", valid);
-    o = run({"disable", "aa"}, &code);
-    CHECK(code == 0);
-    std::string after = get(m2 / "mods.json");
-    CHECK(has(after, "\"note\": \"keep me\"") && has(after, "\"extra\"") && has(after, "[1, 2, 3]"));   // unknown keys and the note survive
-    CHECK(has(after, "\"id\": \"aa\"") && has(after, "\"enabled\": false") && has(after, "\"id\": \"bb\""));
-    CHECK(!fs::exists(m2 / "mods.json.tmp"));
-    o = run({"list"}, &code);
-    CHECK(code == 0 && has(o, "[off] aa") && has(o, "[on ] bb"));
+    reset_packs(m2);
     // 6b. malformed files of several kinds, each against every writing command
     const std::pair<const char*, std::string> bad[] = {
         {"trailing comma", "{\"note\": \"keep\", \"packs\": [{\"id\": \"aa\", \"enabled\": true},], \"x\": 1}"},
@@ -119,28 +114,28 @@ int main() {
         {"empty file", ""},
         {"garbage", "\x01\x02 not json at all \xff"},
     };
-    const std::vector<std::string> writers[] = {{"enable", "aa"}, {"disable", "bb"}, {"order", "bb", "aa"}, {"move", "bb", "top"}};
     for (const auto& b : bad) {
       for (const auto& w : writers) {
         put(m2 / "mods.json", b.second);
-        o = run(w, &code);
+        std::string o = run(w, &code);
         CHECK(code != 0);                                          // nonzero status
         CHECK(get(m2 / "mods.json") == b.second);                  // byte for byte
         CHECK(has(o, "mods.json") && (has(o, "not valid JSON") || has(o, "not an object")));   // names the file and the problem
         CHECK(has(o, "was not changed"));
         CHECK(!has(o, "mods.json saved"));                         // never reports success
-        CHECK(!fs::exists(m2 / "mods.json.tmp"));
+        CHECK_EQ(tmp_files(m2), 0);
       }
       put(m2 / "mods.json", b.second);
-      o = run({"list"}, &code);                                    // a read-only command still works, and says what is wrong
+      std::string o = run({"list"}, &code);                        // a read-only command still works
       CHECK(code == 0);
       CHECK(get(m2 / "mods.json") == b.second);
     }
     put(m2 / "mods.json", bad[0].second);
-    o = run({"enable", "aa"}, &code);
+    std::string o = run({"enable", "aa"}, &code);
     CHECK(has(o, "offset"));                                       // where the parser stopped
-    // 6c. a file that exists but cannot be read is refused too (not treated as "absent")
+    // an unreadable file is refused too (not treated as "absent")
     if (geteuid() != 0) {
+      const std::string valid = "{\"packs\": [\"aa\"]}";
       put(m2 / "mods.json", valid);
       fs::permissions(m2 / "mods.json", fs::perms::none, fs::perm_options::replace);
       o = run({"disable", "aa"}, &code);
@@ -148,10 +143,210 @@ int main() {
       fs::permissions(m2 / "mods.json", fs::perms::owner_read | fs::perms::owner_write, fs::perm_options::replace);
       CHECK(get(m2 / "mods.json") == valid);
     }
-    // 6d. no mods.json at all: it is created
+    // no mods.json at all: it is created
     fs::remove(m2 / "mods.json");
     o = run({"enable", "aa"}, &code);
-    CHECK(code == 0 && fs::exists(m2 / "mods.json"));
+    CHECK(code == 0 && fs::exists(m2 / "mods.json") && has(get(m2 / "mods.json"), "\"id\": \"aa\""));
+  }
+
+  // 6c. (N3) a valid file is edited by replacing only the "packs" value: everything around it stays byte for byte, and what cannot be kept is refused.
+  //     Every case runs against all four writing commands.
+  {
+    auto split = [](const std::string& t, std::string* pre, std::string* post) {   // text before the packs value and after it (the value is a [ ... ])
+      const size_t k = t.rfind("\"packs\"");   // the top-level one is the last in these files
+      const size_t open = t.find('[', k);
+      size_t depth = 0, e = open;
+      for (; e < t.size(); ++e) { if (t[e] == '[') ++depth; if (t[e] == ']' && --depth == 0) { ++e; break; } }
+      *pre = t.substr(0, open); *post = t.substr(e);
+    };
+    struct Keep { const char* what; std::string text; };
+    const Keep keep[] = {
+        {"comments", "// top comment\n{ // after the brace\n  \"note\": \"n\", // trailing\n  \"packs\": [\"aa\"]\n  // last line\n}\n// after the object\n"},
+        {"decimal 0.123456789", "{\"ratio\": 0.123456789, \"packs\": [\"aa\"], \"after\": 1.50}"},
+        {"large integer", "{\"big\": 12345678901234567890, \"tiny\": 1e-9, \"neg\": -0.0, \"packs\": [\"aa\"]}"},
+        {"surrogate-pair escapes and raw emoji", "{\"u\": \"caf\\u00e9 \\ud83d\\ude00\", \"raw\": \"\xc3\xa9 \xf0\x9f\x98\x80\", \"packs\": [\"aa\"]}"},
+        {"unknown nested objects and arrays", "{\"cfg\": {\"packs\": [1, 2], \"deep\": {\"a\": [[], {}, [{\"packs\": 3}]]}}, \"list\": [1, \"two\", null, true], \"packs\": [\"aa\"]}"},
+        {"unknown keys and notes", "{\"_note\": \"hand edited\", \"version\": 3, \"packs\": [{\"id\": \"aa\", \"enabled\": true}], \"z\": null}"},
+        {"tabs, CRLF and odd spacing", "{\r\n\t\"a\"  :1 ,\r\n\r\n\t\"packs\" :\t[ \"aa\" ]  ,\r\n\t\"b\":\t[1,2,\r\n3]\r\n}\r\n"},
+        {"invalid UTF-8 in another string", "{\"x\": \"\xff\xfe\xc3\", \"packs\": [\"aa\"]}"},
+        {"escaped key spelling", "{\"pa\\u0063ks\": [\"aa\"], \"k\": 1}"},
+        {"packs listed first", "{\"packs\": [\"aa\"], \"tail\": {\"x\": [1]}}"},
+        {"no packs key yet", "{\"note\": \"only a note\", // c\n \"n\": 12345678901234567890}"},
+        {"empty object", "{}"},
+        {"empty object with a comment", "{ // nothing yet\n}\n"},
+    };
+    for (const Keep& k : keep) {
+      for (const auto& w : writers) {
+        const int fail0 = g_fail;
+        struct Say { int f0; const char* what; const std::string& cmd; const fs::path f; ~Say() { if (g_fail != f0) std::printf("    ^ case [%s], command %s; file now:\n%s\n    ----\n", what, cmd.c_str(), get(f).c_str()); } } say{fail0, k.what, w[0], m2 / "mods.json"};
+        put(m2 / "mods.json", k.text);
+        std::string o = run(w, &code);
+        const std::string after = get(m2 / "mods.json");
+        CHECK(code == 0);
+        if (code != 0) std::printf("    [%s] %s", k.what, o.c_str());
+        CHECK_EQ(tmp_files(m2), 0);
+        std::string pre, post, pre2, post2;
+        if (k.text.find("\"packs\"") != std::string::npos && k.text.find("pa\\u0063ks") == std::string::npos) {
+          // the key and the value as the file spells them: bytes outside the list are the same
+          split(k.text, &pre, &post);
+          split(after, &pre2, &post2);
+          CHECK(pre == pre2);
+          CHECK(post == post2);
+        } else if (k.text.find("pa\\u0063ks") != std::string::npos) {
+          CHECK(after.compare(0, 16, "{\"pa\\u0063ks\": [") == 0 && has(after, "\"k\": 1}"));
+        } else {   // inserted: the old text is still all there, in order
+          CHECK(has(after, "\"packs\":"));
+          for (const char* piece : {"only a note", "// c", "12345678901234567890", "// nothing yet"}) if (has(k.text, piece)) CHECK(has(after, piece));
+        }
+        // the whole old text minus the packs value must survive: check the pieces a lossy writer loses
+        for (const char* piece : {"// top comment", "// after the brace", "// trailing", "// last line", "// after the object", "0.123456789", "1.50", "12345678901234567890",
+                                  "1e-9", "-0.0", "\\ud83d\\ude00", "\xf0\x9f\x98\x80", "\"deep\"", "\"hand edited\"", "\xff\xfe\xc3", "\r\n\t\"b\":\t[1,2,\r\n3]\r\n}",
+                                  "\xEF\xBB\xBF{"})
+          if (has(k.text, piece)) CHECK(has(after, piece));
+        std::string o2 = run({"list"}, &code);
+        CHECK(code == 0 && !has(o2, "not valid"));
+        // and the order really changed
+        if (w[0] == "disable") CHECK(has(o2, "[off] bb") || has(o2, "[off] aa"));
+        if (w[0] == "enable" && w[1] == "aa") CHECK(has(o2, "[on ] aa"));
+      }
+    }
+    // refused: the old bytes stay, nothing is written, the reason says what would have been lost
+    const std::pair<const char*, std::string> refused[] = {
+        {"packs twice", "{\"packs\": [\"aa\"], \"x\": 1, \"packs\": [\"bb\"]}"},
+        {"comment inside packs", "{\"packs\": [\"aa\", // keep me\n \"bb\"]}"},
+        {"extra key in an entry", "{\"packs\": [{\"id\": \"aa\", \"enabled\": true, \"comment\": \"hand written\"}]}"},
+        {"enabled is not a boolean", "{\"packs\": [{\"id\": \"aa\", \"enabled\": 1}]}"},
+        {"entry without an id", "{\"packs\": [{\"enabled\": true}]}"},
+        {"id is a number", "{\"packs\": [7]}"},
+        {"surrogate escape in an id", "{\"packs\": [\"aa\", \"x\\ud83d\\ude00\"]}"},
+        {"packs is an object", "{\"packs\": {\"aa\": true}}"},
+        {"packs is null", "{\"packs\": null, \"n\": 1}"},
+        {"byte order mark (the reader does not accept one)", "\xEF\xBB\xBF{\"n\": 1, \"packs\": [\"aa\"]}"},
+    };
+    for (const auto& r : refused) {
+      for (const auto& w : writers) {
+        put(m2 / "mods.json", r.second);
+        std::string o = run(w, &code);
+        CHECK(code != 0);
+        CHECK(get(m2 / "mods.json") == r.second);
+        CHECK(has(o, "mods.json") && (has(o, "left exactly as it is") || has(o, "was not changed")));
+        CHECK(!has(o, "mods.json saved"));
+        CHECK_EQ(tmp_files(m2), 0);
+        if (code == 0) std::printf("    [%s] was not refused: %s", r.first, o.c_str());
+      }
+    }
+    // a file mode survives
+    if (geteuid() != 0) {
+      put(m2 / "mods.json", "{\"packs\": [\"aa\"]}");
+      fs::permissions(m2 / "mods.json", fs::perms::owner_read | fs::perms::owner_write, fs::perm_options::replace);
+      run({"disable", "aa"}, &code);
+      CHECK(code == 0 && (fs::status(m2 / "mods.json").permissions() & fs::perms::all) == (fs::perms::owner_read | fs::perms::owner_write));
+    }
+  }
+
+  // 6d. (N8) links, other kinds of file, leftovers, concurrent writers, a changed or vanished file
+  {
+    const fs::path m4 = base / "m4", out = base / "outside";
+    setenv("SNAP_MODS_DIR", m4.c_str(), 1);
+    reset_packs(m4);
+    put(out / "real.json", "{\"packs\": [\"aa\"], \"note\": \"outside\"}");
+    // a link to a valid file in the same folder, and to one outside it
+    put(m4 / "inside.json", "{\"packs\": [\"aa\"]}");
+    for (const char* target : {"inside.json", "outside"}) {
+      fs::remove(m4 / "mods.json");
+      fs::create_symlink(std::string(target) == "outside" ? out / "real.json" : fs::path("inside.json"), m4 / "mods.json");
+      const std::string t0 = std::string(target) == "outside" ? get(out / "real.json") : get(m4 / "inside.json");
+      for (const auto& w : writers) {
+        std::string o = run(w, &code);
+        CHECK(code != 0);
+        CHECK(has(o, "symbolic link"));
+        CHECK(fs::is_symlink(m4 / "mods.json"));
+        CHECK((std::string(target) == "outside" ? get(out / "real.json") : get(m4 / "inside.json")) == t0);
+        CHECK_EQ(tmp_files(m4), 0);
+      }
+      std::string o = run({"list"}, &code);   // reading through the link is fine
+      CHECK(code == 0);
+    }
+    // a dangling link is a link, not "no file": nothing is created behind it
+    fs::remove(m4 / "mods.json");
+    fs::create_symlink(out / "does-not-exist.json", m4 / "mods.json");
+    for (const auto& w : writers) {
+      std::string o = run(w, &code);
+      CHECK(code != 0 && has(o, "symbolic link"));
+      CHECK(fs::is_symlink(m4 / "mods.json") && !fs::exists(out / "does-not-exist.json"));
+    }
+    // a directory, and a fixed-name leftover from an older version that must not be touched
+    fs::remove(m4 / "mods.json");
+    fs::create_directory(m4 / "mods.json");
+    { std::string o = run({"enable", "aa"}, &code); CHECK(code != 0 && has(o, "not a regular file")); }
+    fs::remove(m4 / "mods.json");
+    put(m4 / "mods.json", "{\"packs\": [\"aa\"]}");
+    put(m4 / "mods.json.tmp", "an old leftover");
+    { std::string o = run({"disable", "aa"}, &code); CHECK(code == 0); }
+    CHECK(get(m4 / "mods.json.tmp") == "an old leftover");
+    fs::remove(m4 / "mods.json.tmp");
+    // the file changes between being read and being replaced: refused, the other writer's bytes stand
+    {
+      static std::string g_other;
+      g_other = "{\"packs\": [\"bb\"], \"by\": \"someone else, longer than the original\"}";
+      static fs::path g_f;
+      g_f = m4 / "mods.json";
+      put(g_f, "{\"packs\": [\"aa\"]}");
+      mods::set_test_hook_before_replace([](const std::string&) { std::ofstream(g_f, std::ios::binary | std::ios::trunc) << g_other; });
+      std::string o = run({"disable", "aa"}, &code);
+      mods::set_test_hook_before_replace(nullptr);
+      CHECK(code != 0 && has(o, "changed while it was being edited"));
+      CHECK(get(g_f) == g_other);
+      CHECK_EQ(tmp_files(m4), 0);
+    }
+    // the replace fails (the finished temporary file is gone): the original stays, nothing is left, the command says so
+    {
+      const std::string orig = "{\"packs\": [\"aa\", \"bb\"], \"k\": 1}";
+      put(m4 / "mods.json", orig);
+      mods::set_test_hook_before_replace([](const std::string& tmp) { fs::remove(tmp); });
+      std::string o = run({"disable", "aa"}, &code);
+      mods::set_test_hook_before_replace(nullptr);
+      CHECK(code != 0 && has(o, "could not replace"));
+      CHECK(get(m4 / "mods.json") == orig);
+      CHECK_EQ(tmp_files(m4), 0);
+    }
+    // concurrent writers: three processes edit the same file at once, 40 times each. The file is always whole JSON, no temporary file is left, no
+    // name is ever reused, and a writer that finds the file changed under it says so (exit 1) instead of overwriting.
+    {
+      put(m4 / "mods.json", "{\"note\": \"concurrent\", \"packs\": [\"aa\", \"bb\"]}");
+      std::fflush(nullptr);
+      std::vector<pid_t> kids;
+      for (int c = 0; c < 3; ++c) {
+        const pid_t pid = fork();
+        if (pid == 0) {
+          int bad = 0;
+          for (int i = 0; i < 40; ++i) {
+            int rc = 0;
+            const std::string o = run({(i + c) % 2 ? "enable" : "disable", c % 2 ? "aa" : "bb"}, &rc);
+            if (rc != 0 && !has(o, "changed while it was being edited")) ++bad;
+          }
+          _exit(bad ? 3 : 0);
+        }
+        kids.push_back(pid);
+      }
+      int failed = 0;
+      for (pid_t k : kids) { int st = 0; waitpid(k, &st, 0); if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) ++failed; }
+      CHECK_EQ(failed, 0);
+      const std::string fin = get(m4 / "mods.json");
+      hle::Json j; std::string pe;
+      CHECK(hle::json_parse(fin, j, pe) && j.type == hle::Json::Obj && j.get("note") && j.get("packs") && j.get("packs")->a.size() == 2);
+      CHECK_EQ(tmp_files(m4), 0);
+    }
+    // a folder that cannot be written to: refused, original intact, no leftover
+    if (geteuid() != 0) {
+      put(m4 / "mods.json", "{\"packs\": [\"aa\"]}");
+      fs::permissions(m4, fs::perms::owner_read | fs::perms::owner_exec, fs::perm_options::replace);
+      std::string o = run({"disable", "aa"}, &code);
+      fs::permissions(m4, fs::perms::owner_all, fs::perm_options::replace);
+      CHECK(code != 0 && get(m4 / "mods.json") == "{\"packs\": [\"aa\"]}");
+      CHECK_EQ(tmp_files(m4), 0);
+    }
+    setenv("SNAP_MODS_DIR", (base / "m").c_str(), 1);
   }
 
   // 7. case-sensitive collisions (this file system tells "foo" from "Foo"): refused, named, nothing written or lost

@@ -78,9 +78,15 @@ struct OrderEntry {
 // The packs a player can order, in priority order: the packs mods.json lists that exist on disk, then packs on disk that it
 // does not list (off). "native-options" (the game's own settings tab) is never in it.
 std::vector<OrderEntry> list_order(const std::string& root, std::vector<std::string>& warnings);
-// Writes mods.json from `visible` (as list_order returned it, reordered or with flags changed), then the entries the list
-// does not show (native-options, packs whose folder is missing) as they were. Other keys of mods.json are kept. False + err on failure.
+// Writes the "packs" list of mods.json from `visible` (as list_order returned it, reordered or with flags changed), then the entries the list
+// does not show (native-options, packs whose folder is missing) as they were. Only the bytes of that one value are replaced: every other key, comment,
+// number, escape and space of the file stays exactly as it was. When that is not possible without losing something (the file is not valid JSON or not an
+// object, is a link, has "packs" twice, a comment or an unknown key inside "packs", or two pack ids differ only in capitals) nothing is written, the file
+// keeps its bytes, and false + err says why. The new file is written next to it under a unique name, flushed, and renamed over it only if the file is
+// still the one that was read. docs/mods.md "Linux".
 bool save_order(const std::string& root, const std::vector<OrderEntry>& visible, std::string* err);
+// Tests only: called with the path of the finished temporary file just before it replaces mods.json (nullptr: none).
+void set_test_hook_before_replace(void (*hook)(const std::string& tmp_path));
 // Command line: `--mods list|conflicts|order|move|enable|disable ...` (docs/mods.md). Returns the text to print and sets
 // *code (0 ok, 1 failed, 2 bad arguments). Changes mods.json only for order, move, enable and disable.
 std::string cli(const std::string& root, const std::vector<std::string>& args, int* code);

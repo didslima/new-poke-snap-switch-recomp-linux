@@ -82,11 +82,22 @@ The Linux build has the `--mods` command (`list`, `conflicts`, `order`, `move`, 
 and edits `mods.json`, but **does not load or apply packs when the game runs** yet. What the command prints is the order a build that loads packs would use.
 
 - The mods folder is `$SNAP_MODS_DIR`, else `$XDG_DATA_HOME/SnapRecomp/mods` (`~/.local/share/SnapRecomp/mods`). `--data-dir` does not move it.
-- An edit **never replaces a `mods.json` it cannot read**. If the file is not valid JSON (a trailing comma, a missing bracket) or is not an object, the command
-  prints the file, the parse problem and its offset, exits with status 1 and leaves the file byte for byte as it was. Fix or delete it, then run the command again.
-  Keys other than `packs` (notes, unknown settings) are kept when the file is valid.
-- Pack ids are matched without regard to case (as on Windows). Two packs whose folders differ only in capitals (`foo` and `Foo`) cannot both be ordered, so the
-  command refuses to save, names both, and changes nothing. Rename one of them.
+- **What an edit changes:** only the bytes of the top-level `"packs"` value. Every other key, `//` comment, number (`0.123456789`, `12345678901234567890`),
+  `\uXXXX` escape (surrogate pairs included), raw byte and space of the file stays exactly as written. If `"packs"` is not there yet it is added after the last
+  key. The list itself is rewritten as `{"id": ..., "enabled": ...}` entries, one per line.
+- **What it refuses (nothing is written, the file keeps its bytes, the exit status is 1, the message names the file and the reason):**
+  - a file that is not valid JSON (a trailing comma, a missing bracket; the offset is given), is not an object, or starts with a byte order mark;
+  - a `mods.json` that is a symbolic link (also a dangling one) or not a regular file. Edit the file the link points to, or replace the link with a file;
+  - `"packs"` twice at the top level (which one counts is unclear);
+  - a `"packs"` list that would lose something when written again: a `//` comment inside it, an entry with keys other than `id`/`folder`/`enabled`, an
+    `enabled` that is not true/false, an id that is not text, an id written as a surrogate-pair escape, or `"packs"` that is not a list;
+  - two packs whose ids differ only in capitals (`foo` and `Foo`): ids are matched without case, as on Windows, so the command names both and changes nothing.
+    Rename one of them. `--mods list` still works and warns.
+- **How it is written:** the new file is created next to `mods.json` under a name nobody else has (exclusive create, no links followed), flushed, checked to read
+  back as the old file with only `"packs"` changed, and renamed over `mods.json` only if `mods.json` is still the file that was read (same inode, size and time).
+  If it changed in between, the command says so and writes nothing; run it again. The mode of the file is kept. Two commands running at once cannot corrupt the
+  file; one of them may be told the file changed. On any failure the temporary file is removed.
+  Not done: a missing `fsync` of the folder on Windows, and a hand edit that lands in the few microseconds between the last check and the rename is not detected.
 
 ## Conflicts
 

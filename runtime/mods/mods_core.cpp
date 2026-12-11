@@ -8,7 +8,14 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <random>
 #include <sstream>
+#ifndef _WIN32
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <cerrno>
+#endif
 
 #include "../hle/json_lite.h"
 #include "../hle/zip_read.h"
@@ -445,25 +452,249 @@ std::vector<OrderEntry> list_order(const std::string& root, std::vector<std::str
   return v;
 }
 
-// Saving never guesses. If mods.json exists and cannot be read as a JSON object, or two pack ids differ only in capitals (ids are matched without
-// case, so one of them would silently drop out of the order), nothing is written and the reason is returned. The old file is never replaced
-// in those cases: the bytes on disk stay exactly as they were.
+// ---- Saving the order: a text edit of the "packs" value, nothing else is rewritten ----------------------------------------------------------------
+//
+// mods.json belongs to the player. The JSON reader here is lossy (comments, numbers beyond a double, \u surrogate pairs), so the file is never parsed and
+// written back. The one value that changes, the top-level "packs", is found in the original text and only its bytes are replaced; every other byte, comment,
+// number, escape and space stays as it was. When that cannot be done without losing something, nothing is written and the reason is returned:
+//   - the file is unreadable, not JSON, not an object, a link or not a regular file;
+//   - "packs" appears twice at the top level (which one counts is ambiguous);
+//   - the "packs" list holds something that would not survive being written again: a comment, an entry with keys other than id/folder/enabled, a
+//     non-text id, a non-boolean "enabled", a surrogate-pair escape in an id;
+//   - two pack ids differ only in capitals (ids are matched without case, so one would drop out).
+
+namespace {
+
+struct TextScan {
+  const std::string& t;
+  size_t i = 0;
+  int comments = 0;   // `//` comments skipped so far
+  bool ok = true;
+  explicit TextScan(const std::string& text) : t(text) {}
+  void ws() {
+    while (i < t.size()) {
+      const char c = t[i];
+      if (c == ' ' || c == '\t' || c == '\n' || c == '\r') ++i;
+      else if (c == '/' && i + 1 < t.size() && t[i + 1] == '/') { ++comments; while (i < t.size() && t[i] != '\n') ++i; }
+      else break;
+    }
+  }
+  // a string: returns its decoded text the way hle::JsonParser reads it (only used to compare keys with "packs")
+  bool str(std::string* out) {
+    ++i;   // opening quote
+    while (i < t.size() && t[i] != '"') {
+      char c = t[i++];
+      if (c == '\\') {
+        if (i >= t.size()) return false;
+        const char e = t[i++];
+        if (e == 'u') {
+          if (t.size() - i < 4) return false;
+          const unsigned cp = (unsigned)std::strtoul(t.substr(i, 4).c_str(), nullptr, 16);
+          i += 4;
+          if (out) *out += cp < 0x80 ? (char)cp : '\x01';
+        } else if (out) {
+          *out += e == 'n' ? '\n' : e == 't' ? '\t' : e == 'r' ? '\r' : e == 'b' ? '\b' : e == 'f' ? '\f' : e;
+        }
+      } else if (out) *out += c;
+    }
+    if (i >= t.size()) return false;
+    ++i;
+    return true;
+  }
+  bool value(int depth) {
+    if (depth > 64 || i >= t.size()) return false;
+    const char c = t[i];
+    if (c == '"') return str(nullptr);
+    if (c == '{' || c == '[') {
+      const char close = c == '{' ? '}' : ']';
+      ++i; ws();
+      if (i < t.size() && t[i] == close) { ++i; return true; }
+      for (;;) {
+        ws();
+        if (c == '{') {
+          if (i >= t.size() || t[i] != '"' || !str(nullptr)) return false;
+          ws();
+          if (i >= t.size() || t[i] != ':') return false;
+          ++i; ws();
+        }
+        if (!value(depth + 1)) return false;
+        ws();
+        if (i < t.size() && t[i] == ',') { ++i; continue; }
+        if (i < t.size() && t[i] == close) { ++i; return true; }
+        return false;
+      }
+    }
+    const size_t b = i;   // number or word: up to the next delimiter
+    while (i < t.size() && std::strchr(",]} \t\r\n", t[i]) == nullptr && !(t[i] == '/' && i + 1 < t.size() && t[i + 1] == '/')) ++i;
+    return i > b;
+  }
+};
+
+struct PacksSpot {
+  int count = 0;                       // how many top-level "packs" members
+  size_t vbegin = 0, vend = 0;         // the value of the first one
+  bool comment_inside = false;
+  size_t open = 0, close = 0;          // the top-level { and }
+  size_t last_end = 0;                 // end of the last member's value (0: no members)
+};
+
+bool find_packs(const std::string& t, PacksSpot* out) {
+  TextScan sc(t);
+  if (t.compare(0, 3, "\xEF\xBB\xBF") == 0) sc.i = 3;
+  sc.ws();
+  if (sc.i >= t.size() || t[sc.i] != '{') return false;
+  out->open = sc.i++;
+  sc.ws();
+  if (sc.i < t.size() && t[sc.i] == '}') { out->close = sc.i; return true; }
+  for (;;) {
+    sc.ws();
+    std::string key;
+    if (sc.i >= t.size() || t[sc.i] != '"' || !sc.str(&key)) return false;
+    sc.ws();
+    if (sc.i >= t.size() || t[sc.i] != ':') return false;
+    ++sc.i; sc.ws();
+    const size_t vb = sc.i;
+    const int c0 = sc.comments;
+    if (!sc.value(1)) return false;
+    out->last_end = sc.i;
+    if (key == "packs") {
+      if (out->count++ == 0) { out->vbegin = vb; out->vend = sc.i; out->comment_inside = sc.comments != c0; }
+    }
+    sc.ws();
+    if (sc.i < t.size() && t[sc.i] == ',') { ++sc.i; continue; }
+    if (sc.i < t.size() && t[sc.i] == '}') { out->close = sc.i; return true; }
+    return false;
+  }
+}
+
+// Why the existing "packs" value cannot be replaced without losing something ("" when it can).
+std::string packs_not_replaceable(const hle::Json& doc, const PacksSpot& sp) {
+  const hle::Json* packs = doc.get("packs");
+  if (!packs) return "";
+  if (packs->type != hle::Json::Arr) return "\"packs\" is not a list";
+  if (sp.comment_inside) return "the \"packs\" list contains a // comment that would be lost";
+  auto bad_id = [](const std::string& id) {
+    if (id.empty()) return true;
+    for (size_t k = 0; k + 1 < id.size(); k++) if ((unsigned char)id[k] == 0xED && (unsigned char)id[k + 1] >= 0xA0) return true;   // a surrogate escape, read back as garbage
+    return false;
+  };
+  for (const hle::Json& e : packs->a) {
+    if (e.type == hle::Json::Str) { if (bad_id(e.s)) return "an id in \"packs\" cannot be written back exactly"; continue; }
+    if (e.type != hle::Json::Obj) return "an entry of \"packs\" is neither a pack id nor an object";
+    bool has_id = false;
+    for (const auto& kv : e.o) {
+      if (kv.first == "id" || kv.first == "folder") {
+        if (kv.second.type != hle::Json::Str || bad_id(kv.second.s)) return "an id in \"packs\" cannot be written back exactly";
+        has_id = true;
+      } else if (kv.first == "enabled") {
+        if (kv.second.type != hle::Json::Bool) return "an \"enabled\" in \"packs\" is not true or false";
+      } else {
+        return "an entry of \"packs\" has the key \"" + kv.first + "\", which would be lost";
+      }
+    }
+    if (!has_id) return "an entry of \"packs\" has no id";
+  }
+  return "";
+}
+
+struct FileIdent {
+  bool present = false;
+  uintmax_t size = 0;
+  fs::file_time_type mtime{};
+  unsigned long long ino = 0, dev = 0;
+};
+
+// lstat: a link, even a dangling one, is a link and not "absent"
+bool identify(const fs::path& f, FileIdent* id, std::string* why) {
+  std::error_code ec;
+  const fs::file_status st = fs::symlink_status(f, ec);
+  if (st.type() == fs::file_type::not_found) { *id = FileIdent(); return true; }
+  if (ec) { *why = "cannot look at " + f.string() + ": " + ec.message(); return false; }
+  if (st.type() == fs::file_type::symlink) { *why = f.string() + " is a symbolic link; it was not changed. Edit the file it points to yourself, or replace the link with a plain file"; return false; }
+  if (st.type() != fs::file_type::regular) { *why = f.string() + " is not a regular file; it was not changed"; return false; }
+  id->present = true;
+  id->size = fs::file_size(f, ec);
+  id->mtime = fs::last_write_time(f, ec);
+  if (ec) { *why = "cannot look at " + f.string() + ": " + ec.message(); return false; }
+#ifndef _WIN32
+  struct stat sb;
+  if (::lstat(f.c_str(), &sb) == 0) { id->ino = (unsigned long long)sb.st_ino; id->dev = (unsigned long long)sb.st_dev; }
+#endif
+  return true;
+}
+bool same_ident(const FileIdent& a, const FileIdent& b) { return a.present == b.present && a.size == b.size && a.mtime == b.mtime && a.ino == b.ino && a.dev == b.dev; }
+
+// A new file that nobody else can have made (O_EXCL), that is not a link (O_NOFOLLOW), with its bytes on disk before it is used.
+// 0 = written, 1 = that name is taken (try another), 2 = failed (`why` says why)
+int write_new_file(const fs::path& p, const std::string& data, unsigned mode, std::string* why) {
+#ifdef _WIN32
+  (void)mode;
+  std::error_code ec;
+  if (fs::exists(fs::symlink_status(p, ec))) return 1;
+  std::ofstream o(p, std::ios::binary);
+  o << data;
+  o.flush();
+  if (!o) { *why = "could not write " + p.string(); return 2; }
+  return 0;
+#else
+  const int fd = ::open(p.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, (mode_t)mode);
+  if (fd < 0) { if (errno == EEXIST) return 1; *why = "could not create " + p.string() + ": " + std::strerror(errno); return 2; }
+  size_t done = 0;
+  while (done < data.size()) {
+    const ssize_t n = ::write(fd, data.data() + done, data.size() - done);
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) { *why = "could not write " + p.string() + ": " + std::strerror(errno); ::close(fd); ::unlink(p.c_str()); return 2; }
+    done += (size_t)n;
+  }
+  (void)::fchmod(fd, (mode_t)mode);
+  if (::fsync(fd) != 0) { *why = "could not flush " + p.string() + ": " + std::strerror(errno); ::close(fd); ::unlink(p.c_str()); return 2; }
+  ::close(fd);
+  return 0;
+#endif
+}
+
+fs::path unique_tmp(const fs::path& f) {
+  static unsigned counter = 0;
+  std::random_device rd;
+#ifdef _WIN32
+  const unsigned long long pid = 0;
+#else
+  const unsigned long long pid = (unsigned long long)::getpid();
+#endif
+  char b[64];
+  std::snprintf(b, sizeof b, ".%llx-%08x-%u.tmp", pid, (unsigned)rd(), ++counter);
+  return fs::path(f.string() + b);
+}
+
+void (*g_before_replace)(const std::string&) = nullptr;
+
+}  // namespace
+
+void set_test_hook_before_replace(void (*hook)(const std::string&)) { g_before_replace = hook; }
+
 bool save_order(const std::string& root, const std::vector<OrderEntry>& visible, std::string* err) {
   auto refuse = [&](const std::string& m) { if (err) *err = m; return false; };
-  const fs::path f = fs::path(root) / "mods.json", tmp = fs::path(root) / "mods.json.tmp";
-  std::error_code ec;
+  const fs::path f = fs::path(root) / "mods.json";
+  std::string why;
+  FileIdent before;
+  if (!identify(f, &before, &why)) return refuse(why);
+  std::string text;
   hle::Json doc = hle::Json::object();
-  const bool present = fs::exists(f, ec) || (ec && ec != std::errc::no_such_file_or_directory);   // an error other than "not there" is not "absent"
-  if (present) {
-    std::string txt, perr;
-    if (!read_text(f, &txt)) return refuse("could not read " + f.string() + ", so it was left as it is");
+  if (before.present) {
+    if (!read_text(f, &text)) return refuse("could not read " + f.string() + ", so it was left as it is");
+    std::string perr;
     hle::Json old;
-    if (!hle::json_parse(txt, old, perr))
+    if (!hle::json_parse(text, old, perr))
       return refuse(f.string() + " is not valid JSON (" + perr + "); it was left exactly as it is. Fix or delete the file and run the command again");
     if (old.type != hle::Json::Obj)
       return refuse(f.string() + " is valid JSON but not an object ({ ... }); it was left exactly as it is. Fix or delete the file and run the command again");
     doc = std::move(old);
   }
+  PacksSpot spot;
+  if (before.present && !find_packs(text, &spot)) return refuse(f.string() + " could not be located safely for an edit; it was left exactly as it is");
+  if (spot.count > 1) return refuse(f.string() + " has \"packs\" more than once, so it is unclear which list counts; it was left exactly as it is. Remove the extra one");
+  if (const std::string np = packs_not_replaceable(doc, spot); !np.empty()) return refuse(f.string() + ": " + np + ". It was left exactly as it is; edit \"packs\" by hand");
+
   std::vector<std::string> warn;
   std::vector<std::pair<std::string, bool>> raw = read_order_raw(root, warn);
   {   // ids that differ only in capitals
@@ -478,39 +709,79 @@ bool save_order(const std::string& root, const std::vector<OrderEntry>& visible,
                         "rename one of them. mods.json was not changed");
   }
   auto shown = [&](const std::string& id) { for (auto& e : visible) if (lower(e.id) == lower(id)) return true; return false; };
-  hle::Json arr = hle::Json::array();
-  auto put = [&](const std::string& id, bool on) {
-    hle::Json o = hle::Json::object();
-    o.set("id", hle::Json::string(id));
-    o.set("enabled", hle::Json::boolean_(on));
-    arr.a.push_back(std::move(o));
-  };
-  for (auto& e : visible) put(e.id, e.enabled);
-  std::vector<std::string> done;
-  for (auto& r : raw) {   // native-options and packs whose folder is missing stay as they were
-    bool dup = false;
-    for (auto& d : done) if (lower(d) == lower(r.first)) dup = true;
-    if (shown(r.first) || dup) continue;
-    done.push_back(r.first);
-    put(r.first, r.second);
-  }
-  doc.set("packs", arr);   // every other key (notes, unknown settings) stays, in its place
-  std::string out;
-  hle::json_dump(doc, out);
-  ec.clear();
-  fs::create_directories(fs::path(root), ec);
+  std::vector<std::pair<std::string, bool>> order;
+  for (auto& e : visible) order.push_back({e.id, e.enabled});
   {
-    std::ofstream o(tmp, std::ios::binary | std::ios::trunc);
-    o << out << "\n";
-    o.flush();
-    if (!o) { o.close(); fs::remove(tmp, ec); return refuse("could not write " + tmp.string()); }
+    std::vector<std::string> done;
+    for (auto& r : raw) {   // native-options and packs whose folder is missing stay as they were
+      bool dup = false;
+      for (auto& d : done) if (lower(d) == lower(r.first)) dup = true;
+      if (shown(r.first) || dup) continue;
+      done.push_back(r.first);
+      order.push_back(r);
+    }
   }
-  ec.clear();
-  fs::rename(tmp, f, ec);   // atomic where the file system is POSIX
-  if (ec) {   // Windows cannot rename over an existing file
-    ec.clear(); fs::remove(f, ec); ec.clear(); fs::rename(tmp, f, ec);
+  std::string arr = "[";
+  for (size_t k = 0; k < order.size(); k++) {
+    std::string id;
+    hle::json_escape(order[k].first, id);
+    arr += std::string(k ? ",\n" : "\n") + "    {\"id\": " + id + ", \"enabled\": " + (order[k].second ? "true" : "false") + "}";
   }
-  if (ec) { std::error_code e2; fs::remove(tmp, e2); return refuse("could not replace mods.json: " + ec.message()); }
+  arr += order.empty() ? "]" : "\n  ]";
+
+  std::string out;
+  if (!before.present) out = "{\n  \"packs\": " + arr + "\n}\n";
+  else if (spot.count == 1) out = text.substr(0, spot.vbegin) + arr + text.substr(spot.vend);
+  else if (spot.last_end) out = text.substr(0, spot.last_end) + ",\n  \"packs\": " + arr + text.substr(spot.last_end);
+  else out = text.substr(0, spot.open + 1) + "\n  \"packs\": " + arr + text.substr(spot.open + 1);
+
+  {   // the result must read back as the old file with only "packs" changed, and "packs" as the order asked for
+    hle::Json nd;
+    std::string perr;
+    bool good = hle::json_parse(out, nd, perr) && nd.type == hle::Json::Obj;
+    if (good) {
+      auto rest = [](const hle::Json& d) { std::string r; for (auto& kv : d.o) if (kv.first != "packs") { r += kv.first + "\x01"; hle::json_dump(kv.second, r); r += "\x02"; } return r; };
+      good = rest(nd) == rest(doc);
+      const hle::Json* np = nd.get("packs");
+      good = good && np && np->type == hle::Json::Arr && np->a.size() == order.size();
+      for (size_t k = 0; good && k < order.size(); k++) {
+        const hle::Json* id = np->a[k].get("id");
+        const hle::Json* en = np->a[k].get("enabled");
+        good = id && id->s == order[k].first && en && en->b == order[k].second;
+      }
+    }
+    if (!good) return refuse("the edited mods.json did not read back as expected, so nothing was written; " + f.string() + " is as it was");
+  }
+
+  std::error_code ec;
+  fs::create_directories(fs::path(root), ec);
+  unsigned mode = 0644;
+#ifndef _WIN32
+  { struct stat sb; if (before.present && ::stat(f.c_str(), &sb) == 0) mode = (unsigned)(sb.st_mode & 07777); }
+#endif
+  fs::path tmp;
+  for (int attempt = 0;; attempt++) {   // a name that is taken (O_EXCL) just means another try
+    tmp = unique_tmp(f);
+    std::string w;
+    const int r = write_new_file(tmp, out, mode, &w);
+    if (r == 0) break;
+    if (r == 2) return refuse(w);
+    if (attempt >= 8) return refuse("could not find a free temporary name next to " + f.string());
+  }
+  if (g_before_replace) g_before_replace(tmp.string());
+  FileIdent now;
+  if (!identify(f, &now, &why) || !same_ident(before, now)) {   // as close to the rename as it gets: nobody changed or replaced it since it was read
+    fs::remove(tmp, ec);
+    return refuse(why.empty() ? f.string() + " changed while it was being edited, so nothing was written. Run the command again" : why);
+  }
+  fs::rename(tmp, f, ec);
+#ifdef _WIN32
+  if (ec) { ec.clear(); fs::remove(f, ec); ec.clear(); fs::rename(tmp, f, ec); }
+#endif
+  if (ec) { std::error_code e2; fs::remove(tmp, e2); return refuse("could not replace mods.json: " + ec.message() + "; it is as it was"); }
+#ifndef _WIN32
+  { const int dfd = ::open(fs::path(root).c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC); if (dfd >= 0) { (void)::fsync(dfd); ::close(dfd); } }
+#endif
   return true;
 }
 
