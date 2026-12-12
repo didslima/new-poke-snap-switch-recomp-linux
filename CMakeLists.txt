@@ -221,7 +221,8 @@ if(UNIX AND NOT APPLE)
   set(SNAP_AOT_SDK_LIB "${PROJECT_SOURCE_DIR}/build/linux-aot-abi3/sdk/lib/libsnap_sdk.a" CACHE FILEPATH "Linux AOT libsnap_sdk.a")
   set(SNAP_LINUX_RUNNER_SOURCES
     host/linux/boot_linux.cpp host/linux/runner_linux.cpp host/linux/crash_linux.cpp
-    host/linux/preflight_linux.cpp host/elf_check.cpp)
+    host/linux/preflight_linux.cpp host/elf_check.cpp
+    host/linux/prepare_inputs_linux.cpp runtime/util/sha256.cpp)
   set(SNAP_LINUX_HLE_CORE_SOURCES
     runtime/hle/overrides.cpp runtime/hle/hle_config.cpp runtime/hle/settings.cpp
     runtime/hle/fs.cpp runtime/hle/fs_core.cpp
@@ -287,7 +288,8 @@ if(UNIX AND NOT APPLE)
   target_include_directories(snap_boot_linux PRIVATE host)
 
   snap_os_test(snap_boot_linux_test tests/platform/boot_linux_test.cpp host/linux/runner_linux.cpp host/linux/crash_linux.cpp
-               host/linux/preflight_linux.cpp host/elf_check.cpp runtime/os/linux/os_host_posix.cpp)
+               host/linux/preflight_linux.cpp host/elf_check.cpp runtime/os/linux/os_host_posix.cpp
+               host/linux/prepare_inputs_linux.cpp runtime/util/sha256.cpp)
   target_include_directories(snap_boot_linux_test PRIVATE host)
   add_test(NAME boot_linux COMMAND snap_boot_linux_test)
   add_test(NAME boot_linux_help COMMAND snap_boot_linux --help)
@@ -561,6 +563,14 @@ if(UNIX AND NOT APPLE)
   add_test(NAME preflight_linux
     COMMAND ${CMAKE_COMMAND} -E env SNAP_BOOT_LINUX_BIN=$<TARGET_FILE:snap_boot_linux>
             ${Python3_EXECUTABLE} -I ${PROJECT_SOURCE_DIR}/tests/platform/preflight_linux_test.py)
+
+  # RecompLauncher setup step: `snap_boot_linux prepare-inputs` checks and stages the five prebuilt inputs (docs/recomplauncher.md).
+  add_test(NAME prepare_inputs_linux
+    COMMAND ${CMAKE_COMMAND} -E env SNAP_BOOT_LINUX_BIN=$<TARGET_FILE:snap_boot_linux>
+            ${Python3_EXECUTABLE} -I ${PROJECT_SOURCE_DIR}/tests/platform/prepare_inputs_linux_test.py)
+  add_executable(snap_sha256_test tests/platform/sha256_test.cpp runtime/util/sha256.cpp)
+  target_compile_features(snap_sha256_test PRIVATE cxx_std_20)
+  add_test(NAME sha256 COMMAND snap_sha256_test)
 
   snap_os_test(snap_crash_linux_test tests/platform/crash_linux_test.cpp host/linux/crash_linux.cpp)
   target_include_directories(snap_crash_linux_test PRIVATE host)

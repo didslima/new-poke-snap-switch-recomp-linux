@@ -4,6 +4,7 @@
 #include "cli_flags.h"
 #include "crash_linux.h"
 #include "preflight_linux.h"
+#include "prepare_inputs_linux.h"
 #ifdef SNAP_HAS_LAUNCHER_GUI
 #include "launcher_gui_linux.h"
 #endif
@@ -37,7 +38,7 @@ int run_restore_backup_command(const std::vector<std::string> &args, const std::
 namespace {
 
 bool is_supported_cmd(const std::string &c) {
-    return c == "validate" || c == "info" || c == "shared" || c == "init" || c == "run" ||
+    return c == "validate" || c == "prepare-inputs" || c == "info" || c == "shared" || c == "init" || c == "run" ||
            c == "eh" || c == "lua" || c == "bench" || c == "all";
 }
 
@@ -49,7 +50,7 @@ void print_usage(FILE *out) {
         "[--vsync on|adaptive|fast|off] [--aniso off|2|4|8|16] [--hdr-photos on|off] [--shiny off|on|n] [--crash-prompt on|off] "
         "[--backup on|off] [--backup-folder dir] [--backup-keep n] [--backup-include list] "
         "[--backups list|now|auto|config|verify|restore] [--mods list|conflicts|order|move|enable|disable] [--restore-backup [latest|n|pending [confirm|cancel]]] (docs/command-line.md) "
-        "validate|info|shared|init [--probe N] [--libc]|run [--probe N] [--trace file] [--stop-after-init] [--allow-guest-exec]|"
+        "validate|prepare-inputs --stage-dir dir|info|shared|init [--probe N] [--libc]|run [--probe N] [--trace file] [--stop-after-init] [--allow-guest-exec]|"
         "eh|lua|bench [--iters N]|all\n");
 }
 
@@ -262,6 +263,10 @@ ParseStatus parse_args(int argc, char **argv, BootOpts &out, std::string &err) {
             const char *v = need_val("--trace");
             if (!v) return ParseStatus::Error;
             out.trace_file = v;
+        } else if (a == "--stage-dir") {
+            const char *v = need_val("--stage-dir");
+            if (!v) return ParseStatus::Error;
+            out.stage_dir = v;
         } else if (a == "--stub") {
             const char *v = need_val("--stub");
             if (!v) return ParseStatus::Error;
@@ -448,6 +453,16 @@ int bootstrap_main(int argc, char **argv) {
         }
         // mods::cli's text already ends with a newline
         return snap_linux::run_mods_command(opts.backups_args, [](const std::string &s) { std::fputs(s.c_str(), stdout); std::fflush(stdout); });
+    }
+
+    if (opts.cmd == "prepare-inputs") {   // RecompLauncher's setup step: check the five inputs and stage them (docs/recomplauncher.md)
+        PrepareInputs pi;
+        const BootOpts d;   // a path still at its built-in default was not given: the setup step must not pick files from the working directory
+        auto given = [](const std::string &v, const std::string &def) { return v == def ? std::string() : v; };
+        pi.main_elf = given(opts.main_elf, d.main_elf); pi.sdk_elf = given(opts.sdk_elf, d.sdk_elf);
+        pi.main_lib = given(opts.main_lib, d.main_lib); pi.sdk_lib = given(opts.sdk_lib, d.sdk_lib);
+        pi.romfs = opts.romfs; pi.stage_dir = opts.stage_dir;
+        return run_prepare_inputs(pi, stdout, stderr);
     }
 
     if (opts.cmd == "validate") {

@@ -37,6 +37,7 @@ struct BootOpts {
     std::string profile;
     std::string romfs;
     std::string data_dir;
+    std::string stage_dir;   // --stage-dir, for the prepare-inputs command
     std::vector<std::pair<std::string, std::string>> cli_env;
     std::vector<std::pair<std::string, std::string>> cli_sets;
 };

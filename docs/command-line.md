@@ -123,6 +123,7 @@ These do one job and exit. None opens the launcher.
 | `--export-save <folder or zip>` | Writes the profile's save out, with the same exit codes. |
 | `--benchmark` | Plays the benchmark ride and writes a report. `--benchmark-capped` and `--benchmark-uncapped` pick the frame-rate mode, and `--benchmark-view <file>` shows an earlier report. |
 | `--prepare-shaders` | Builds the shader cache ahead of play. Takes `--force`, `--visible`, `--list`, `--stop` and `--courses <list>`. |
+| `prepare-inputs --stage-dir <folder>` | Linux AppImage only. Checks the four game files (`--main`, `--sdk`, `--main-lib`, `--sdk-lib`) and the RomFS folder (`--romfs`) and stages them in `<folder>`. This is RecompLauncher's setup step: [recomplauncher.md](recomplauncher.md). Exit code 0 staged, 2 a bad input, 3 staging failed. |
 
 ## Exit codes
 
