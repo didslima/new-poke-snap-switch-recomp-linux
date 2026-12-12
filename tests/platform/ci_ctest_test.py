@@ -53,6 +53,21 @@ class Judge(unittest.TestCase):
         self.assertEqual(rc, 0, out)
         self.assertIn('passes now', out)
 
+    def test_ci_only_entry_passing_is_not_reported(self):
+        d, b = self.project({'a': 0, 'needs_real_build': 0})
+        k = d / 'known.txt'
+        k.write_text('needs_real_build [ci-only] | passes on a real build\n')
+        r = subprocess.run([sys.executable, str(JUDGE), str(b), '--known', str(k), '--min-tests', '1'], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn('passes now', r.stdout + r.stderr)
+
+    def test_ci_only_entry_failing_is_tolerated(self):
+        d, b = self.project({'a': 0, 'needs_real_build': 1})
+        k = d / 'known.txt'
+        k.write_text('needs_real_build [ci-only] | fails on the runner\n')
+        r = subprocess.run([sys.executable, str(JUDGE), str(b), '--known', str(k), '--min-tests', '1'], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
     def test_too_few_tests_fails(self):
         rc, out = self.judge({'a': 0}, [], min_tests=5)
         self.assertEqual(rc, 1, out)

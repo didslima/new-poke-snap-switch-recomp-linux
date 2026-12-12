@@ -18,7 +18,7 @@ The test step sets `REQUIRE_RECOMPLAUNCHER_SCHEMA=1` (the pinned schema must be 
 
 ## Known failures
 
-`tests/ci/known_failures.txt` lists the tests allowed to fail, each with its reason. `scripts/ci_ctest.py` fails the job on any other failure, on a listed test that no longer exists, on a test that did not run, and when fewer than 60 tests ran. A listed test that passes is reported so the line can be removed. Known failures are printed in the log every run.
+`tests/ci/known_failures.txt` lists the tests allowed to fail, each with its reason. `scripts/ci_ctest.py` fails the job on any other failure, on a listed test that no longer exists, on a test that did not run, and when fewer than 60 tests ran. A listed test that passes is reported so the line can be removed. A name marked `[ci-only]` (`hle_core_linux`) is exempt from that report, because it fails only on a runner and passes on a real build. Known failures are printed in the log every run.
 
 | Test | Why it fails | Since |
 | --- | --- | --- |

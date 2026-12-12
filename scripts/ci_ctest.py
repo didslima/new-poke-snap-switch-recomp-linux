@@ -12,6 +12,9 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 
+ci_only = set()
+
+
 def read_known(path):
     known = {}
     for line in Path(path).read_text().splitlines():
@@ -19,7 +22,11 @@ def read_known(path):
         if not line or line.startswith('#'):
             continue
         name, _, reason = line.partition('|')
-        known[name.strip()] = reason.strip()
+        name = name.strip()
+        if name.endswith('[ci-only]'):   # fails only on a runner without the game's generated code; passes on a real build, which is not a reason to remove it
+            name = name[:-len('[ci-only]')].strip()
+            ci_only.add(name)
+        known[name] = reason.strip()
     return known
 
 
@@ -51,7 +58,7 @@ def main():
     notrun = sorted(n for n, s in status.items() if s == 'notrun')
     unexpected = [n for n in failed if n not in known]
     stale = sorted(n for n in known if n not in status)
-    fixed = sorted(n for n in known if status.get(n) == 'pass')
+    fixed = sorted(n for n in known if status.get(n) == 'pass' and n not in ci_only)
     print(f'\nci_ctest: {total} tests, {len(failed)} failed, {len(notrun)} not run')
     for n in failed:
         print(f'  known failure (see tests/ci/known_failures.txt): {n}: {known[n]}' if n in known else f'  UNEXPECTED FAILURE: {n}')
