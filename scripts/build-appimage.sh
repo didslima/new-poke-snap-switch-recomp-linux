@@ -7,6 +7,13 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 VERSION="${SNAP_LINUX_PORT_VERSION:-${SNAP_VERSION:-1.3.0-linux.1-rc1}}"
 BUILD_DIR="${SNAP_BUILD_DIR:-${ROOT_DIR}/build/cmake-partb}"
 OUT_DIR="${SNAP_DIST_DIR:-${ROOT_DIR}/dist}"
+# A release AppImage must carry a version the updater understands (vX.Y.Z-linux.N or -rc.M) and the workflow expects in its file name
+# (.github/workflows/release.yml). Test builds that are not releases say so with SNAP_DEV_BUILD=1 and any version text.
+RELEASE_VERSION_RE='^(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})-linux\.[1-9][0-9]{0,5}(-rc\.[1-9][0-9]{0,5})?$'
+if [[ "${SNAP_DEV_BUILD:-0}" != "1" && ! "${VERSION}" =~ ${RELEASE_VERSION_RE} ]]; then
+  echo "error: version '${VERSION}' is not a release version (X.Y.Z-linux.N or X.Y.Z-linux.N-rc.M). Set SNAP_LINUX_PORT_VERSION, or SNAP_DEV_BUILD=1 for a test build." >&2
+  exit 2
+fi
 OUT_NAME="New-Pokemon-Snap-Linux-v${VERSION}-x86_64.AppImage"
 OUT_FILE="${OUT_DIR}/${OUT_NAME}"
 WORK_DIR="${ROOT_DIR}/build/appimage"

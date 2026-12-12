@@ -14,6 +14,7 @@
 #   - when it exists it must be a git checkout whose translator folders (src/Ryujinx.Graphics.Shader, src/Ryujinx.Common, src/Spv.Generator)
 #     and Directory.Build.props / Directory.Packages.props have exactly the pinned git object ids and no local changes. A later commit with
 #     the same folders passes; any difference fails with a message. The folders are copied first, so the checkout is never written to.
+#   SNAP_VERIFY_PIN_ONLY=1 fetches/verifies the pinned source and stops (no .NET needed, nothing built): what CI runs to check the pin still exists upstream.
 # Other inputs:
 #   DOTNET        the dotnet command (default: dotnet). The .NET 10 SDK is needed to build; the result needs none.
 # Output: build/shader_harness/publish (default). SNAP_SHADER_HARNESS_WORK overrides the scratch folder (default build/shader_harness/work).
@@ -29,9 +30,10 @@ SRC_DIR="${ROOT_DIR}/scripts/shader_harness"
 die() { echo "build-shader-harness: error: $*" >&2; exit 1; }
 
 [[ "$(uname -s)" == "Linux" && "$(uname -m)" == "x86_64" ]] || die "this builds the linux-x64 harness; run it on Linux x86_64"
-command -v "${DOTNET}" >/dev/null 2>&1 || die "'${DOTNET}' not found. Install the .NET 10 SDK (Fedora: dnf install dotnet-sdk-10.0; Microsoft's installer or packages elsewhere) or set DOTNET=<path>."
+VERIFY_ONLY="${SNAP_VERIFY_PIN_ONLY:-0}"
+[[ "${VERIFY_ONLY}" == "1" ]] || command -v "${DOTNET}" >/dev/null 2>&1 || die "'${DOTNET}' not found. Install the .NET 10 SDK (Fedora: dnf install dotnet-sdk-10.0; Microsoft's installer or packages elsewhere) or set DOTNET=<path>."
 sdk_ver="$("${DOTNET}" --version 2>/dev/null || true)"
-[[ "${sdk_ver}" == 10.* ]] || die "the .NET 10 SDK is required (ShaderHarness.csproj targets net10.0); found '${sdk_ver:-none}'"
+[[ "${VERIFY_ONLY}" == "1" || "${sdk_ver}" == 10.* ]] || die "the .NET 10 SDK is required (ShaderHarness.csproj targets net10.0); found '${sdk_ver:-none}'"
 
 # ---- pinned translator source: Ryubing fork of Ryujinx, master commit of 2026-11-11 ("Fix : Controller selection reverting to keyboard ...")
 RYUJINX_URL="https://git.ryujinx.app/projects/Ryubing/"
@@ -63,6 +65,11 @@ for entry in "${PIN_OBJECTS[@]}"; do
   [[ "${have}" == "${want}" ]] || die "translator source mismatch: ${path} is ${have:-missing} in ${RYUJINX_DIR} (HEAD ${checkout_head}), the pin ${RYUJINX_COMMIT} has ${want}. Check out ${RYUJINX_COMMIT} (git -C ${RYUJINX_DIR} fetch --depth 1 origin ${RYUJINX_COMMIT} && git -C ${RYUJINX_DIR} checkout --detach FETCH_HEAD)."
 done
 [[ -z "$(git -C "${RYUJINX_DIR}" status --porcelain -- "${pin_paths[@]}")" ]] || die "${RYUJINX_DIR} has local changes under the translator folders; the build needs them exactly as in ${RYUJINX_COMMIT}"
+
+if [[ "${VERIFY_ONLY}" == "1" ]]; then
+  echo "translator pin verified: ${RYUJINX_COMMIT} (checkout HEAD ${checkout_head})"
+  exit 0
+fi
 
 for x in Ryujinx.Graphics.Shader Ryujinx.Common Spv.Generator; do
   [[ -d "${RYUJINX_DIR}/src/${x}" ]] || die "translator source missing: ${RYUJINX_DIR}/src/${x}. Clone the Ryubing Ryujinx tree to tools/ref/ryubing-ryujinx (README.md, shader harness step) or set RYUJINX_DIR."

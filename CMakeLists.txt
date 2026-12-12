@@ -587,6 +587,12 @@ if(UNIX AND NOT APPLE)
   add_test(NAME updater COMMAND snap_updater_test)
   add_test(NAME release_workflow
     COMMAND ${Python3_EXECUTABLE} -I ${PROJECT_SOURCE_DIR}/tests/platform/release_workflow_test.py)
+  add_test(NAME appimage_version
+    COMMAND ${Python3_EXECUTABLE} -I ${PROJECT_SOURCE_DIR}/tests/platform/appimage_version_test.py)
+  add_test(NAME ci_workflow
+    COMMAND ${Python3_EXECUTABLE} -I ${PROJECT_SOURCE_DIR}/tests/platform/ci_workflow_test.py)
+  add_test(NAME ci_ctest_judge
+    COMMAND ${Python3_EXECUTABLE} -I ${PROJECT_SOURCE_DIR}/tests/platform/ci_ctest_test.py)
   # The release workflow runs this on the signature it just made, with the keys the app embeds, before anything is published.
   snap_os_test(snap_release_verify scripts/release_verify.cpp runtime/updater/verify.cpp runtime/updater/sums.cpp runtime/updater/version.cpp
                third_party/monocypher/monocypher.c third_party/monocypher/monocypher-ed25519.c)
