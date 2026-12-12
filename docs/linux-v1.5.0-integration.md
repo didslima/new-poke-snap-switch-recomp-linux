@@ -55,6 +55,6 @@ NTFS compression of HD packs, and the Windows-only frame-generation fixes (upstr
 
 ## Building on the Ubuntu 22.04 baseline
 
-Checked in an `ubuntu:22.04` image (glibc 2.35, clang 14, cmake 3.22, SDL3 3.4.20 built from source): the whole tree compiles. The test suite does **not** pass there: clang 14 lacks `__builtin_elementwise_*` (three tests that compile lifted C fail) and fails `tls_host_fibers_plain` and `_ssp` on a check that is about the test, not the product ([ci.md](ci.md) has the analysis). CI therefore uses Ubuntu 24.04 with clang 20. Two things the stock packages do not give you:
+Checked in an `ubuntu:22.04` image (glibc 2.35, clang 14, cmake 3.22, SDL3 3.4.20 built from source): the whole tree compiles. The test suite does **not** pass there: clang 14 lacks `__builtin_elementwise_*`, so three tests that compile lifted C fail ([ci.md](ci.md) has the results). `tls_host_fibers_plain` and `_ssp` also failed there until commit `8461e63` (a problem in the test, not the product) and pass now. CI uses Ubuntu 24.04 with clang 20. Two things the stock packages do not give you:
 `runtime/nvn/upscale/upscale.cpp` needs Vulkan headers newer than Ubuntu's `libvulkan-dev` (1.3.204; Vulkan-Headers 1.3.280 was used), and SDL3 is not packaged (build it, `-DSDL_X11_XTEST=OFF` if `libxtst-dev` is missing).
 A runner linked there needs at most GLIBC 2.34, GLIBCXX 3.4.30 and CXXABI 1.3.7, so the documented baseline (glibc 2.35) is not raised.

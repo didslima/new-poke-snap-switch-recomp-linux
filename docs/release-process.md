@@ -17,7 +17,7 @@ In a clean worktree of the exact commit (the commit the workflow will run on), w
 
 1. `generated/` and the AOT libraries `build/linux-aot-abi3/{main,sdk}/lib/lib*.a` built from your own game dump (see [linux-port.md](linux-port.md)).
 2. Build the ShaderHarness: `./scripts/build-shader-harness.sh` (needs the .NET 10 SDK; it checks the pinned translator source).
-3. Configure and build in an Ubuntu 22.04 environment so the binary needs only glibc 2.34. The compiler there is clang 14. It does not pass the unmodified `tls_host_fibers_*` tests, because of how the test is written, not because of the product ([ci.md](ci.md) has the analysis); CI uses clang 20 for that reason. Do not switch the release compiler without deciding what it does to the glibc baseline and to the manual validation of the AppImage:
+3. Configure and build in an Ubuntu 22.04 environment so the binary needs only glibc 2.34. The compiler there is clang 14. Since commit `8461e63` it passes `tls_host_fibers_*` (before, they failed on a check about the test, not the product); it still does not pass the whole suite, because three tests that compile lifted C need `__builtin_elementwise_*` ([ci.md](ci.md) has the analysis and the results). CI uses Ubuntu 24.04 with clang 20. Do not switch the release compiler without deciding what it does to the glibc baseline and to the manual validation of the AppImage:
 
 ```
 cmake -S . -B build/release -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
