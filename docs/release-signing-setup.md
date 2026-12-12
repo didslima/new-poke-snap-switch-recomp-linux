@@ -1,40 +1,53 @@
-# Release signing: one-time setup (you do these steps; nothing here is automated)
+# Release signing: setup (you do these steps; nothing here is automated)
 
-This is the checklist for the maintainer. **The private key is created and kept by you. It is never committed, pasted into an issue, or given to an assistant.** Everything below runs on your machine or in GitHub's settings. How it all fits: [updates.md](updates.md). The workflow: `.github/workflows/release.yml`.
+**The private key is created and kept by you. It is never committed, pasted into an issue or a chat, put in a repository folder, or given to an assistant or any tool that is not your own shell.** Everything below runs on your machine or in GitHub's settings. How the pieces fit: [updates.md](updates.md). The workflow: `.github/workflows/release.yml`. The release itself: [release-process.md](release-process.md).
 
-## 1. Make two key pairs (offline, trusted machine)
+Linux x86_64 only. The commands were run with a **disposable** key to capture the outputs shown (OpenSSL 4.0.3, Python 3, bash). The GitHub steps (the `gh api` calls and the Settings pages) have **not** been run by the person who wrote them; the first thing to do with them is the rehearsal in Part 3.
 
-`current` signs releases now; `next` is the spare for rotation and for recovery after a compromise ([updates.md](updates.md#key-rotation)).
+## The order, and why
+
+1. **Part 1** make the production key pairs, offline. They stay on your machine; nothing is uploaded.
+2. **Part 2** configure the three GitHub environments. No secret yet.
+3. **Part 3** rehearse the whole workflow with a **disposable** key pair and a **throw-away tag**, in a throw-away repository. No production key is involved.
+4. **Part 4** only after the rehearsal went as described: put the production public keys in the app and the production private key in GitHub.
+5. **Part 5** checks, **Part 6** backup, **Part 7** rotation and compromise.
+
+Why a throw-away repository for the rehearsal: GitHub starts a `workflow_dispatch` workflow only if the file is on the repository's **default branch**. `release.yml` is not on `main` of this repository (PR #3 is not merged, and a read-only check showed no `.github/workflows` on `main`), so it cannot be dispatched here yet. A second, public repository whose default branch is the branch under test has none of that problem, and nothing it publishes is real. Environment protection rules (required reviewers, branch rules) are free for public repositories; for a private repository they need a paid plan.
+
+## Part 1. Make the production key pairs (offline, trusted machine)
+
+`current` signs releases now; `next` is the spare for rotation and for recovery after a compromise.
 
 ```sh
+cd ~                                   # NOT inside any repository or synced folder
 umask 077
+mkdir snap-release-keys && cd snap-release-keys
+openssl version                        # needs OpenSSL 3.0 or newer
 openssl genpkey -algorithm ed25519 -out snap-release-current.pem
 openssl genpkey -algorithm ed25519 -out snap-release-next.pem
 for k in current next; do
   echo -n "$k public key: "; openssl pkey -in snap-release-$k.pem -pubout -outform DER | tail -c 32 | od -An -tx1 | tr -d ' \n'; echo
 done
+stat -c '%a %n' snap-release-*.pem
 ```
 
-Needs OpenSSL 3. The 64-hex-digit lines are the **public** keys.
+Expected (the hex digits will differ; the shape is what matters):
 
-- Store both `.pem` files in an encrypted place (password manager, hardware token, encrypted USB). Keep a second copy of `next` somewhere separate.
-- `next` never goes into GitHub until you rotate.
-- Do not keep the `.pem` files in a repository folder, a synced folder, or a shell history (`history -c` after pasting anything by mistake).
-
-## 2. Put the public keys in the app
-
-Edit `runtime/updater/release_keys.h`:
-
-```cpp
-inline constexpr const char *kReleaseKeyCurrent = "<current public hex>";
-inline constexpr const char *kReleaseKeyNext = "<next public hex>";
+```
+OpenSSL 3.x.y ...
+current public key: f490f78540c7e72637589bf731d02d42a0be3a140512df13d918a23303900672
+next public key: 80ed439c1f90da4daef34dba4febb5cd12b6fd26051da6fa5f05befeccae991a
+600 snap-release-current.pem
+600 snap-release-next.pem
 ```
 
-Commit that through a normal reviewed change. Until it is done the updater refuses to install anything (no key), and the signing job refuses to run (`no public key is embedded`).
+The two 64-hex-digit lines are the **public** keys; those are the only values that ever go into the repository. A `.pem` file is three lines: `-----BEGIN PRIVATE KEY-----`, one base64 line, `-----END PRIVATE KEY-----`.
 
-## 3. GitHub environments and the secret
+Do not paste a `.pem`, or the output of `cat` on one, anywhere. If you did by mistake: treat that key as compromised and make a new one.
 
-Replace `OWNER/REPO` and look up your numeric user id once: `gh api users/<your-login> --jq .id`.
+## Part 2. GitHub environments (no secret yet)
+
+Three environments, all in the repository that will publish releases (do the same in the rehearsal repository first, Part 3). Replace `OWNER/REPO`; look up your numeric user id once with `gh api users/<your-login> --jq .id`.
 
 ```sh
 REPO=OWNER/REPO; UID_=<your numeric id>
@@ -47,7 +60,7 @@ JSON
 gh api -X POST repos/$REPO/environments/release-signing/deployment-branch-policies -f name='release/*' -f type=branch
 gh api -X POST repos/$REPO/environments/release-signing/deployment-branch-policies -f name='v*' -f type=tag
 
-# publishing a stable release: a second, separate approval
+# publishing a STABLE release: a second, separate approval
 gh api -X PUT repos/$REPO/environments/release-publish-stable --input - <<JSON
 {"reviewers":[{"type":"User","id":$UID_}],"prevent_self_review":false,
  "deployment_branch_policy":{"protected_branches":false,"custom_branch_policies":true}}
@@ -55,37 +68,166 @@ JSON
 gh api -X POST repos/$REPO/environments/release-publish-stable/deployment-branch-policies -f name='release/*' -f type=branch
 gh api -X POST repos/$REPO/environments/release-publish-stable/deployment-branch-policies -f name='v*' -f type=tag
 
-# publishing a release candidate: no extra approval (the signing approval still applies)
+# publishing a RELEASE CANDIDATE: no extra approval (the signing approval still applies to every run)
 gh api -X PUT repos/$REPO/environments/release-publish-rc --input - <<JSON
 {"deployment_branch_policy":{"protected_branches":false,"custom_branch_policies":true}}
 JSON
 gh api -X POST repos/$REPO/environments/release-publish-rc/deployment-branch-policies -f name='release/*' -f type=branch
 gh api -X POST repos/$REPO/environments/release-publish-rc/deployment-branch-policies -f name='v*' -f type=tag
-
-# the secret: an ENVIRONMENT secret of release-signing only (never a repository secret), read from the file, not from the command line
-gh secret set SNAP_RELEASE_SIGNING_KEY --env release-signing --repo $REPO < snap-release-current.pem
 ```
 
-Or do the same in Settings → Environments. Check afterwards: **no repository-level secret named `SNAP_RELEASE_SIGNING_KEY`** exists (`gh secret list --repo $REPO` must not show it), and `gh secret list --env release-signing --repo $REPO` shows it once.
+What each setting means:
 
-## 4. Repository settings that matter
+- **Required reviewers.** The job waits until a listed person approves it in the Actions UI. With one maintainer that is you (GitHub allows it while `prevent_self_review` is false). If a second trusted person exists, add them and set `prevent_self_review` to `true`; then you cannot approve your own run.
+- **Deployment branches and tags.** A job that names the environment is only allowed to run for a ref that matches: `release/*` branches or `v*` tags. A run dispatched from `main`, from a pull-request branch or from any other branch is refused before the secret is available. **This rule, with branch protection, is what stops someone from signing arbitrary code**: the signing job runs `scripts/release_sign.py` from the commit it was dispatched on.
+- **Stable needs two approvals.** `release-signing` approves the signature; `release-publish-stable` separately approves making it public. A release candidate needs only the signing approval, and an RC can never become the Latest release.
+- Names are fixed in the workflow: `release-signing`, `release-publish-stable`, `release-publish-rc`. Do not rename them.
 
-- Settings → Actions → General: *Fork pull request workflows*: require approval for all outside collaborators; leave "Send write tokens to workflows from fork pull requests" and "Send secrets to workflows from fork pull requests" **off**. Default `GITHUB_TOKEN` permissions: read.
-- Protect `release/*` (and `main`): require a pull request and a review, and for `.github/`, `scripts/release_sign.py`, `scripts/release_verify.cpp`, `runtime/updater/` add a CODEOWNERS entry. The code the signing job runs comes from the commit you dispatch it on; the branch rule is what stops someone from signing arbitrary code with the key.
-- With a single maintainer, "required reviewers" is your own approval click (GitHub allows it when `prevent_self_review` is false). A second trusted person as reviewer is stronger; set `prevent_self_review` to true then.
+Check what you set (nothing here shows a secret):
 
-## 5. How the secret is protected (what to check)
+```sh
+for e in release-signing release-publish-stable release-publish-rc; do
+  echo "== $e"
+  gh api repos/$REPO/environments/$e --jq '{reviewers: [.protection_rules[]? | select(.type=="required_reviewers") | .reviewers[].reviewer.login], custom_branch_policies: .deployment_branch_policy.custom_branch_policies}'
+  gh api repos/$REPO/environments/$e/deployment-branch-policies --jq '.branch_policies[] | "\(.type) \(.name)"'
+done
+```
 
-- It is an environment secret: GitHub gives it to a job **only when that job names the environment and its protection rules passed** (your approval, and the branch/tag rule). Jobs without the environment, other workflows, and pull requests from forks cannot read it.
+Expected: `release-signing` and `release-publish-stable` list your login as reviewer; `release-publish-rc` lists none; all three print `custom_branch_policies: true` and the two lines `branch release/*` and `tag v*`. (These response shapes come from GitHub's API description; if a field differs, compare with Settings → Environments.)
+
+Repository settings to check once (Settings → Actions → General):
+
+- Workflow permissions: **Read repository contents** (a read-only check showed this is already the default).
+- *Fork pull request workflows*: require approval for all outside collaborators; leave "Send write tokens to workflows from fork pull requests" and "Send secrets to workflows from fork pull requests" **off**.
+- Turn on **"Require actions to be pinned to a full-length commit SHA"** (the same page; the API currently reports `sha_pinning_required: false`). Every action in both workflows already is.
+- Branch protection for `main` and `release/*`: require a pull request and a review, and add a `CODEOWNERS` entry for `.github/`, `scripts/release_sign.py`, `scripts/release_verify.cpp` and `runtime/updater/`, with you as the owner.
+
+## Part 3. Rehearsal with a disposable key and a throw-away tag
+
+Goal: see the `collect`, `sign` and `publish` jobs run on GitHub once, with nothing real at stake. The first run on GitHub is expected to find a problem: neither workflow has ever run there.
+
+1. **Create the throw-away repository** (public, an unrelated name) and make the reviewed branch its default branch:
+
+   ```sh
+   RHS=OWNER/snap-release-rehearsal
+   gh repo create $RHS --public --description "throw-away: release workflow rehearsal"
+   cd <your checkout of the branch under review>
+   git push https://github.com/$RHS.git HEAD:refs/heads/release/rehearsal
+   gh repo edit $RHS --default-branch release/rehearsal
+   ```
+
+2. **Make the disposable key pair** in a throw-away folder (never the production one):
+
+   ```sh
+   mkdir -p ~/rehearsal-keys && cd ~/rehearsal-keys && umask 077
+   openssl genpkey -algorithm ed25519 -out disposable.pem
+   openssl pkey -in disposable.pem -pubout -outform DER | tail -c 32 | od -An -tx1 | tr -d ' \n'; echo
+   ```
+
+3. **Embed only the disposable public key** in a commit on the rehearsal branch (in a separate clone, so your real checkout is untouched):
+
+   ```sh
+   git clone --branch release/rehearsal https://github.com/$RHS.git ~/rehearsal-clone && cd ~/rehearsal-clone
+   sed -i "s|kReleaseKeyCurrent = \"\"|kReleaseKeyCurrent = \"<disposable public hex>\"|" runtime/updater/release_keys.h
+   python3 scripts/release_sign.py keys        # must print exactly that hex
+   git commit -am "rehearsal: disposable key" && git push origin release/rehearsal
+   ```
+
+4. **Configure the three environments in the rehearsal repository** (Part 2 with `REPO=$RHS`), then add the disposable key as the environment secret:
+
+   ```sh
+   gh secret set SNAP_RELEASE_SIGNING_KEY --env release-signing --repo $RHS < ~/rehearsal-keys/disposable.pem
+   ```
+
+5. **Make a draft release** with a throw-away tag. The file must be named exactly as below and have an AppImage-shaped header; it is a dummy, not a game build:
+
+   ```sh
+   TAG=v0.0.1-linux.1-rc.1
+   python3 -c "open('New-Pokemon-Snap-Linux-$TAG-x86_64.AppImage','wb').write(b'\x7fELF'+b'\0'*4+b'AI\x02'+b'\0'*4096)"
+   gh release create $TAG --repo $RHS --draft --prerelease --target "$(git rev-parse HEAD)" --title "rehearsal" --notes "throw-away" "New-Pokemon-Snap-Linux-$TAG-x86_64.AppImage"
+   ```
+
+6. **Dry run** (`dry_run=true` is the default and publishes nothing):
+
+   ```sh
+   gh workflow run release.yml --repo $RHS --ref release/rehearsal -f tag=$TAG -f dry_run=true -f make_latest=false
+   gh run list --repo $RHS --workflow release.yml --limit 1
+   ```
+
+   Read the `collect` log: it prints `SHA256SUMS`; compare the hash with `sha256sum` of your local dummy file. Approve `release-signing` in the Actions UI. The `sign` log must end with `verified: v0.0.1-linux.1-rc.1 (current key), 1 assets`. The `publish` job is skipped.
+
+7. **Publish path, release candidate:** run again with `-f dry_run=false`; approve `release-signing`; the RC publishes without a second approval. Check the release is a prerelease, is **not** Latest, and has the AppImage, `SHA256SUMS` and `SHA256SUMS.sig`.
+8. **Publish path, stable:** make a second draft the same way as step 5 with `TAG=v0.0.2-linux.1` (a file with that tag in its name, and no `--prerelease`), run with `dry_run=false`, and confirm that it stops for `release-publish-stable` after the signing approval. With `make_latest=false` it must not become Latest.
+9. **Things that must be refused** (each should fail early with a clear message): a tag that is not in the draft; a draft whose `prerelease` flag does not match the tag; a draft targeting a different commit; an extra asset in the draft; a dispatch from a branch that does not match `release/*`.
+10. **Clean up:** `gh secret delete SNAP_RELEASE_SIGNING_KEY --env release-signing --repo $RHS`, then delete the rehearsal repository (`gh repo delete $RHS`, or Settings → Danger zone), then `shred -u ~/rehearsal-keys/disposable.pem` (or delete it) and `rm -rf ~/rehearsal-clone`. The disposable public key must not remain anywhere in the real repository.
+
+Only continue when every step behaved as described. If something differs, stop and fix the workflow first (it is code, and it is reviewable).
+
+## Part 4. Production: public keys into the app, private key into GitHub
+
+Only after Part 3, and only on the real repository.
+
+1. `release.yml` and `ci.yml` must be on `main` (a normal reviewed merge, for example PR #3) before a real release can be dispatched.
+2. Put the two **public** hex strings in `runtime/updater/release_keys.h` and commit through a normal reviewed change:
+
+   ```cpp
+   inline constexpr const char *kReleaseKeyCurrent = "<current public hex>";
+   inline constexpr const char *kReleaseKeyNext = "<next public hex>";
+   ```
+
+   Until this is done the updater refuses to install anything (no key) and the signing job refuses to run (`no public key is embedded`).
+3. **Self-test the production key on your machine** before GitHub ever sees it. This signs a dummy file with the real key and checks it the way the app does; the key is read from your file into a variable of one command and goes nowhere else:
+
+   ```sh
+   cd <your checkout, with the keys committed>
+   mkdir -p /tmp/selftest && echo hello > /tmp/selftest/x.AppImage
+   python3 scripts/release_sign.py sums --tag v0.0.1-linux.1-rc.1 --out /tmp/selftest/SHA256SUMS /tmp/selftest/x.AppImage
+   mapfile -t K < <(python3 scripts/release_sign.py keys)
+   SNAP_RELEASE_SIGNING_KEY="$(cat ~/snap-release-keys/snap-release-current.pem)" \
+     python3 scripts/release_sign.py sign --in /tmp/selftest/SHA256SUMS --out /tmp/selftest/SHA256SUMS.sig --expect-pub "${K[0]}" --expect-pub "${K[1]}"
+   python3 scripts/release_sign.py pubpem --hex "${K[0]}" > /tmp/selftest/pub.pem
+   openssl pkeyutl -verify -pubin -inkey /tmp/selftest/pub.pem -rawin -in /tmp/selftest/SHA256SUMS -sigfile /tmp/selftest/SHA256SUMS.sig
+   rm -rf /tmp/selftest
+   ```
+
+   Expected: no output from the `sign` command, then `Signature Verified Successfully`. A wrong key prints `the signing key (public half ...) is not one of the keys the app embeds; refusing to sign` and writes nothing.
+4. **Store the private key as an environment secret of `release-signing` only** (never a repository secret), read from the file, not from the command line:
+
+   ```sh
+   REPO=OWNER/REPO
+   gh secret set SNAP_RELEASE_SIGNING_KEY --env release-signing --repo $REPO < ~/snap-release-keys/snap-release-current.pem
+   gh secret list --repo $REPO                      # must NOT list SNAP_RELEASE_SIGNING_KEY
+   gh secret list --env release-signing --repo $REPO   # must list it once
+   ```
+
+   `next` never goes into GitHub until you rotate.
+
+## Part 5. How the secret is protected (what to check)
+
+- It is an environment secret: GitHub gives it to a job **only when that job names the environment and its protection rules passed** (your approval and the branch/tag rule). Other jobs, other workflows and fork pull requests cannot read it.
 - The workflow has no `pull_request`, `pull_request_target`, `push` or `schedule` trigger: it only starts when someone with write access dispatches it by hand (`tests/platform/release_workflow_test.py` pins this).
 - Only the `sign` job names `release-signing`, and only its step `Sign SHA256SUMS` has the secret in its environment. The script writes it to a mode-0600 file in a private temporary folder for one `openssl` call, overwrites and removes it, and refuses to sign unless the key's public half is one embedded in the app. It prints nothing about the key.
-- The `collect` and `publish` jobs have no secret. Stable publication needs your second approval on `release-publish-stable`.
-- GitHub masks secret values in logs, but treat the log as sensitive anyway: do not add `set -x`, `env`, or `printenv` to the signing job.
+- `collect` and `publish` have no secret. A stable release also needs your second approval on `release-publish-stable`.
+- **Residual risk you accept:** the signing step runs the script from the commit that was dispatched. The branch/tag rule, branch protection and your reading of the diff before approving are what make that commit trustworthy. Approve a signing run only for a commit you have reviewed.
+- GitHub masks secret values in logs, but treat the logs as sensitive: never add `set -x`, `env` or `printenv` to the signing job.
 
-## 6. Before the first real release
+## Part 6. Backup
 
-1. Dry run: create a throw-away draft release with a throw-away tag such as `v0.0.1-linux.1-rc.1` targeting the commit, attach any AppImage-shaped file, dispatch the workflow with `dry_run` on, approve the signing step, and read the log. It must end with `verified: v0.0.1-linux.1-rc.1 (current key)`. Delete the draft.
-2. Compare the `SHA256SUMS` printed by the `collect` job with `sha256sum` of your local AppImage **before you approve signing**.
-3. A failed or cancelled run publishes nothing: publishing is a separate job that only runs with `dry_run` off.
+- Keep **two encrypted copies** of `snap-release-current.pem` and **two** of `snap-release-next.pem`, in different places: a password manager that stores files or notes, plus an encrypted USB drive or a hardware token kept elsewhere. Losing `current` is recoverable (sign the next release with `next`, Part 7); losing both is not recoverable in-band: users would have to install by hand.
+- The GitHub secret is **not** a backup: GitHub never shows it again.
+- Do not keep a `.pem` in a repository folder, a synced folder (cloud drive, Syncthing), an unencrypted backup, or shell history. After a mistake, `history -c`, and treat the key as exposed.
+- Test the restore once: decrypt a copy, run Part 4 step 3 with it.
 
-Nothing in this repository has been run on GitHub yet; steps 1 to 3 are the first test.
+## Part 7. Rotation and compromise
+
+Full procedure: [updates.md, "Key rotation"](updates.md#key-rotation). In short:
+
+- **Planned rotation.** Ship a release signed with K1 that embeds `next = K2` and wait until users took it. Then replace the secret with K2 (`gh secret set ... < snap-release-next.pem`), publish the next release signed with K2, built with `current = K2`, `next = K3`. Destroy K1.
+- **Suspected compromise of the GitHub secret.** Delete the secret (`gh secret delete SNAP_RELEASE_SIGNING_KEY --env release-signing --repo $REPO`) and disable the workflow immediately; sign a release with `next` from a trusted machine (Part 4 step 3's command shape, with `next`), embedding a fresh `next`; publish a notice.
+- **Both keys compromised:** no in-band recovery; users install a new AppImage by hand from a source they trust.
+
+## What this does not cover
+
+- The first install is not protected by signatures: you trust where you downloaded it.
+- There is no freshness guarantee beyond "newer than the running version"; whoever controls the repository can withhold updates.
+- A signature proves your signing job approved the files; it says nothing about bugs.

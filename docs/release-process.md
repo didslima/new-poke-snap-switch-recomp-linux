@@ -7,6 +7,7 @@ Versions: `v1.5.0-linux.1-rc.1`, `-rc.2`, then `v1.5.0-linux.1`. A release candi
 ## 1. Before building
 
 - The branch to release (`release/…`) is reviewed and merged; CI is green on it ([ci.md](ci.md)); the known-failure list is unchanged or explained.
+- `.github/workflows/release.yml` is on `main` (GitHub starts a `workflow_dispatch` workflow only from the default branch's file), the three environments exist, and the rehearsal in [release-signing-setup.md](release-signing-setup.md#part-3-rehearsal-with-a-disposable-key-and-a-throw-away-tag) went as described. Until then no real release can be published.
 - `runtime/updater/release_keys.h` holds the production public key(s) (otherwise users' updaters cannot verify the release).
 - Pick the version string, for example `VER=1.5.0-linux.1-rc.1`. `scripts/build-appimage.sh` refuses anything that is not a release version unless `SNAP_DEV_BUILD=1`, which is for test builds only.
 
@@ -50,3 +51,5 @@ Record what you ran and on which GPU/driver in the release notes. Anything not r
 5. Afterwards, from an older install, `update-check --update-channel testing` should offer it (a stable release is offered on the default channel).
 
 If anything looks wrong at any step, delete the draft; nothing is public until the publish job runs.
+
+**If a run fails after it uploaded `SHA256SUMS` and `SHA256SUMS.sig`** (the publish step uploads them and then makes the draft public as a last call), the release is still a draft but now holds those two files, and `collect` refuses a draft with extra assets. Delete the two files from the draft (Releases, edit the draft) and run the workflow again; do not publish the draft by hand.
