@@ -52,7 +52,7 @@ A standalone AppImage start (no `RECOMPLAUNCHER_DATA`) keeps using your usual `~
 
 ## How the launcher treats an AppImage
 
-On Linux it does not run the `.AppImage` file: it unpacks it into a folder, deletes the file and starts `AppRun` with `APPDIR` set (`APPIMAGE` is not set). That is why the manifest names `AppRun`, and the reason an in-app updater must stay out of a launcher-managed install: the launcher owns updates for what it installed.
+On Linux it does not run the `.AppImage` file: it unpacks it into a folder, deletes the file and starts `AppRun` with `APPDIR` set (`APPIMAGE` is not set). That is why the manifest names `AppRun`, and why the in-app updater refuses to run under it: the launcher owns updates for what it installed ([updates.md](updates.md)).
 
 ## Requirements and limits
 

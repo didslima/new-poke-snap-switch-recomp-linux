@@ -1,0 +1,237 @@
+# Release: checksum, sign and publish a release of the Linux port. PREPARED, NOT YET RUN ON GITHUB (docs/release-signing-setup.md, docs/updates.md).
+#
+# The AppImage is built on the maintainer's machine, not here: it needs the game's generated code and AOT libraries, which are made from a game dump and
+# must never be on a CI runner. The maintainer uploads the AppImage to a DRAFT release with the tag, then starts this workflow by hand. Three jobs:
+#
+#   collect  no secrets, no environment. Checks the draft's assets, builds the verifier from this commit, writes SHA256SUMS.
+#   sign     environment `release-signing`: runs only after a required reviewer approves, on an allowed branch/tag. The ONLY job that can read
+#            SNAP_RELEASE_SIGNING_KEY, and only in its signing step. Signs SHA256SUMS, then verifies the signature with the app's own embedded keys.
+#   publish  environment `release-publish-stable` (required reviewers: a second, separate approval) or `release-publish-rc`. Re-verifies everything, then
+#            uploads SHA256SUMS and SHA256SUMS.sig and publishes the draft. Skipped when dry_run is true (the default).
+#
+# Triggers: workflow_dispatch only. No pull_request, pull_request_target, push or schedule trigger exists, so a fork or an untrusted workflow cannot reach
+# the signing key. Nothing here sets the Latest release unless make_latest is chosen.
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (vX.Y.Z-linux.N or vX.Y.Z-linux.N-rc.M). A DRAFT release with this tag must hold the AppImage."
+        required: true
+        type: string
+      dry_run:
+        description: "Collect, sign and verify, but do not publish"
+        required: true
+        type: boolean
+        default: true
+      make_latest:
+        description: "Mark a published stable release as Latest (never for a release candidate)"
+        required: true
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: release-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  collect:
+    name: Collect and checksum (no secrets)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    permissions:
+      contents: write   # reading a DRAFT release needs push access; this job holds no secret and never publishes
+    outputs:
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+      channel: ${{ steps.meta.outputs.channel }}
+      release_id: ${{ steps.meta.outputs.release_id }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Check the tag and find the draft release
+        id: meta
+        env:
+          TAG: ${{ inputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+          MAKE_LATEST: ${{ inputs.make_latest }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          re='^v(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})-linux\.[1-9][0-9]{0,5}(-rc\.[1-9][0-9]{0,5})?$'
+          [[ "$TAG" =~ $re ]] || { echo "::error::'$TAG' is not a release tag"; exit 1; }
+          if [[ "$TAG" == *-rc.* ]]; then pre=true; channel=rc; else pre=false; channel=stable; fi
+          if [[ "$pre" == true && "$MAKE_LATEST" == true ]]; then echo "::error::a release candidate cannot be Latest"; exit 1; fi
+          # a draft has no tag yet, so it is found by listing the releases
+          gh api "repos/$REPO/releases?per_page=100" --paginate | jq -s 'add' > all.json
+          jq -e --arg t "$TAG" '[.[] | select(.tag_name == $t)] | length == 1' all.json > /dev/null || { echo "::error::expected exactly one release with tag $TAG"; exit 1; }
+          jq -e --arg t "$TAG" --arg p "$pre" --arg sha "$SHA" '.[] | select(.tag_name == $t) | .draft == true and (.prerelease | tostring) == $p and .target_commitish == $sha' all.json > /dev/null \
+            || { echo "::error::the release must be a draft, with the prerelease flag matching the tag, targeting exactly this commit ($SHA)"; exit 1; }
+          id=$(jq -r --arg t "$TAG" '.[] | select(.tag_name == $t) | .id' all.json)
+          echo "$id" > release_id
+          echo "prerelease=$pre" >> "$GITHUB_OUTPUT"
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+          echo "release_id=$id" >> "$GITHUB_OUTPUT"
+      - name: Download and check the draft's assets
+        env:
+          TAG: ${{ inputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          ID: ${{ steps.meta.outputs.release_id }}
+        run: |
+          set -euo pipefail
+          mkdir assets
+          gh api "repos/$REPO/releases/$ID" --jq '.assets[] | "\(.id) \(.name)"' | while read -r aid name; do
+            [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}$ ]] || { echo "::error::unexpected asset name"; exit 1; }
+            gh api -H 'Accept: application/octet-stream' "repos/$REPO/releases/assets/$aid" > "assets/$name"
+          done
+          python3 - "$TAG" <<'PY'
+          import os, sys
+          tag = sys.argv[1]
+          want = f'New-Pokemon-Snap-Linux-{tag}-x86_64.AppImage'
+          names = sorted(os.listdir('assets'))
+          assert want in names, f'the draft has no {want}'
+          for n in names:
+              assert n == want, f'unexpected asset {n}: the draft may hold only {want} (SHA256SUMS and its signature are made here)'
+          p = os.path.join('assets', want)
+          assert 0 < os.path.getsize(p) <= 1 << 30, 'unusable AppImage size'
+          h = open(p, 'rb').read(16)
+          assert h[:4] == b'\x7fELF' and h[8:11] == b'AI\x02', 'not an AppImage (ELF with the type 2 marker)'
+          PY
+      - name: Build the verifier from this commit
+        run: |
+          set -euo pipefail
+          gcc -O2 -c third_party/monocypher/monocypher.c -o monocypher.o
+          gcc -O2 -c third_party/monocypher/monocypher-ed25519.c -o monocypher-ed25519.o
+          g++ -std=c++20 -O2 scripts/release_verify.cpp runtime/updater/verify.cpp runtime/updater/sums.cpp runtime/updater/version.cpp \
+              monocypher.o monocypher-ed25519.o -o snap_release_verify
+      - name: Write SHA256SUMS
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          python3 scripts/release_sign.py sums --tag "$TAG" --out SHA256SUMS assets/*
+          cat SHA256SUMS
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: release-collected
+          path: |
+            SHA256SUMS
+            snap_release_verify
+            assets/*
+          if-no-files-found: error
+          retention-days: 7
+
+  sign:
+    name: Sign (needs approval)
+    needs: collect
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    environment: release-signing
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          name: release-collected
+          path: collected
+      - name: Check that the checksums still match the files
+        run: |
+          set -euo pipefail
+          cd collected
+          # SHA256SUMS lists the assets by name; check them as they are now (and that nothing else is in the folder)
+          tail -n +2 SHA256SUMS | (cd assets && sha256sum --check --strict -)
+          test "$(tail -n +2 SHA256SUMS | wc -l)" = "$(ls assets | wc -l)"
+      - name: Sign SHA256SUMS
+        env:
+          SNAP_RELEASE_SIGNING_KEY: ${{ secrets.SNAP_RELEASE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          expect=()
+          while read -r k; do expect+=(--expect-pub "$k"); done < <(python3 scripts/release_sign.py keys)
+          [[ ${#expect[@]} -gt 0 ]] || { echo "::error::no public key is embedded in runtime/updater/release_keys.h"; exit 1; }
+          python3 scripts/release_sign.py sign --in collected/SHA256SUMS --out collected/SHA256SUMS.sig "${expect[@]}"
+      - name: Verify the signature with the app's own verifier
+        env:
+          TAG: ${{ inputs.tag }}
+          PRE: ${{ needs.collect.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          chmod +x collected/snap_release_verify
+          flag=0; [[ "$PRE" == true ]] && flag=1
+          collected/snap_release_verify collected/SHA256SUMS collected/SHA256SUMS.sig "$TAG" "$flag"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: release-signed
+          path: |
+            collected/SHA256SUMS
+            collected/SHA256SUMS.sig
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish (needs approval for stable)
+    needs: [collect, sign]
+    if: ${{ !inputs.dry_run }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    environment: ${{ needs.collect.outputs.channel == 'stable' && 'release-publish-stable' || 'release-publish-rc' }}
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          name: release-collected
+          path: collected
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          name: release-signed
+          path: signed
+      - name: Verify again, against the draft as it is now
+        env:
+          TAG: ${{ inputs.tag }}
+          PRE: ${{ needs.collect.outputs.prerelease }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          ID: ${{ needs.collect.outputs.release_id }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          chmod +x collected/snap_release_verify
+          flag=0; [[ "$PRE" == true ]] && flag=1
+          cmp collected/SHA256SUMS signed/SHA256SUMS
+          collected/snap_release_verify signed/SHA256SUMS signed/SHA256SUMS.sig "$TAG" "$flag"
+          gh api "repos/$REPO/releases/$ID" > rel.json
+          jq -e --arg sha "$SHA" '.draft == true and .target_commitish == $sha' rel.json > /dev/null || { echo "::error::the draft changed"; exit 1; }
+          mkdir now
+          jq -r '.assets[] | "\(.id) \(.name)"' rel.json | while read -r aid name; do
+            gh api -H 'Accept: application/octet-stream' "repos/$REPO/releases/assets/$aid" > "now/$name"
+          done
+          test "$(ls now)" = "$(ls collected/assets)"
+          tail -n +2 signed/SHA256SUMS | (cd now && sha256sum --check --strict -)
+      - name: Publish
+        env:
+          TAG: ${{ inputs.tag }}
+          PRE: ${{ needs.collect.outputs.prerelease }}
+          MAKE_LATEST: ${{ inputs.make_latest }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          ID: ${{ needs.collect.outputs.release_id }}
+        run: |
+          set -euo pipefail
+          for f in SHA256SUMS SHA256SUMS.sig; do
+            gh api --method POST -H 'Content-Type: application/octet-stream' --input "signed/$f" "https://uploads.github.com/repos/$REPO/releases/$ID/assets?name=$f" > /dev/null
+          done
+          latest=false
+          [[ "$PRE" == false && "$MAKE_LATEST" == true ]] && latest=true
+          gh api --method PATCH "repos/$REPO/releases/$ID" -F draft=false -F prerelease="$PRE" -f make_latest="$latest" > /dev/null

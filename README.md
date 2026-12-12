@@ -110,6 +110,7 @@ Early playable. The game boots to the title screen and the lab hub, all 14 cours
 - Save profiles with a picker, duplicate, import and restore from trash. Each commit is an immutable generation, and the current and 5 earlier generations are kept as backups.
 - One running copy per save folder, so two instances cannot corrupt a save.
 - A mod loader for loose-file packs that replace single game archive entries, including HD texture packs. See [docs/mods.md](docs/mods.md). The repo holds only the loader, never pack contents made from game data.
+- Linux AppImage only: [RecompLauncher support](docs/recomplauncher.md) (five prebuilt inputs, set up and started by the launcher) and an opt-in self-updater that verifies an Ed25519 signature and a SHA-256 checksum before replacing the AppImage and keeps the previous version ([docs/updates.md](docs/updates.md); needs `curl`; nothing runs unless you ask).
 - Options that go beyond the original game: draw distance, detail distance, full-rate distant animation, photos per expedition (72 original, up to 500), NEO-ONE speed and dialogue skipping.
 - Shiny Pokémon mod (experimental, off by default, cosmetic only): a small share of spawned Pokémon get a recolored texture. A row in the Effects settings tab picks Off, 1 in 4096, 1 in 512 or Test. The recolored textures are built on your PC from your own files. See [docs/shiny-mod-plan.md](docs/shiny-mod-plan.md).
 
