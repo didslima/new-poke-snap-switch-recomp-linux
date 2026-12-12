@@ -219,10 +219,18 @@ if(UNIX AND NOT APPLE)
   # Stage 5b/5c/5d-b1/5d-b2: Linux runner, signal handling, preflight, and optional AOT loader integration.
   set(SNAP_AOT_MAIN_LIB "${PROJECT_SOURCE_DIR}/build/linux-aot-abi3/main/lib/libsnap_main.a" CACHE FILEPATH "Linux AOT libsnap_main.a")
   set(SNAP_AOT_SDK_LIB "${PROJECT_SOURCE_DIR}/build/linux-aot-abi3/sdk/lib/libsnap_sdk.a" CACHE FILEPATH "Linux AOT libsnap_sdk.a")
+  # The self-updater (docs/updates.md): release metadata, signature and checksum verification (vendored Monocypher, third_party/monocypher), curl download,
+  # atomic AppImage replacement. Nothing in it runs unless the user asks (update-check, update-apply, update-rollback).
+  set(SNAP_LINUX_UPDATER_SOURCES
+    host/linux/update_cli_linux.cpp
+    runtime/updater/version.cpp runtime/updater/sums.cpp runtime/updater/verify.cpp runtime/updater/release.cpp
+    runtime/updater/fetch.cpp runtime/updater/install.cpp runtime/updater/updater.cpp
+    third_party/monocypher/monocypher.c third_party/monocypher/monocypher-ed25519.c)
   set(SNAP_LINUX_RUNNER_SOURCES
     host/linux/boot_linux.cpp host/linux/runner_linux.cpp host/linux/crash_linux.cpp
     host/linux/preflight_linux.cpp host/elf_check.cpp
-    host/linux/prepare_inputs_linux.cpp runtime/util/sha256.cpp)
+    host/linux/prepare_inputs_linux.cpp runtime/util/sha256.cpp
+    ${SNAP_LINUX_UPDATER_SOURCES})
   set(SNAP_LINUX_HLE_CORE_SOURCES
     runtime/hle/overrides.cpp runtime/hle/hle_config.cpp runtime/hle/settings.cpp
     runtime/hle/fs.cpp runtime/hle/fs_core.cpp
@@ -289,7 +297,7 @@ if(UNIX AND NOT APPLE)
 
   snap_os_test(snap_boot_linux_test tests/platform/boot_linux_test.cpp host/linux/runner_linux.cpp host/linux/crash_linux.cpp
                host/linux/preflight_linux.cpp host/elf_check.cpp runtime/os/linux/os_host_posix.cpp
-               host/linux/prepare_inputs_linux.cpp runtime/util/sha256.cpp)
+               host/linux/prepare_inputs_linux.cpp runtime/util/sha256.cpp ${SNAP_LINUX_UPDATER_SOURCES})
   target_include_directories(snap_boot_linux_test PRIVATE host)
   add_test(NAME boot_linux COMMAND snap_boot_linux_test)
   add_test(NAME boot_linux_help COMMAND snap_boot_linux --help)
@@ -571,6 +579,18 @@ if(UNIX AND NOT APPLE)
   add_test(NAME recomplauncher_linux
     COMMAND ${CMAKE_COMMAND} -E env SNAP_BOOT_LINUX_BIN=$<TARGET_FILE:snap_boot_linux>
             ${Python3_EXECUTABLE} -I ${PROJECT_SOURCE_DIR}/tests/platform/recomplauncher_linux_test.py)
+  # Updater: version ordering, SHA256SUMS parser, Ed25519 (RFC 8032 vectors), release selection, curl fetch, install and rollback, with disposable keys.
+  snap_os_test(snap_updater_test tests/platform/updater_test.cpp runtime/util/sha256.cpp
+               runtime/updater/version.cpp runtime/updater/sums.cpp runtime/updater/verify.cpp runtime/updater/release.cpp
+               runtime/updater/fetch.cpp runtime/updater/install.cpp runtime/updater/updater.cpp
+               third_party/monocypher/monocypher.c third_party/monocypher/monocypher-ed25519.c)
+  add_test(NAME updater COMMAND snap_updater_test)
+  # The release workflow runs this on the signature it just made, with the keys the app embeds, before anything is published.
+  snap_os_test(snap_release_verify scripts/release_verify.cpp runtime/updater/verify.cpp runtime/updater/sums.cpp runtime/updater/version.cpp
+               third_party/monocypher/monocypher.c third_party/monocypher/monocypher-ed25519.c)
+  add_test(NAME updater_e2e
+    COMMAND ${CMAKE_COMMAND} -E env SNAP_UPDATER_TEST_BIN=$<TARGET_FILE:snap_updater_test> SNAP_BOOT_LINUX_BIN=$<TARGET_FILE:snap_boot_linux>
+            ${Python3_EXECUTABLE} -I ${PROJECT_SOURCE_DIR}/tests/platform/updater_e2e_test.py)
   add_executable(snap_sha256_test tests/platform/sha256_test.cpp runtime/util/sha256.cpp)
   target_compile_features(snap_sha256_test PRIVATE cxx_std_20)
   add_test(NAME sha256 COMMAND snap_sha256_test)

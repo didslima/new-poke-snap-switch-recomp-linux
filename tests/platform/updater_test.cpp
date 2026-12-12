@@ -1,0 +1,819 @@
+// SPDX-License-Identifier: MIT
+// The self-updater (runtime/updater): version ordering, the strict SHA256SUMS parser, Ed25519 against the RFC 8032 vectors, key rotation, release
+// selection by channel, the whole check/apply flow against a fake server, safe replacement with injected failures, and rollback.
+// Every key here is a disposable TEST key derived from a fixed string in this file. None of them is, or protects, anything real.
+// Modes for the Python end-to-end test (tests/platform/updater_e2e_test.py): `verify-files` and `curl-get`.
+#include <dirent.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <string>
+#include <vector>
+
+extern "C" {
+#include "../../third_party/monocypher/monocypher-ed25519.h"
+}
+#include "../../runtime/updater/updater.h"
+#include "../../runtime/util/sha256.h"
+#include "ed25519_rfc8032_vectors.h"
+
+using namespace snap_update;
+
+static int g_fail = 0, g_checks = 0;
+#define CHECK(c) do { g_checks++; if (!(c)) { std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); g_fail++; } } while (0)
+#define CHECK_EQ(a, b) do { g_checks++; if (!((a) == (b))) { std::printf("FAIL %s:%d: %s == %s\n", __FILE__, __LINE__, #a, #b); g_fail++; } } while (0)
+
+// ---------- helpers ----------
+static std::string hex_to_bin(const std::string &h) {
+    std::string o;
+    for (size_t i = 0; i + 1 < h.size(); i += 2) o.push_back((char)std::strtol(h.substr(i, 2).c_str(), nullptr, 16));
+    return o;
+}
+static std::string bin_to_hex(const uint8_t *p, size_t n) {
+    static const char *d = "0123456789abcdef";
+    std::string s;
+    for (size_t i = 0; i < n; i++) { s.push_back(d[p[i] >> 4]); s.push_back(d[p[i] & 15]); }
+    return s;
+}
+static bool read_all(const std::string &p, std::string *o) {
+    std::FILE *f = std::fopen(p.c_str(), "rb");
+    if (!f) return false;
+    o->clear();
+    char b[4096]; size_t n;
+    while ((n = std::fread(b, 1, sizeof b, f)) > 0) o->append(b, n);
+    std::fclose(f);
+    return true;
+}
+static bool write_all(const std::string &p, const std::string &d) {
+    std::FILE *f = std::fopen(p.c_str(), "wb");
+    if (!f) return false;
+    const bool ok = std::fwrite(d.data(), 1, d.size(), f) == d.size();
+    return std::fclose(f) == 0 && ok;
+}
+static bool exists(const std::string &p) { struct stat st; return ::lstat(p.c_str(), &st) == 0; }
+static std::string slurp(const std::string &p) { std::string s; read_all(p, &s); return s; }
+static std::vector<std::string> list_dir(const std::string &d) {
+    std::vector<std::string> v;
+    if (DIR *dp = ::opendir(d.c_str())) {
+        while (dirent *e = ::readdir(dp)) if (std::strcmp(e->d_name, ".") && std::strcmp(e->d_name, "..")) v.push_back(e->d_name);
+        ::closedir(dp);
+    }
+    std::sort(v.begin(), v.end());
+    return v;
+}
+static std::string make_tmp() {
+    char t[] = "/tmp/snap_updater_test_XXXXXX";
+    return ::mkdtemp(t);
+}
+static void rm_rf(const std::string &p) {
+    struct stat st;
+    if (::lstat(p.c_str(), &st) != 0) return;
+    if (S_ISDIR(st.st_mode)) {
+        ::chmod(p.c_str(), 0700);
+        for (const std::string &n : list_dir(p)) rm_rf(p + "/" + n);
+        ::rmdir(p.c_str());
+    } else {
+        ::unlink(p.c_str());
+    }
+}
+
+struct TestKey {
+    uint8_t secret[64];
+    uint8_t pub[32];
+    std::string pub_hex;
+    explicit TestKey(const std::string &label) {
+        uint8_t seed[32];
+        snap_util::Sha256 h;
+        const std::string s = "snap-updater-DISPOSABLE-test-key:" + label;
+        h.update(s.data(), s.size());
+        h.finish(seed);
+        crypto_ed25519_key_pair(secret, pub, seed);
+        pub_hex = bin_to_hex(pub, 32);
+    }
+    std::string sign(const std::string &msg) const {
+        uint8_t sig[64];
+        crypto_ed25519_sign(sig, secret, reinterpret_cast<const uint8_t *>(msg.data()), msg.size());
+        return std::string(reinterpret_cast<char *>(sig), 64);
+    }
+};
+
+static KeySet keyset(const char *cur, const char *next) {
+    KeySet k;
+    std::string e;
+    const bool ok = make_key_set(cur ? cur : "", next ? next : "", &k, &e);
+    if (!ok) std::printf("make_key_set: %s\n", e.c_str());
+    return k;
+}
+
+static std::string fake_appimage(const std::string &tag, size_t pad = 4096) {
+    std::string s("\x7f" "ELF\x02\x01\x01\x00", 8);
+    s += std::string("AI\x02\x00\x00\x00\x00\x00", 8);
+    s += "appimage-payload-" + tag;
+    s.append(pad, 'x');
+    return s;
+}
+
+static std::string sums_text(const std::string &tag, bool pre, const std::vector<std::pair<std::string, std::string>> &files) {
+    std::string t = "# snap-linux-release 1 tag=" + tag + " prerelease=" + (pre ? "1" : "0") + "\n";
+    for (auto &f : files) t += snap_util::sha256_hex(f.second.data(), f.second.size()) + "  " + f.first + "\n";
+    return t;
+}
+
+// ---------- the fake server ----------
+struct Resp {
+    FetchStatus status = FetchStatus::Ok;
+    std::string body;
+    int http = 0;
+    bool partial = false;   // the body was cut: report Interrupted
+};
+struct FakeFetcher : Fetcher {
+    std::map<std::string, Resp> routes;
+    std::vector<std::string> requested;
+    FetchResult get(const std::string &url, const std::string &dest, uint64_t max_bytes, bool) override {
+        requested.push_back(url);
+        FetchResult r;
+        auto it = routes.find(url);
+        if (it == routes.end()) { r.status = FetchStatus::HttpError; r.http_code = 404; return r; }
+        const Resp &p = it->second;
+        if (p.status != FetchStatus::Ok) { r.status = p.status; r.http_code = p.http; return r; }
+        if (p.body.size() > max_bytes) { r.status = FetchStatus::TooLarge; return r; }
+        if (!write_all(dest, p.body)) { r.status = FetchStatus::Io; return r; }
+        r.status = FetchStatus::Ok;
+        return r;
+    }
+};
+
+struct World {
+    std::string root, bin_dir, user_dir, work_dir, target;
+    std::string old_bytes;
+    TestKey key{"main"};
+    FakeFetcher fetch;
+    Config cfg;
+    std::string new_tag, new_image;
+    std::string repo = "didslima/new-poke-snap-switch-recomp-linux";
+
+    explicit World(const std::string &current = "1.5.0-linux.1") {
+        root = make_tmp();
+        bin_dir = root + "/apps";
+        user_dir = root + "/userdata";
+        work_dir = root + "/cache/update";
+        ::mkdir(bin_dir.c_str(), 0755);
+        ::mkdir(user_dir.c_str(), 0755);
+        write_all(user_dir + "/save.dat", "PRECIOUS SAVE");
+        write_all(user_dir + "/settings.cfg", "settings");
+        target = bin_dir + "/Game.AppImage";
+        old_bytes = fake_appimage("v" + current);
+        write_all(target, old_bytes);
+        ::chmod(target.c_str(), 0755);
+        cfg.keys = keyset(key.pub_hex.c_str(), nullptr);
+        cfg.current_version = current;
+        cfg.appimage_path = target;
+        cfg.work_dir = work_dir;
+        cfg.fetcher = &fetch;
+    }
+    ~World() { rm_rf(root); }
+
+    std::string base(const std::string &tag) const { return "https://github.com/" + repo + "/releases/download/" + tag + "/"; }
+    std::string api() const { return "https://api.github.com/repos/" + repo + "/releases?per_page=30"; }
+
+    // Publishes a release on the fake server. sign_key: who signs. Returns the AppImage bytes.
+    std::string publish(const std::string &tag, bool pre, const TestKey *sign_key = nullptr, const std::string &appimage = "") {
+        const std::string image = appimage.empty() ? fake_appimage(tag) : appimage;
+        const std::string name = appimage_asset_name(tag);
+        const std::string sums = sums_text(tag, pre, {{name, image}});
+        const TestKey &k = sign_key ? *sign_key : key;
+        fetch.routes[base(tag) + kSumsAsset].body = sums;
+        fetch.routes[base(tag) + kSigAsset].body = k.sign(sums);
+        fetch.routes[base(tag) + name].body = image;
+        entries.push_back(entry(tag, pre, name, image.size()));
+        return image;
+    }
+    static std::string entry(const std::string &tag, bool pre, const std::string &name, size_t size, bool complete = true) {
+        std::string a = "{\"name\":\"" + name + "\",\"size\":" + std::to_string(size) + ",\"browser_download_url\":\"https://evil.example/" + name + "\"}";
+        std::string assets = a;
+        if (complete) {
+            assets += ",{\"name\":\"SHA256SUMS\",\"size\":200},{\"name\":\"SHA256SUMS.sig\",\"size\":64}";
+        }
+        return "{\"tag_name\":\"" + tag + "\",\"prerelease\":" + (pre ? "true" : "false") + ",\"draft\":false,\"assets\":[" + assets + "]}";
+    }
+    void list() {
+        std::string j = "[";
+        for (size_t i = 0; i < entries.size(); i++) j += (i ? "," : "") + entries[i];
+        fetch.routes[api()].body = j + "]";
+    }
+    std::vector<std::string> entries;
+    std::string target_bytes() const { return slurp(target); }
+    std::vector<std::string> bin_files() const { return list_dir(bin_dir); }
+    bool userdata_intact() const { return slurp(user_dir + "/save.dat") == "PRECIOUS SAVE" && slurp(user_dir + "/settings.cfg") == "settings" && list_dir(user_dir).size() == 2; }
+    bool asked_for(const std::string &needle) const { for (auto &u : fetch.requested) if (u.find(needle) != std::string::npos) return true; return false; }
+};
+
+// ---------- tests ----------
+static void test_versions() {
+    Version v;
+    CHECK(parse_version("1.5.0-linux.1", &v) && v.major == 1 && v.minor == 5 && v.patch == 0 && v.linux_rev == 1 && !v.rc);
+    CHECK(parse_version("v1.5.0-linux.1-rc.2", &v) && v.rc && v.rc_num == 2);
+    for (const char *bad : {"", "v", "1.5.0", "1.5", "v1.5.0-linux", "1.5.0-linux.0", "1.5.0-linux.01", "01.5.0-linux.1", "1.5.0-linux.1-rc.0", "1.5.0-linux.1-rc1",
+                            "1.5.0-linux.1-rc.", "1.5.0-linux.1-beta.1", "1.5.0-linux.1-rc.1-x", "1.5.0-linux.1 ", " 1.5.0-linux.1", "1.3.0-linux.1-rc1", "vv1.5.0-linux.1",
+                            "1.5.0-linux.1-RC.1", "1.5.0-linux.-1", "1.5.0-linux.1234567", "dev", "1.5.0-linux.1\n"})
+        CHECK(!parse_version(bad, &v));
+    auto P = [](const char *s) { Version x; parse_version(s, &x); return x; };
+    // ordering: a table of strictly increasing versions; every pair must compare accordingly (no lexical comparison)
+    const char *asc[] = {"1.4.0-linux.31", "1.5.0-linux.1-rc.1", "1.5.0-linux.1-rc.2", "1.5.0-linux.1-rc.10", "1.5.0-linux.1", "1.5.0-linux.2-rc.1", "1.5.0-linux.2",
+                         "1.5.0-linux.9", "1.5.0-linux.10", "1.5.1-linux.1-rc.1", "1.5.1-linux.1", "1.10.0-linux.1", "2.0.0-linux.1-rc.1"};
+    const int n = (int)(sizeof asc / sizeof *asc);
+    for (int i = 0; i < n; i++) for (int j = 0; j < n; j++) {
+        const int c = compare_versions(P(asc[i]), P(asc[j]));
+        CHECK_EQ(c < 0, i < j);
+        CHECK_EQ(c > 0, i > j);
+        CHECK_EQ(c == 0, i == j);
+    }
+    CHECK_EQ(version_tag(P("1.5.0-linux.1-rc.2")), std::string("v1.5.0-linux.1-rc.2"));
+    CHECK_EQ(version_tag(P("v1.5.0-linux.1")), std::string("v1.5.0-linux.1"));
+}
+
+static void test_rfc8032() {
+    for (const Rfc8032Vector &v : kRfc8032Vectors) {
+        const std::string msg = hex_to_bin(v.msg), sig = hex_to_bin(v.sig), pub = hex_to_bin(v.pub);
+        CHECK(ed25519_verify(reinterpret_cast<const uint8_t *>(sig.data()), reinterpret_cast<const uint8_t *>(pub.data()), msg.data(), msg.size()));
+        // the library's own signing reproduces the RFC signature exactly (Ed25519 is deterministic)
+        uint8_t seed[32], sk[64], pk[32], out[64];
+        const std::string seedb = hex_to_bin(v.secret);
+        std::memcpy(seed, seedb.data(), 32);
+        crypto_ed25519_key_pair(sk, pk, seed);
+        CHECK_EQ(bin_to_hex(pk, 32), std::string(v.pub));
+        crypto_ed25519_sign(out, sk, reinterpret_cast<const uint8_t *>(msg.data()), msg.size());
+        CHECK_EQ(bin_to_hex(out, 64), std::string(v.sig));
+        // anything changed fails
+        std::string bad = sig;
+        bad[10] ^= 1;
+        CHECK(!ed25519_verify(reinterpret_cast<const uint8_t *>(bad.data()), reinterpret_cast<const uint8_t *>(pub.data()), msg.data(), msg.size()));
+        std::string badmsg = msg + "x";
+        CHECK(!ed25519_verify(reinterpret_cast<const uint8_t *>(sig.data()), reinterpret_cast<const uint8_t *>(pub.data()), badmsg.data(), badmsg.size()));
+        std::string badpub = pub;
+        badpub[0] ^= 1;
+        CHECK(!ed25519_verify(reinterpret_cast<const uint8_t *>(sig.data()), reinterpret_cast<const uint8_t *>(badpub.data()), msg.data(), msg.size()));
+    }
+    CHECK(sizeof(kRfc8032Vectors) / sizeof(kRfc8032Vectors[0]) == 5);
+}
+
+static void test_sums_parser() {
+    const std::string h(64, 'a');
+    const std::string hdr = "# snap-linux-release 1 tag=v1.5.0-linux.1 prerelease=0\n";
+    const std::string good = hdr + h + "  New-Pokemon-Snap-Linux-v1.5.0-linux.1-x86_64.AppImage\n" + std::string(64, 'b') + "  notes.txt\n";
+    ReleaseSums s;
+    std::string e;
+    CHECK(parse_sums(good, &s, &e));
+    CHECK(s.tag == "v1.5.0-linux.1" && !s.prerelease && s.entries.size() == 2 && s.find("notes.txt") && !s.find("nope"));
+    CHECK(parse_sums("# snap-linux-release 1 tag=v1.5.0-linux.1-rc.1 prerelease=1\n" + h + "  a.bin\n", &s, &e) && s.prerelease);
+
+    struct Bad { const char *why; std::string text; };
+    const std::string e1 = h + "  a.bin\n";
+    std::vector<Bad> bad = {
+        {"empty", ""},
+        {"no newline at end", hdr + e1.substr(0, e1.size() - 1)},
+        {"no header", e1},
+        {"header only", hdr},
+        {"second header", hdr + hdr + e1},
+        {"header not first", e1 + hdr},
+        {"unknown format", "# snap-linux-release 2 tag=v1.5.0-linux.1 prerelease=0\n" + e1},
+        {"tag without v", "# snap-linux-release 1 tag=1.5.0-linux.1 prerelease=0\n" + e1},
+        {"old tag style", "# snap-linux-release 1 tag=v1.3.0-linux.1-rc1 prerelease=1\n" + e1},
+        {"no prerelease field", "# snap-linux-release 1 tag=v1.5.0-linux.1\n" + e1},
+        {"prerelease=2", "# snap-linux-release 1 tag=v1.5.0-linux.1 prerelease=2\n" + e1},
+        {"prerelease=true", "# snap-linux-release 1 tag=v1.5.0-linux.1 prerelease=true\n" + e1},
+        {"stable tag flagged prerelease", "# snap-linux-release 1 tag=v1.5.0-linux.1 prerelease=1\n" + e1},
+        {"rc tag flagged stable", "# snap-linux-release 1 tag=v1.5.0-linux.1-rc.1 prerelease=0\n" + e1},
+        {"extra header field", "# snap-linux-release 1 tag=v1.5.0-linux.1 prerelease=0 x=1\n" + e1},
+        {"duplicate name", hdr + e1 + std::string(64, 'c') + "  a.bin\n"},
+        {"duplicate line", hdr + e1 + e1},
+        {"path with directory", hdr + h + "  sub/a.bin\n"},
+        {"parent path", hdr + h + "  ../a.bin\n"},
+        {"absolute path", hdr + h + "  /etc/passwd\n"},
+        {"dotdot inside name", hdr + h + "  a..bin\n"},
+        {"name starts with dot", hdr + h + "  .hidden\n"},
+        {"backslash", hdr + h + "  a\\b.bin\n"},
+        {"binary marker", hdr + h + " *a.bin\n"},
+        {"one space", hdr + h + " a.bin\n"},
+        {"three spaces", hdr + h + "   a.bin\n"},
+        {"tab separator", hdr + h + "\ta.bin\n"},
+        {"uppercase hash", hdr + std::string(64, 'A') + "  a.bin\n"},
+        {"short hash", hdr + std::string(63, 'a') + "  a.bin\n"},
+        {"long hash", hdr + std::string(65, 'a') + "  a.bin\n"},
+        {"non-hex hash", hdr + std::string(63, 'a') + "g  a.bin\n"},
+        {"missing name", hdr + h + "  \n"},
+        {"blank line", hdr + "\n" + e1},
+        {"comment line", hdr + "# hello\n" + e1},
+        {"trailing space in name", hdr + h + "  a.bin \n"},
+        {"CRLF", "# snap-linux-release 1 tag=v1.5.0-linux.1 prerelease=0\r\n" + e1},
+        {"NUL byte", hdr + h + std::string("  a\0b\n", 6)},
+        {"non-ASCII", hdr + h + "  \xc3\xa9.bin\n"},
+        {"name with space", hdr + h + "  a b.bin\n"},
+        {"name too long", hdr + h + "  " + std::string(129, 'a') + "\n"},
+    };
+    {
+        std::string many = hdr;
+        for (int i = 0; i < 65; i++) many += h + "  f" + std::to_string(i) + ".bin\n";
+        bad.push_back({"too many entries", many});
+        bad.push_back({"too large", hdr + std::string(70000, 'x') + "\n"});
+    }
+    for (const Bad &b : bad) {
+        ReleaseSums r;
+        std::string err;
+        const bool ok = parse_sums(b.text, &r, &err);
+        if (ok) std::printf("accepted a bad sums file: %s\n", b.why);
+        CHECK(!ok);
+        CHECK(!err.empty());
+    }
+}
+
+static void test_keys_and_rotation() {
+    TestKey k1("k1"), k2("k2"), k3("k3");
+    const std::string tag = "v1.5.0-linux.1", sums = sums_text(tag, false, {{"a.bin", "x"}});
+    auto verify = [&](const KeySet &ks, const TestKey &signer) { return verify_release_sums(ks, sums, signer.sign(sums), tag, false, nullptr); };
+
+    // make_key_set validation
+    KeySet tmp;
+    std::string e;
+    CHECK(make_key_set("", "", &tmp, &e) && !tmp.any());
+    CHECK(make_key_set(k1.pub_hex, "", &tmp, &e) && tmp.set[0] && !tmp.set[1]);
+    CHECK(make_key_set("", k2.pub_hex, &tmp, &e) && !tmp.set[0] && tmp.set[1]);
+    CHECK(!make_key_set("zz", "", &tmp, &e));
+    CHECK(!make_key_set(std::string(64, '0'), "", &tmp, &e));       // all zero
+    CHECK(!make_key_set(std::string(63, 'a'), "", &tmp, &e));
+    CHECK(!make_key_set(k1.pub_hex, k1.pub_hex, &tmp, &e));         // same key twice
+    CHECK(!make_key_set(k1.pub_hex, std::string(64, 'g'), &tmp, &e));
+
+    // missing key: nothing verifies, even a perfect signature
+    CHECK(verify(KeySet{}, k1).status == VerifyStatus::NoKeys);
+
+    // current + next both embedded: either validates
+    const KeySet both = keyset(k1.pub_hex.c_str(), k2.pub_hex.c_str());
+    VerifyResult r = verify(both, k1);
+    CHECK(r.status == VerifyStatus::Ok && r.key_slot == 0);
+    r = verify(both, k2);
+    CHECK(r.status == VerifyStatus::Ok && r.key_slot == 1);
+    CHECK(verify(both, k3).status == VerifyStatus::BadSignature);
+
+    // an older build that only knows k1 cannot see releases signed by k2 (why `next` is shipped one release ahead)
+    CHECK(verify(keyset(k1.pub_hex.c_str(), nullptr), k2).status == VerifyStatus::BadSignature);
+
+    // step 2 of the rotation: the new build has current=k2, next=k3. k1 is retired; k2 and k3 verify.
+    const KeySet rotated = keyset(k2.pub_hex.c_str(), k3.pub_hex.c_str());
+    CHECK(verify(rotated, k1).status == VerifyStatus::BadSignature);
+    CHECK(verify(rotated, k2).status == VerifyStatus::Ok);
+    CHECK(verify(rotated, k3).status == VerifyStatus::Ok);
+
+    // compromise of `current` (k1): the maintainer signs with `next` (k2) a release whose binary embeds only fresh keys (k2 current, k3 next):
+    // installs that took that update no longer trust k1 at all.
+    CHECK(verify(keyset(k2.pub_hex.c_str(), k3.pub_hex.c_str()), k1).status == VerifyStatus::BadSignature);
+    // and the release that carries the new binary was itself signed by k2, which the OLD build (k1 current, k2 next) accepts
+    CHECK(verify(both, k2).status == VerifyStatus::Ok);
+
+    // An unset slot is all zero bytes. The all-zero key is a small-order point, for which a forged signature (R = identity, S = 0) is accepted by some
+    // messages. A slot that is not set must therefore never be tried: find a message the raw check accepts under the zero key, and make sure the whole
+    // chain still refuses it when only slot 0 is set.
+    {
+        uint8_t zero[32] = {}, forged[64] = {};
+        forged[0] = 1;   // R = the identity point's encoding, S = 0
+        const KeySet only_k1 = keyset(k1.pub_hex.c_str(), nullptr);
+        int found = 0;
+        for (int i = 0; i < 400 && found < 3; i++) {
+            const std::string m = "# snap-linux-release 1 tag=" + tag + " prerelease=0\n" + std::string(64, 'a') + "  a" + std::to_string(i) + ".bin\n";
+            if (ed25519_verify(forged, zero, m.data(), m.size())) {
+                found++;
+                CHECK(verify_release_sums(only_k1, m, std::string(reinterpret_cast<char *>(forged), 64), tag, false, nullptr).status == VerifyStatus::BadSignature);
+            }
+        }
+        std::printf("note: %d zero-key forgeries accepted by the raw check (all refused by the chain)\n", found);
+    }
+
+    // signature length and content
+    CHECK(verify_release_sums(both, sums, std::string(63, 'x'), tag, false, nullptr).status == VerifyStatus::BadSignatureLength);
+    CHECK(verify_release_sums(both, sums, "", tag, false, nullptr).status == VerifyStatus::BadSignatureLength);
+    CHECK(verify_release_sums(both, sums, k1.sign(sums) + "x", tag, false, nullptr).status == VerifyStatus::BadSignatureLength);
+    std::string sig = k1.sign(sums);
+    sig[5] ^= 0x40;
+    CHECK(verify_release_sums(both, sums, sig, tag, false, nullptr).status == VerifyStatus::BadSignature);
+
+    // modified SHA256SUMS: one bit, appended line, swapped hash
+    std::string m = sums;
+    m[m.size() - 5] = m[m.size() - 5] == 'a' ? 'b' : 'a';
+    CHECK(verify_release_sums(both, m, k1.sign(sums), tag, false, nullptr).status == VerifyStatus::BadSignature);
+    CHECK(verify_release_sums(both, sums + std::string(64, 'e') + "  evil.bin\n", k1.sign(sums), tag, false, nullptr).status == VerifyStatus::BadSignature);
+
+    // the signature covers the header: tag and prerelease checked against the metadata's
+    CHECK(verify_release_sums(both, sums, k1.sign(sums), "v1.5.0-linux.2", false, nullptr).status == VerifyStatus::TagMismatch);
+    CHECK(verify_release_sums(both, sums, k1.sign(sums), tag, true, nullptr).status == VerifyStatus::PrereleaseMismatch);
+    const std::string rcsums = sums_text("v1.5.0-linux.1-rc.1", true, {{"a.bin", "x"}});
+    CHECK(verify_release_sums(both, rcsums, k1.sign(rcsums), "v1.5.0-linux.1-rc.1", true, nullptr).status == VerifyStatus::Ok);
+    CHECK(verify_release_sums(both, rcsums, k1.sign(rcsums), "v1.5.0-linux.1-rc.1", false, nullptr).status == VerifyStatus::PrereleaseMismatch);
+    CHECK(verify_release_sums(both, rcsums, k1.sign(rcsums), "v1.5.0-linux.1", false, nullptr).status == VerifyStatus::TagMismatch);
+
+    // a correctly signed but malformed file is refused after the signature check
+    const std::string dup = "# snap-linux-release 1 tag=" + tag + " prerelease=0\n" + std::string(64, 'a') + "  a.bin\n" + std::string(64, 'b') + "  a.bin\n";
+    CHECK(verify_release_sums(both, dup, k1.sign(dup), tag, false, nullptr).status == VerifyStatus::BadSums);
+}
+
+static void test_selection() {
+    auto rels = [](const std::string &json) { std::vector<Release> v; int skipped = 0; std::string e; CHECK(parse_releases(json, &v, &skipped, &e)); return v; };
+    auto E = [](const std::string &tag, bool pre, bool complete = true) { return World::entry(tag, pre, appimage_asset_name(tag), 100, complete); };
+    Version cur;
+    parse_version("1.5.0-linux.1", &cur);
+    const std::string list = "[" + E("v1.6.0-linux.1-rc.1", true) + "," + E("v1.5.1-linux.1", false) + "," + E("v1.5.0-linux.1", false) + "," + E("v1.4.0-linux.1", false) + "," +
+                             E("v1.5.0-linux.2-rc.2", true) + "," + E("v1.5.0-linux.2-rc.1", true) + "]";
+    auto R = rels(list);
+    const Release *r = select_update(R, cur, Channel::Stable);
+    CHECK(r && r->tag == "v1.5.1-linux.1");
+    r = select_update(R, cur, Channel::Testing);
+    CHECK(r && r->tag == "v1.6.0-linux.1-rc.1");
+
+    // the highest stable wins over an older RC; an RC of the version I already have is not an update
+    parse_version("1.5.1-linux.1", &cur);
+    CHECK(!select_update(R, cur, Channel::Stable));
+    r = select_update(R, cur, Channel::Testing);
+    CHECK(r && r->tag == "v1.6.0-linux.1-rc.1");
+    parse_version("1.5.0-linux.1", &cur);
+    auto R2 = rels("[" + E("v1.5.0-linux.1-rc.2", true) + "," + E("v1.5.0-linux.1-rc.1", true) + "]");
+    CHECK(!select_update(R2, cur, Channel::Testing));                 // RC precedes its own stable release
+    parse_version("1.5.0-linux.1-rc.1", &cur);
+    r = select_update(R2, cur, Channel::Testing);
+    CHECK(r && r->tag == "v1.5.0-linux.1-rc.2");
+    CHECK(!select_update(R2, cur, Channel::Stable));
+    auto R3 = rels("[" + E("v1.5.0-linux.1", false) + "]");
+    r = select_update(R3, cur, Channel::Stable);                       // RC -> stable of the same numbers
+    CHECK(r && r->tag == "v1.5.0-linux.1");
+    r = select_update(R3, cur, Channel::Testing);
+    CHECK(r && r->tag == "v1.5.0-linux.1");
+
+    // dropped entries: drafts, foreign tags, a prerelease flag that disagrees with the tag, tags without v
+    int skipped = 0;
+    std::vector<Release> out;
+    std::string err;
+    const std::string weird = "[{\"tag_name\":\"v1.9.0-linux.1\",\"prerelease\":false,\"draft\":true,\"assets\":[]}," +
+                              std::string("{\"tag_name\":\"v1.2.0\",\"prerelease\":false,\"assets\":[]},") +
+                              "{\"tag_name\":\"v1.9.0-linux.1-rc.1\",\"prerelease\":false,\"assets\":[]}," +
+                              "{\"tag_name\":\"v1.9.0-linux.1\",\"prerelease\":true,\"assets\":[]}," +
+                              "{\"tag_name\":\"1.9.0-linux.1\",\"prerelease\":false,\"assets\":[]}," +
+                              "{\"tag_name\":7,\"prerelease\":false}, 5, {\"tag_name\":\"v1.5.0-linux.1\"}]";
+    CHECK(parse_releases(weird, &out, &skipped, &err));
+    CHECK(out.empty());
+    CHECK_EQ(skipped, 8);
+
+    // incomplete releases (still uploading) are skipped in favor of an older complete one
+    parse_version("1.4.0-linux.1", &cur);
+    auto R4 = rels("[" + E("v1.5.0-linux.2", false, false) + "," + E("v1.5.0-linux.1", false) + "]");
+    r = select_update(R4, cur, Channel::Stable);
+    CHECK(r && r->tag == "v1.5.0-linux.1");
+
+    CHECK(!parse_releases("not json", &out, nullptr, &err));
+    CHECK(!parse_releases("{\"a\":1}", &out, nullptr, &err));
+    CHECK(parse_releases("[]", &out, nullptr, &err) && out.empty());
+}
+
+static void test_flow_valid() {
+    World w;
+    const std::string img = w.publish("v1.5.0-linux.2", false);
+    w.list();
+    Outcome o = check(w.cfg);
+    CHECK(o.code == Code::UpdateAvailable && o.tag == "v1.5.0-linux.2" && !o.prerelease);
+    CHECK_EQ(o.sha256, snap_util::sha256_hex(img.data(), img.size()));
+    CHECK(w.target_bytes() == w.old_bytes);   // check changes nothing
+    CHECK(!w.asked_for("x86_64.AppImage"));   // and does not download the AppImage
+
+    o = apply(w.cfg);
+    CHECK(o.code == Code::Installed);
+    CHECK(w.target_bytes() == img);
+    CHECK(slurp(previous_path(w.target)) == w.old_bytes);
+    CHECK(slurp(pending_path(w.target)) == "v1.5.0-linux.2\n");
+    CHECK(!exists(download_path(w.target)));
+    struct stat st;
+    CHECK(::stat(w.target.c_str(), &st) == 0 && (st.st_mode & 0111) == 0111);
+    CHECK(w.userdata_intact());
+    const std::vector<std::string> expect = {"Game.AppImage", "Game.AppImage.pending", "Game.AppImage.previous"};
+    CHECK(w.bin_files() == expect);
+    // every URL asked for is the API list or a download URL of the verified release, built here; the metadata's evil URL was never used
+    for (const std::string &u : w.fetch.requested) CHECK(u == w.api() || u.rfind(w.base("v1.5.0-linux.2"), 0) == 0);
+    CHECK(!w.asked_for("evil.example"));
+
+    // rollback puts the old file back, once
+    InstallState s = read_install_state(w.target);
+    CHECK(s.has_previous && s.pending && s.pending_tag == "v1.5.0-linux.2");
+    o = rollback(w.cfg);
+    CHECK(o.code == Code::RolledBack);
+    CHECK(w.target_bytes() == w.old_bytes);
+    CHECK(!exists(pending_path(w.target)) && !exists(previous_path(w.target)));
+    CHECK(rollback(w.cfg).code == Code::NoPrevious);
+    CHECK(w.target_bytes() == w.old_bytes);
+    CHECK(w.userdata_intact());
+
+    // already current: nothing offered
+    World c("1.5.0-linux.2");
+    c.publish("v1.5.0-linux.2", false);
+    c.list();
+    CHECK(check(c.cfg).code == Code::UpToDate);
+    CHECK(apply(c.cfg).code == Code::UpToDate);
+    CHECK(!c.asked_for("x86_64.AppImage"));
+}
+
+static void test_flow_rejections() {
+    {   // invalid signature
+        World w;
+        w.publish("v1.5.0-linux.2", false);
+        w.fetch.routes[w.base("v1.5.0-linux.2") + kSigAsset].body[7] ^= 1;
+        w.list();
+        CHECK(apply(w.cfg).code == Code::BadSignature);
+        CHECK(w.target_bytes() == w.old_bytes && w.bin_files() == std::vector<std::string>{"Game.AppImage"});
+        CHECK(!w.asked_for("x86_64.AppImage"));   // never downloaded
+    }
+    {   // wrong public key: the release is signed by someone else
+        World w;
+        TestKey other("attacker");
+        w.publish("v1.5.0-linux.2", false, &other);
+        w.list();
+        CHECK(apply(w.cfg).code == Code::BadSignature);
+        CHECK(w.target_bytes() == w.old_bytes && !w.asked_for("x86_64.AppImage"));
+    }
+    {   // modified SHA256SUMS (the attacker swaps the hash to match a malicious AppImage)
+        World w;
+        const std::string name = appimage_asset_name("v1.5.0-linux.2");
+        w.publish("v1.5.0-linux.2", false);
+        const std::string evil = fake_appimage("evil");
+        w.fetch.routes[w.base("v1.5.0-linux.2") + kSumsAsset].body = sums_text("v1.5.0-linux.2", false, {{name, evil}});
+        w.fetch.routes[w.base("v1.5.0-linux.2") + name].body = evil;
+        w.list();
+        CHECK(apply(w.cfg).code == Code::BadSignature);
+        CHECK(w.target_bytes() == w.old_bytes && !w.asked_for("x86_64.AppImage"));
+    }
+    {   // modified AppImage: same size, other content
+        World w;
+        const std::string name = appimage_asset_name("v1.5.0-linux.2");
+        std::string img = w.publish("v1.5.0-linux.2", false);
+        img[img.size() / 2] ^= 1;
+        w.fetch.routes[w.base("v1.5.0-linux.2") + name].body = img;
+        w.list();
+        CHECK(apply(w.cfg).code == Code::ChecksumMismatch);
+        CHECK(w.target_bytes() == w.old_bytes && w.bin_files() == std::vector<std::string>{"Game.AppImage"});
+        // different size
+        w.fetch.routes[w.base("v1.5.0-linux.2") + name].body = img + "more";
+        w.list();
+        const Outcome o = apply(w.cfg);
+        CHECK(o.code == Code::SizeMismatch || o.code == Code::DownloadFailed);
+        CHECK(w.target_bytes() == w.old_bytes && w.bin_files() == std::vector<std::string>{"Game.AppImage"});
+    }
+    {   // tag mismatch: the signed files of 1.5.0-linux.1 replayed under 1.5.0-linux.2
+        World w("1.4.0-linux.1");
+        w.publish("v1.5.0-linux.1", false);
+        w.publish("v1.5.0-linux.2", false);
+        const std::string t1 = w.base("v1.5.0-linux.1"), t2 = w.base("v1.5.0-linux.2");
+        w.fetch.routes[t2 + kSumsAsset] = w.fetch.routes[t1 + kSumsAsset];
+        w.fetch.routes[t2 + kSigAsset] = w.fetch.routes[t1 + kSigAsset];
+        w.entries.erase(w.entries.begin());   // only 1.5.0-linux.2 is listed
+        w.list();
+        CHECK(apply(w.cfg).code == Code::TagMismatch);
+        CHECK(w.target_bytes() == w.old_bytes);
+    }
+    {   // prerelease mismatch: metadata says stable, the signed file (an RC's) says prerelease; and the other way
+        World w("1.4.0-linux.1");
+        w.publish("v1.5.0-linux.1", false);
+        w.fetch.routes[w.base("v1.5.0-linux.1") + kSumsAsset].body = sums_text("v1.5.0-linux.1", true, {{appimage_asset_name("v1.5.0-linux.1"), w.fetch.routes[w.base("v1.5.0-linux.1") + appimage_asset_name("v1.5.0-linux.1")].body}});
+        w.fetch.routes[w.base("v1.5.0-linux.1") + kSigAsset].body = w.key.sign(w.fetch.routes[w.base("v1.5.0-linux.1") + kSumsAsset].body);
+        w.list();
+        const Outcome o = apply(w.cfg);
+        CHECK(o.code == Code::BadSums);   // the signed header is self-inconsistent (stable tag, prerelease=1)
+        CHECK(w.target_bytes() == w.old_bytes);
+        // metadata flagged prerelease on a stable tag: the entry is dropped, nothing offered
+        World v("1.4.0-linux.1");
+        v.publish("v1.5.0-linux.1", false);
+        v.entries[0] = World::entry("v1.5.0-linux.1", true, appimage_asset_name("v1.5.0-linux.1"), 100);
+        v.list();
+        CHECK(check(v.cfg).code == Code::UpToDate && !v.asked_for("SHA256SUMS"));
+        // an RC listed as stable
+        World r("1.4.0-linux.1");
+        r.publish("v1.5.0-linux.1-rc.1", true);
+        r.entries[0] = World::entry("v1.5.0-linux.1-rc.1", false, appimage_asset_name("v1.5.0-linux.1-rc.1"), 100);
+        r.list();
+        r.cfg.channel = Channel::Testing;
+        CHECK(check(r.cfg).code == Code::UpToDate && !r.asked_for("SHA256SUMS"));
+    }
+    {   // signed but malformed checksum file
+        World w;
+        const std::string name = appimage_asset_name("v1.5.0-linux.2");
+        w.publish("v1.5.0-linux.2", false);
+        const std::string h(64, 'a');
+        const std::string dup = "# snap-linux-release 1 tag=v1.5.0-linux.2 prerelease=0\n" + h + "  " + name + "\n" + h + "  " + name + "\n";
+        w.fetch.routes[w.base("v1.5.0-linux.2") + kSumsAsset].body = dup;
+        w.fetch.routes[w.base("v1.5.0-linux.2") + kSigAsset].body = w.key.sign(dup);
+        w.list();
+        CHECK(apply(w.cfg).code == Code::BadSums);
+        // signed, well formed, but without the AppImage line
+        const std::string noapp = sums_text("v1.5.0-linux.2", false, {{"other.txt", "x"}});
+        w.fetch.routes[w.base("v1.5.0-linux.2") + kSumsAsset].body = noapp;
+        w.fetch.routes[w.base("v1.5.0-linux.2") + kSigAsset].body = w.key.sign(noapp);
+        CHECK(apply(w.cfg).code == Code::BadSums);
+        CHECK(w.target_bytes() == w.old_bytes);
+    }
+    {   // no signing key in this build
+        World w;
+        w.publish("v1.5.0-linux.2", false);
+        w.list();
+        w.cfg.keys = KeySet{};
+        const Outcome o = apply(w.cfg);
+        CHECK(o.code == Code::NoKeys);
+        CHECK(w.fetch.requested.empty());   // refused before touching the network
+        CHECK(w.target_bytes() == w.old_bytes);
+    }
+    {   // current version is not a release version
+        World w;
+        w.publish("v1.5.0-linux.2", false);
+        w.list();
+        for (const char *v : {"", "dev", "1.3.0-linux.1-rc1", "1.5.0"}) {
+            w.cfg.current_version = v;
+            CHECK(check(w.cfg).code == Code::BadVersion);
+        }
+        CHECK(w.fetch.requested.empty());
+    }
+    {   // network failures: nothing changes, and the failure is reported, not hidden
+        World w;
+        w.publish("v1.5.0-linux.2", false);
+        w.list();
+        w.fetch.routes[w.api()].status = FetchStatus::Network;
+        CHECK(check(w.cfg).code == Code::Network);
+        w.fetch.routes[w.api()].status = FetchStatus::Timeout;
+        CHECK(check(w.cfg).code == Code::Network);
+        w.fetch.routes[w.api()].status = FetchStatus::NoCurl;
+        const Outcome o = check(w.cfg);
+        CHECK(o.code == Code::NoCurl && o.message.find("curl") != std::string::npos);
+        w.fetch.routes[w.api()].status = FetchStatus::Ok;
+        w.fetch.routes[w.api()].body = "<html>rate limited</html>";
+        CHECK(check(w.cfg).code == Code::BadMetadata);
+        w.list();
+        w.fetch.routes[w.base("v1.5.0-linux.2") + kSigAsset].status = FetchStatus::HttpError;
+        w.fetch.routes[w.base("v1.5.0-linux.2") + kSigAsset].http = 404;
+        CHECK(check(w.cfg).code == Code::Network);
+        CHECK(w.target_bytes() == w.old_bytes);
+    }
+    {   // interrupted download of the AppImage
+        World w;
+        const std::string name = appimage_asset_name("v1.5.0-linux.2");
+        w.publish("v1.5.0-linux.2", false);
+        w.list();
+        w.fetch.routes[w.base("v1.5.0-linux.2") + name].status = FetchStatus::Interrupted;
+        const Outcome o = apply(w.cfg);
+        CHECK(o.code == Code::DownloadFailed);
+        CHECK(w.target_bytes() == w.old_bytes && w.bin_files() == std::vector<std::string>{"Game.AppImage"});
+        w.fetch.routes[w.base("v1.5.0-linux.2") + name].status = FetchStatus::TooLarge;
+        CHECK(apply(w.cfg).code == Code::DownloadFailed);
+        CHECK(w.bin_files() == std::vector<std::string>{"Game.AppImage"} && w.userdata_intact());
+        // and a retry after the network is back works
+        w.fetch.routes[w.base("v1.5.0-linux.2") + name].status = FetchStatus::Ok;
+        CHECK(apply(w.cfg).code == Code::Installed);
+    }
+    {   // not an AppImage that can be replaced
+        World w;
+        w.publish("v1.5.0-linux.2", false);
+        w.list();
+        w.cfg.appimage_path = "";
+        CHECK(apply(w.cfg).code == Code::NotInstallable);
+        ::symlink(w.target.c_str(), (w.bin_dir + "/link.AppImage").c_str());
+        w.cfg.appimage_path = w.bin_dir + "/link.AppImage";
+        CHECK(apply(w.cfg).code == Code::NotInstallable);
+        CHECK(!w.asked_for("x86_64.AppImage") && w.target_bytes() == w.old_bytes);
+        w.cfg.appimage_path = w.bin_dir + "/missing.AppImage";
+        CHECK(apply(w.cfg).code == Code::NotInstallable);
+    }
+    {   // an ELF that is not an AppImage (no type 2 marker) is not installed either
+        World w;
+        w.publish("v1.5.0-linux.2", false, nullptr, std::string("\x7f" "ELF\x02\x01\x01\x00", 8) + std::string(64, 'q'));
+        w.list();
+        CHECK(apply(w.cfg).code == Code::InstallFailed);
+        CHECK(w.target_bytes() == w.old_bytes && w.bin_files() == std::vector<std::string>{"Game.AppImage"});
+    }
+    {   // a verified, correctly hashed file that is not an AppImage is not installed
+        World w;
+        w.publish("v1.5.0-linux.2", false, nullptr, "#!/bin/sh\necho pwned\n");
+        w.list();
+        const Outcome o = apply(w.cfg);
+        CHECK(o.code == Code::InstallFailed);
+        CHECK(w.target_bytes() == w.old_bytes && w.bin_files() == std::vector<std::string>{"Game.AppImage"});
+    }
+}
+
+static void test_install_failures() {
+    // a failure at each step leaves the installed file exactly as it was and removes everything the attempt made
+    for (int step = 1; step <= 4; step++) {
+        World w;
+        const std::string img = w.publish("v1.5.0-linux.2", false);
+        w.list();
+        w.cfg.faults.fail_step = step;
+        const Outcome o = apply(w.cfg);
+        CHECK(o.code == Code::InstallFailed);
+        CHECK(w.target_bytes() == w.old_bytes);
+        CHECK(!exists(pending_path(w.target)));
+        CHECK(!exists(download_path(w.target)));
+        for (const std::string &f : w.bin_files()) CHECK(f == "Game.AppImage" || f == "Game.AppImage.previous");   // .previous (if any) equals the installed file
+        if (exists(previous_path(w.target))) CHECK(slurp(previous_path(w.target)) == w.old_bytes);
+        CHECK(w.userdata_intact());
+        // the same update then succeeds
+        w.cfg.faults.fail_step = 0;
+        CHECK(apply(w.cfg).code == Code::Installed);
+        CHECK(w.target_bytes() == img);
+    }
+    {   // unwritable folder
+        World w;
+        w.publish("v1.5.0-linux.2", false);
+        w.list();
+        ::chmod(w.bin_dir.c_str(), 0555);
+        if (::access(w.bin_dir.c_str(), W_OK) != 0) {
+            const Outcome o = apply(w.cfg);
+            CHECK(o.code == Code::NotInstallable || o.code == Code::DownloadFailed);
+            CHECK(w.target_bytes() == w.old_bytes);
+        }
+        ::chmod(w.bin_dir.c_str(), 0755);
+    }
+    {   // an unconfirmed update blocks the next one, unless the new version is the one running
+        World w("1.5.0-linux.1");
+        const std::string img2 = w.publish("v1.5.0-linux.2", false);
+        w.list();
+        CHECK(apply(w.cfg).code == Code::Installed);
+        w.publish("v1.5.0-linux.3", false);
+        w.list();
+        w.cfg.current_version = "1.5.0-linux.1";   // still running the old version: the update was never run
+        const Outcome o = apply(w.cfg);
+        CHECK(o.code == Code::Unconfirmed);
+        CHECK(w.target_bytes() == img2 && slurp(previous_path(w.target)) == w.old_bytes);
+        CHECK(w.bin_files() == (std::vector<std::string>{"Game.AppImage", "Game.AppImage.pending", "Game.AppImage.previous"}));
+        w.cfg.current_version = "1.5.0-linux.2";   // the new version runs: that confirms it
+        CHECK(apply(w.cfg).code == Code::Installed);
+        CHECK(slurp(previous_path(w.target)) == img2);
+        CHECK(slurp(pending_path(w.target)) == "v1.5.0-linux.3\n");
+    }
+    {   // rollback with a damaged .previous does nothing
+        World w;
+        w.publish("v1.5.0-linux.2", false);
+        w.list();
+        CHECK(apply(w.cfg).code == Code::Installed);
+        const std::string installed = w.target_bytes();
+        write_all(previous_path(w.target), "garbage");
+        CHECK(rollback(w.cfg).code == Code::InstallFailed);
+        CHECK(w.target_bytes() == installed);
+    }
+}
+
+static void test_managed_detection() {
+    auto env = [](std::map<std::string, std::string> m) {
+        return [m](const char *n) -> const char * { auto it = m.find(n); return it == m.end() ? nullptr : it->second.c_str(); };
+    };
+    CHECK(disabled_reason(env({})).empty());
+    CHECK(!disabled_reason(env({{"RECOMPLAUNCHER", "1"}})).empty());
+    CHECK(!disabled_reason(env({{"RECOMPLAUNCHER_DATA", "/x"}})).empty());
+    CHECK(disabled_reason(env({{"RECOMPLAUNCHER", ""}})).empty());
+    CHECK(!disabled_reason(env({{"SNAP_UPDATE_DISABLE", "1"}})).empty());
+    CHECK(disabled_reason(env({{"SNAP_UPDATE_DISABLE", "0"}})).empty());
+}
+
+static void test_embedded_keys_wellformed() {
+    // whatever the maintainer put in release_keys.h either parses or counts as "no key"; it is never half-accepted
+    const KeySet &k = embedded_keys();
+    CHECK(!k.set[0] || !k.set[1] || std::memcmp(k.key[0], k.key[1], 32) != 0);
+}
+
+// ---------- modes for the Python test ----------
+static int mode_verify_files(int argc, char **argv) {
+    if (argc != 7) return 2;
+    KeySet k;
+    std::string e;
+    if (!make_key_set(argv[4], "", &k, &e)) { std::printf("bad key: %s\n", e.c_str()); return 2; }
+    const VerifyResult r = verify_release_sums(k, slurp(argv[2]), slurp(argv[3]), argv[5], std::string(argv[6]) == "1", nullptr);
+    std::printf("%d %s\n", (int)r.status, r.detail.c_str());
+    return r.status == VerifyStatus::Ok ? 0 : 1;
+}
+static int mode_curl_get(int argc, char **argv) {
+    if (argc != 7) return 2;
+    CurlFetcher f(argv[2], std::string(argv[3]) == "1", 20);
+    const FetchResult r = f.get(argv[4], argv[5], (uint64_t)std::atoll(argv[6]), false);
+    std::printf("%d %d\n", (int)r.status, r.http_code);
+    return r.status == FetchStatus::Ok ? 0 : 1;
+}
+
+int main(int argc, char **argv) {
+    if (argc > 1 && std::strcmp(argv[1], "verify-files") == 0) return mode_verify_files(argc, argv);
+    if (argc > 1 && std::strcmp(argv[1], "curl-get") == 0) return mode_curl_get(argc, argv);
+    test_versions();
+    test_rfc8032();
+    test_sums_parser();
+    test_keys_and_rotation();
+    test_selection();
+    test_flow_valid();
+    test_flow_rejections();
+    test_install_failures();
+    test_managed_detection();
+    test_embedded_keys_wellformed();
+    std::printf("updater_test: %d checks, %d failures\n", g_checks, g_fail);
+    return g_fail ? 1 : 0;
+}

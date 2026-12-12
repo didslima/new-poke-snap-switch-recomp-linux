@@ -31,6 +31,14 @@ shared   runtime/nvn/nvn_astc.cpp
 shared   runtime/nvn/nvn_bc7.cpp
 shared   runtime/nvn/nvn_quirks.cpp
 shared   runtime/nvn/nvn_tex.cpp
+linux    host/linux/update_cli_linux.cpp   # self-updater (docs/updates.md); POSIX-only
+linux    runtime/updater/fetch.cpp   # self-updater (docs/updates.md); POSIX-only
+linux    runtime/updater/install.cpp   # self-updater (docs/updates.md); POSIX-only
+shared   runtime/updater/release.cpp   # self-updater core, portable
+shared   runtime/updater/sums.cpp   # self-updater core, portable
+shared   runtime/updater/updater.cpp   # self-updater core, portable
+shared   runtime/updater/verify.cpp   # self-updater core, portable
+shared   runtime/updater/version.cpp   # self-updater core, portable
 shared   runtime/os/abi.cpp
 shared   runtime/util/sha256.cpp
 shared   runtime/os/cheat_heap.cpp

@@ -122,6 +122,7 @@ These do one job and exit. None opens the launcher.
 | `--import-save <folder or zip>` | Copies a save into the profile. Exit code 0 for success, 1 for a failure, 2 when the game is running. |
 | `--export-save <folder or zip>` | Writes the profile's save out, with the same exit codes. |
 | `--benchmark` | Plays the benchmark ride and writes a report. `--benchmark-capped` and `--benchmark-uncapped` pick the frame-rate mode, and `--benchmark-view <file>` shows an earlier report. |
+| `update-check`, `update-apply`, `update-rollback`, `update-status` | Linux AppImage only. Checks for a newer release of the Linux port, installs it after verifying its signature and checksum, or puts the previous version back. Nothing runs by itself. `--update-channel stable\|testing`. See [updates.md](updates.md). Exit code 0 done, 10 update available (`update-check`), 1 failed, 3 not available here. |
 | `--prepare-shaders` | Builds the shader cache ahead of play. Takes `--force`, `--visible`, `--list`, `--stop` and `--courses <list>`. |
 | `prepare-inputs --stage-dir <folder>` | Linux AppImage only. Checks the four game files (`--main`, `--sdk`, `--main-lib`, `--sdk-lib`) and the RomFS folder (`--romfs`) and stages them in `<folder>`. This is RecompLauncher's setup step: [recomplauncher.md](recomplauncher.md). Exit code 0 staged, 2 a bad input, 3 staging failed. |
 

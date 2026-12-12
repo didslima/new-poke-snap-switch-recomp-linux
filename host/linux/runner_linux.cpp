@@ -5,6 +5,7 @@
 #include "crash_linux.h"
 #include "preflight_linux.h"
 #include "prepare_inputs_linux.h"
+#include "update_cli_linux.h"
 #ifdef SNAP_HAS_LAUNCHER_GUI
 #include "launcher_gui_linux.h"
 #endif
@@ -38,7 +39,7 @@ int run_restore_backup_command(const std::vector<std::string> &args, const std::
 namespace {
 
 bool is_supported_cmd(const std::string &c) {
-    return c == "validate" || c == "prepare-inputs" || c == "info" || c == "shared" || c == "init" || c == "run" ||
+    return c == "validate" || c == "prepare-inputs" || is_update_command(c) || c == "info" || c == "shared" || c == "init" || c == "run" ||
            c == "eh" || c == "lua" || c == "bench" || c == "all";
 }
 
@@ -50,7 +51,7 @@ void print_usage(FILE *out) {
         "[--vsync on|adaptive|fast|off] [--aniso off|2|4|8|16] [--hdr-photos on|off] [--shiny off|on|n] [--crash-prompt on|off] "
         "[--backup on|off] [--backup-folder dir] [--backup-keep n] [--backup-include list] "
         "[--backups list|now|auto|config|verify|restore] [--mods list|conflicts|order|move|enable|disable] [--restore-backup [latest|n|pending [confirm|cancel]]] (docs/command-line.md) "
-        "validate|prepare-inputs --stage-dir dir|info|shared|init [--probe N] [--libc]|run [--probe N] [--trace file] [--stop-after-init] [--allow-guest-exec]|"
+        "validate|prepare-inputs --stage-dir dir|update-check|update-apply|update-rollback|update-status [--update-channel stable|testing] (docs/updates.md)|info|shared|init [--probe N] [--libc]|run [--probe N] [--trace file] [--stop-after-init] [--allow-guest-exec]|"
         "eh|lua|bench [--iters N]|all\n");
 }
 
@@ -453,6 +454,10 @@ int bootstrap_main(int argc, char **argv) {
         }
         // mods::cli's text already ends with a newline
         return snap_linux::run_mods_command(opts.backups_args, [](const std::string &s) { std::fputs(s.c_str(), stdout); std::fflush(stdout); });
+    }
+
+    if (is_update_command(opts.cmd)) {   // no window, no game: the self-updater, only when asked (docs/updates.md)
+        return run_update_command(opts.cmd, stdout, stderr);
     }
 
     if (opts.cmd == "prepare-inputs") {   // RecompLauncher's setup step: check the five inputs and stage them (docs/recomplauncher.md)
