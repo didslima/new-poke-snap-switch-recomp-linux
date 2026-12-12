@@ -1,5 +1,7 @@
 # Command line
 
+> **Linux fork:** the program is `snap_boot_linux` (or the AppImage); the examples below that say `SnapRecomp.exe` and use `D:\` paths are upstream's Windows ones, kept as the reference for the flags. The Linux-only commands (`prepare-inputs`, `update-*`) are at the end.
+
 Every option the launcher offers for starting the game also has a flag, so another launcher, a shortcut or a script can start Snap Recomp without our window. `SnapRecomp.exe --help` prints the same list.
 
 ```

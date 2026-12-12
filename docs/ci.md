@@ -27,9 +27,30 @@ The test step sets `REQUIRE_RECOMPLAUNCHER_SCHEMA=1` (the pinned schema must be 
 | `source_classification` | `runtime/audio/audio_null.cpp` (`_WIN32`) and `runtime/hle/input_core.cpp` (`#pragma comment`) are classed shared but use Windows-only constructs | baseline |
 | `hle_core_linux` | CI only: needs the real `generated/unimplemented.cpp` (more than 50 stubs) | CI placeholder |
 
-## Compiler version matters (clang 18 fails tls_host_fibers_*)
+## Compiler version: why CI uses clang 20
 
-`tls_host_fibers_plain` and `_ssp` check that a fiber hopping between host threads sees the right thread-local state. They pass with clang 20 (Ubuntu 24.04 package `clang-20`) and with Fedora's clang 21, and **fail deterministically with clang 18**, the Ubuntu 24.04 default (the "right after a resume g_tls_cpu still names the resumer's Cpu" count is 199 of 599). CI therefore pins clang-20. The cause was not investigated; it looks like a compiler that reuses a thread-local address across the fiber switch. Release AppImages should be built with a compiler that passes these tests (see [release-process.md](release-process.md)). Ubuntu 22.04 (clang 14) cannot build the test suite at all (no `__builtin_elementwise_*`).
+`tls_host_fibers_plain` and `tls_host_fibers_ssp` (`tests/platform/tls_host_fibers_test.cpp`) run a guest fiber that hops between three host threads and check what it sees after each hop. Results on the unmodified test:
+
+| Compiler | Result | Failing check |
+| --- | --- | --- |
+| clang 14 (Ubuntu 22.04, the release build image) | fails, 3 of 3 runs | line 198: `g_cached_differs > 0` (0 stale reads) |
+| clang 18 (Ubuntu 24.04 default) | fails, 3 of 3 runs | line 200: `g_tlscpu_stale_ok == hops - 1` (199 of 599) |
+| clang 20 (Ubuntu 24.04 `clang-20`) | passes | |
+| clang 21 (Fedora 43, the development container) | passes | |
+
+Root cause, found by reading the generated code and confirmed by changing one thing at a time in a scratch copy of the test (the repository test is unchanged):
+
+- **clang 18, line 200.** In `fiber_main` the compiler computes the address of `loader::g_tls_cpu` once at function entry (`mov %fs:0x0,%r12; add <gottpoff>,%r12`) and reuses it for every later read, across the `rt_dispatch` call that moves the fiber to another host thread. After a hop the read goes to the previous thread's variable. That is legal for the compiler (a function does not change threads in C++), and clang 20 happens to emit `%fs:`-relative reads each time instead. Making the read opaque (`noinline` accessor) makes clang 18 pass; changing the other check does not.
+- **clang 14, line 198.** The test deliberately keeps an address from the `noinline` function `tl_addr()` and later reads through it, to show that a cached thread-local address goes stale. clang 14 sees that `tl_addr()` always returns `&t_val` and recomputes `%fs:t_val` after the hop (return-value propagation), so the read is fresh and the "hazard" it wanted to show never occurs. All the checks about behavior (`g_tls_cpu`, host and guest state after every resume, 0 mismatches) pass. Making the returned pointer opaque (an empty `asm` on it) makes clang 14 pass; changing the other check does not.
+
+So both are **test sensitivity to compiler optimization, not a product bug**: in each case the test's own function is the one that holds or loses the cached address. The production fiber switch does not depend on it. `do_switch` (`runtime/os/os_thread.cpp`), the only caller of `snap_ctx_switch`, contains no thread-local access in its object code with clang 14, 18 or 20 (the whole file has none): it reads the current thread only through the `noinline` `self_fresh()`, before and after the switch. In `loader::call_guest` the one thread-local use is a single direct `%fs:` store of `g_tls_cpu` with all three compilers. That is a check of the fiber-switch path, not an audit of every thread-local in the tree.
+
+What this means for builds:
+
+- CI pins clang 20 because it is the oldest compiler tried here that passes the suite unmodified.
+- The release compiler (clang 14) does **not** pass the unmodified `tls_host_fibers_*` tests, on a check that is about the test, not the product. It has not been changed; a different release compiler has implications for the glibc baseline and for what was manually validated, and needs a decision.
+- A test change that makes both clang 14 and clang 18 pass (an opaque `g_tls_cpu` read and an opaque `tl_addr()` result) was tried in a scratch copy and is proposed, not applied.
+- Three other tests fail on clang 14 only because it lacks `__builtin_elementwise_*`, which `runtime/simd_fp.h` uses: `aot_build_linux` and `preflight_linux` (checked directly) and `prepare_inputs_linux` (same run, cause not checked). They compile lifted C. The AOT libraries of the builds made so far came from the development container's clang 21; only the final link ran on Ubuntu 22.04.
 
 ## The audio_sdl3_linux race (fixed)
 
