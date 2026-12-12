@@ -133,11 +133,19 @@ void test_sdl3_lifecycle_and_callback() {
   snap_nn_audio_AppendAudioOutBuffer(audioOut, &buf);
   CHECK(wait_released(audioOut) == &buf);
 
+  // The mixer releases the buffer while it is still mixing the callback block and writes the tap at the end of the block, so the tap can still be empty
+  // (or still ramping up from the volume slew) when the release is seen: poll it for a short while instead of reading it once.
   std::vector<float> tap(8192);
-  const uint64_t n = snap_audio_tap_read(tap.data(), tap.size());
-  CHECK(n > 0);
+  uint64_t n = 0;
   float peak = 0.0f;
-  for (uint64_t i = 0; i < n; ++i) peak = std::max(peak, std::fabs(tap[i]));
+  const auto tap_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+  while (std::chrono::steady_clock::now() < tap_deadline && peak <= 0.2f) {
+    const uint64_t got = snap_audio_tap_read(tap.data(), tap.size());
+    n += got;
+    for (uint64_t i = 0; i < got; ++i) peak = std::max(peak, std::fabs(tap[i]));
+    if (got == 0) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  CHECK(n > 0);
   CHECK(peak > 0.2f);
 
   snap_nn_audio_StopAudioOut(audioOut);
