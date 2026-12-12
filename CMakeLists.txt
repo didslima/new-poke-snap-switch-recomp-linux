@@ -62,6 +62,17 @@ if(UNIX AND NOT APPLE)
   target_compile_features(snap_json_lite_test PRIVATE cxx_std_20)
   add_test(NAME json_lite COMMAND snap_json_lite_test)
 
+  add_executable(snap_pipe_policy_test tests/nvn/pipe_policy_test.cpp)
+  target_include_directories(snap_pipe_policy_test PRIVATE runtime/nvn runtime/hle)
+  target_compile_features(snap_pipe_policy_test PRIVATE cxx_std_20)
+  add_test(NAME pipe_policy COMMAND snap_pipe_policy_test)
+
+  # HDR photo copies: the pure conversion (runtime/nvn/hdrphoto_core.h) and the Linux writer that puts <name>.hdr.png beside the SDR PNG.
+  add_executable(snap_hdrphoto_linux_test tests/platform/hdrphoto_linux_test.cpp host/linux/photoexport_posix.cpp)
+  target_include_directories(snap_hdrphoto_linux_test PRIVATE host)
+  target_compile_features(snap_hdrphoto_linux_test PRIVATE cxx_std_20)
+  add_test(NAME hdrphoto_linux COMMAND snap_hdrphoto_linux_test)
+
   # The neutral OS interface with the POSIX headers included first (the R_OK macro collision of stage 2) and the HostCtx layout contract.
   add_executable(snap_os_posix_header_test tests/platform/os_posix_header_test.cpp)
   target_include_directories(snap_os_posix_header_test PRIVATE runtime)
@@ -221,6 +232,12 @@ if(UNIX AND NOT APPLE)
     runtime/hle/linux/hle_host_posix.cpp runtime/hle/linux/input_backend_sdl3.cpp
     generated/unimplemented.cpp)
 
+  # Whole-save backups, save import/export and the zip reader. These files carry the Windows branch too (#ifdef _WIN32, which is why the
+  # manifest classes them "windows"); the POSIX branches use the same flock as the game (hle_host_posix.cpp try_acquire_save_lock) and fsync.
+  # The `--mods` command: pack order and conflicts (the pack loader itself, runtime/mods/mods.cpp, is Windows-only; this reads and writes mods.json only).
+  set(SNAP_LINUX_MODS_SOURCES host/linux/mods_cli_linux.cpp runtime/mods/mods_core.cpp)
+  set(SNAP_LINUX_SAVE_SOURCES host/linux/backups_linux.cpp host/linux/session_linux.cpp runtime/hle/save_backup.cpp runtime/hle/save_port.cpp runtime/hle/sync_backup.cpp runtime/hle/zip_read.cpp)
+
   set(SNAP_LINUX_AUDIO_SOURCES
     host/abi_audio.cpp
     runtime/audio/audio_out.cpp
@@ -233,6 +250,7 @@ if(UNIX AND NOT APPLE)
                  host/linux/init_linux.cpp host/linux/hooks_mods_stub.cpp host/linux/window_sdl3.cpp
                  host/loader.cpp host/hooks.cpp host/guest_tls_hooks.cpp host/mods/drpfast.cpp host/mods/uipace.cpp host/mods/ride_mouse_cam.cpp
                  host/mods/photoexport.cpp host/linux/photoexport_posix.cpp
+                 ${SNAP_LINUX_SAVE_SOURCES} ${SNAP_LINUX_MODS_SOURCES}
                  host/abi_audio.cpp runtime/audio/linux/audio_sdl3.cpp runtime/hle/linux/input_backend_sdl3.cpp
                  generated/unimplemented.cpp generated/boot/nvn_bridge.cpp)
     target_compile_definitions(snap_boot_linux PRIVATE SNAP_LINUX_HAS_AOT=1)
@@ -280,11 +298,39 @@ if(UNIX AND NOT APPLE)
                host/loader.cpp host/elf_check.cpp host/hooks.cpp
                host/guest_tls_hooks.cpp host/mods/drpfast.cpp host/mods/uipace.cpp
                host/mods/photoexport.cpp host/linux/photoexport_posix.cpp
+               ${SNAP_LINUX_SAVE_SOURCES}
                host/abi_audio.cpp generated/unimplemented.cpp generated/boot/nvn_bridge.cpp)
   target_include_directories(snap_init_linux_test PRIVATE host)
   target_compile_options(snap_init_linux_test PRIVATE -w)
   target_link_libraries(snap_init_linux_test PRIVATE snap_nvn_renderer_linux)
   add_test(NAME init_linux COMMAND snap_init_linux_test)
+
+  # Mod pack order and conflicts (runtime/mods/mods_core.cpp): upstream's own test bodies, plus the Linux `--mods` command.
+  add_executable(snap_mods_linux_test tests/mods/mods_tests.cpp runtime/mods/mods_core.cpp runtime/hle/zip_read.cpp)
+  target_include_directories(snap_mods_linux_test PRIVATE runtime)
+  target_compile_features(snap_mods_linux_test PRIVATE cxx_std_20)   # clang 14 (Ubuntu 22.04) defaults to C++14
+  target_compile_options(snap_mods_linux_test PRIVATE -w)
+  add_test(NAME mods_linux COMMAND snap_mods_linux_test)
+  snap_os_test(snap_mods_cli_linux_test tests/platform/mods_cli_linux_test.cpp ${SNAP_LINUX_MODS_SOURCES} runtime/hle/zip_read.cpp ${SNAP_LINUX_HLE_CORE_SOURCES} runtime/os/perf.cpp runtime/os/linux/os_host_posix.cpp)
+  target_include_directories(snap_mods_cli_linux_test PRIVATE host runtime)
+  target_compile_options(snap_mods_cli_linux_test PRIVATE -w)
+  add_test(NAME mods_cli_linux COMMAND snap_mods_cli_linux_test)
+
+  # Player command-line flags (host/cli_flags.h), shared with the Windows launcher; header-only.
+  add_executable(snap_cli_flags_linux_test tests/hle/cli_flags_test.cpp)
+  target_include_directories(snap_cli_flags_linux_test PRIVATE host)
+  add_test(NAME cli_flags_linux COMMAND snap_cli_flags_linux_test)
+
+  # A command-line flag beats the saved setting, for one run, and is never written back.
+  snap_os_test(snap_cli_precedence_linux_test tests/platform/cli_precedence_linux_test.cpp ${SNAP_LINUX_HLE_CORE_SOURCES} runtime/os/perf.cpp runtime/os/linux/os_host_posix.cpp)
+  target_include_directories(snap_cli_precedence_linux_test PRIVATE host)
+  target_compile_options(snap_cli_precedence_linux_test PRIVATE -w)
+  add_test(NAME cli_precedence_linux COMMAND snap_cli_precedence_linux_test)
+
+  # Settings files written by older builds or by upstream v1.5.0 (which retired 61 keys this build keeps) must load without loss.
+  snap_os_test(snap_config_compat_linux_test tests/platform/config_compat_linux_test.cpp ${SNAP_LINUX_HLE_CORE_SOURCES} runtime/os/perf.cpp runtime/os/linux/os_host_posix.cpp)
+  target_compile_options(snap_config_compat_linux_test PRIVATE -w)
+  add_test(NAME config_compat_linux COMMAND snap_config_compat_linux_test)
 
   snap_os_test(snap_uipace_linux_test tests/mods/uipace_test.cpp)
   target_include_directories(snap_uipace_linux_test PRIVATE host)
@@ -306,6 +352,12 @@ if(UNIX AND NOT APPLE)
   snap_os_test(snap_hid_linux_test tests/platform/hid_linux_test.cpp host/mods/ride_mouse_cam.cpp ${SNAP_LINUX_HLE_CORE_SOURCES} runtime/os/perf.cpp runtime/os/linux/os_host_posix.cpp)
   target_compile_options(snap_hid_linux_test PRIVATE -w)
   add_test(NAME hid_linux COMMAND snap_hid_linux_test)
+
+  # Whole-save backups, save import/export, zip profile backups: upstream's test bodies plus the "game holds the save" cases Windows-only there.
+  snap_os_test(snap_save_backup_linux_test tests/platform/save_backup_linux_test.cpp ${SNAP_LINUX_HLE_CORE_SOURCES} ${SNAP_LINUX_SAVE_SOURCES} runtime/os/perf.cpp runtime/os/linux/os_host_posix.cpp)
+  target_include_directories(snap_save_backup_linux_test PRIVATE host)
+  target_compile_options(snap_save_backup_linux_test PRIVATE -w)
+  add_test(NAME save_backup_linux COMMAND snap_save_backup_linux_test)
 
   snap_os_test(snap_sdl3_backend_linux_test tests/platform/sdl3_backend_linux_test.cpp ${SNAP_LINUX_HLE_CORE_SOURCES} runtime/os/perf.cpp runtime/os/linux/os_host_posix.cpp)
   target_compile_options(snap_sdl3_backend_linux_test PRIVATE -w)
@@ -344,7 +396,8 @@ if(UNIX AND NOT APPLE)
     snap_os_test(snap_audio_runtime_linux_test
                  tests/audio/audio_runtime_linux_test.cpp
                  host/linux/hooks_mods_stub.cpp host/loader.cpp host/elf_check.cpp host/hooks.cpp
-                 host/guest_tls_hooks.cpp host/mods/drpfast.cpp runtime/os/abi.cpp ${SNAP_OS_LAYER_SOURCES}
+                 host/guest_tls_hooks.cpp host/mods/drpfast.cpp host/mods/photoexport.cpp host/linux/photoexport_posix.cpp
+                 runtime/os/abi.cpp ${SNAP_OS_LAYER_SOURCES}
                  ${SNAP_LINUX_HLE_CORE_SOURCES} ${SNAP_LINUX_AUDIO_SOURCES})
     target_include_directories(snap_audio_runtime_linux_test PRIVATE host)
     target_compile_definitions(snap_audio_runtime_linux_test PRIVATE HLE_WITH_SDL3)
@@ -396,6 +449,9 @@ if(UNIX AND NOT APPLE)
 
   set(SNAP_LINUX_NVN_RENDERER_SOURCES ${SNAP_LINUX_SOURCES})
   list(FILTER SNAP_LINUX_NVN_RENDERER_SOURCES INCLUDE REGEX "^runtime/(nvn|fx/ocean_fft|os|hle|audio|ui|mods)/")
+  # runtime/hle/fs.cpp is classed `windows` in cmake/source_manifest.txt (it has an #ifdef _WIN32 branch), so the selection above leaves it out; this library needs its Linux (#else) branch
+  # (hle::register_fs, snap_fs_state_save), as the save sources are listed explicitly where they are used.
+  list(APPEND SNAP_LINUX_NVN_RENDERER_SOURCES runtime/hle/fs.cpp)
   add_library(snap_nvn_renderer_linux STATIC
     ${SNAP_LINUX_NVN_RENDERER_SOURCES}
     host/linux/window_opts_linux.cpp)
@@ -435,6 +491,13 @@ if(UNIX AND NOT APPLE)
   target_compile_options(snap_window_sdl3_linux_test PRIVATE -Wall -Wextra)
   target_link_libraries(snap_window_sdl3_linux_test PRIVATE snap_nvn_renderer_linux)
   add_test(NAME window_sdl3_linux COMMAND snap_window_sdl3_linux_test)
+
+  # These two run a real Host::Init, which reads and writes the default data and cache folders (settings.cfg, the pipeline/shader cache). Point them at
+  # a folder inside the build tree so running the suite never changes a developer's real settings or caches (it used to rewrite
+  # ~/.local/share/SnapRecomp/settings.cfg and ~/.cache/SnapRecomp/shadercache). The Vulkan loader still finds the system ICDs.
+  set(SNAP_TEST_HOME "${CMAKE_BINARY_DIR}/test_home_nvn")
+  set_tests_properties(nvn_renderer_linux window_sdl3_linux PROPERTIES ENVIRONMENT
+    "XDG_DATA_HOME=${SNAP_TEST_HOME}/data;XDG_CONFIG_HOME=${SNAP_TEST_HOME}/config;XDG_CACHE_HOME=${SNAP_TEST_HOME}/cache;NVN_CACHE_DIR=${SNAP_TEST_HOME}/cache/nvn")
 
   add_executable(snap_window_opts_linux_test
     tests/platform/window_opts_linux_test.cpp)

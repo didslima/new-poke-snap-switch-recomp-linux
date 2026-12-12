@@ -25,7 +25,7 @@ std::atomic<uint64_t> g_lifeStat[LS_COUNT];
 static const char* const kLifeStatName[LS_COUNT] = {
   "resubmit", "staleHandle", "listsMade", "retired", "destroyed", "slotsCleared", "persistScrub", "rbWaitPoolGone",
   "pipeSkip", "bcRecreate", "aaResize", "cubeCopy", "flushGpuOverlap", "clearScissored", "xAlphaViews", "backingRace",
-  "listCtlRetire", "listNoCtl",
+  "listCtlRetire", "listNoCtl", "pipeHold", "pipeFail",
 };
 
 // ---- command list handles ------------------------------------------------------------------------------------------------------

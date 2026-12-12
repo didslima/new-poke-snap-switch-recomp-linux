@@ -23,6 +23,7 @@
 #include "nvn_hdphoto.h"   // HD photos (SNAP_HD_PHOTOS)
 #include <deque>
 #include <set>
+#include "nvn_pipe_policy.h"
 #include <string>
 #include <fstream>
 
@@ -46,14 +47,22 @@
 
 namespace nvn {
 
+std::atomic<uint32_t> g_pipeSkipFrame{0};   // see nvn_internal.h
 extern bool g_provokingLast;                  // nvn_vk.cpp: VK_EXT_provoking_vertex enabled (NVN flat varyings come from the LAST vertex)
 extern VkShaderStageFlags g_sgPinStages;      // nvn_vk.cpp: stages that accept requiredSubgroupSize = 32
 bool ModuleUsesSubgroup(VkShaderModule m);    // nvn_shader.cpp
 
 // Pins a stage to 32 lanes when its SPIR-V uses subgroup ops (the translator assumes Maxwell's 32-lane warp; RDNA may run wave64).
 static void PinSubgroup32(VkPipelineShaderStageCreateInfo* si, VkPipelineShaderStageRequiredSubgroupSizeCreateInfo* rq, VkShaderModule baseMod) {
-  if (!(g_sgPinStages & si->stage) || !ModuleUsesSubgroup(baseMod)) return;
-  *rq = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO};
+  if (!ModuleUsesSubgroup(baseMod)) return;
+  if (!(g_sgPinStages & si->stage)) {   // no 32-lane pin on this GPU (for example a software rasterizer with 8 lanes): the lane math runs at the native width
+    static std::atomic<bool> warned{false};
+    if (!warned.exchange(true))
+      fprintf(stderr, "[nvn] warning: a shader that assumes 32-lane subgroups cannot be pinned to 32 on this GPU (stage 0x%x, pin mask 0x%x); its results may differ from the Switch (photo scoring, light culling)\n",
+              (unsigned)si->stage, (unsigned)g_sgPinStages);
+    return;
+  }
+  *rq ={VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO};
   rq->requiredSubgroupSize = 32;
   rq->pNext = const_cast<void*>(si->pNext);
   si->pNext = rq;
@@ -329,6 +338,8 @@ static int IntColorKind(VkFormat f) {
 
 // Builds the Vulkan graphics pipeline for `pd` from stage objects st[0..4] and `layout`. Safe to call from any thread.
 VkPipeline CreateGraphicsPipelineImpl(Host* h, const PipeDesc& pd, StageProg* const st[6], VkPipelineLayout layout) {
+  { static const int delayMs = [] { const char* e = getenv("SNAP_PIPELINE_DELAY_MS"); return e ? atoi(e) : 0; }();   // test only: a slow driver compile (clean driver cache), inline and background
+    if (delayMs > 0) nvn::os_host::sleep_ms((uint32_t)delayMs); }
   static std::mutex fragMu;   // StageProg::fragMods is shared by every pipeline built from the same fragment stage
   auto valid = [&](int s) { return st[s] && st[s]->valid; };
   const VkPrimitiveTopology topo = (VkPrimitiveTopology)pd.topo;
@@ -504,9 +515,21 @@ VkPipeline CreateGraphicsPipelineImpl(Host* h, const PipeDesc& pd, StageProg* co
   gi.pColorBlendState = &cb; gi.pDynamicState = &ds; gi.layout = layout;
   VkPipeline pipe = VK_NULL_HANDLE;
   const uint64_t perfT0 = snap_perf::on ? snap_perf::now_ns() : 0;
-  if (vkCreateGraphicsPipelines(h->device, h->pipelineCache, 1, &gi, nullptr, &pipe) != VK_SUCCESS) {
-    LogError("vkCreateGraphicsPipelines failed");
-    return VK_NULL_HANDLE;
+  VkResult cr0 = vkCreateGraphicsPipelines(h->device, h->pipelineCache, 1, &gi, nullptr, &pipe);
+  if (cr0 != VK_SUCCESS) {
+    // One retry (a transient out-of-memory or driver hiccup), then one log line per pipeline key with the VkResult.
+    pipe = VK_NULL_HANDLE;
+    const VkResult r2 = vkCreateGraphicsPipelines(h->device, h->pipelineCache, 1, &gi, nullptr, &pipe);
+    if (r2 != VK_SUCCESS) {
+      pipe = VK_NULL_HANDLE;
+      static std::mutex mu; static std::unordered_set<uint64_t> seen;
+      uint64_t k = 1469598103934665603ull; for (size_t i = 0; i < sizeof pd; i++) k = (k ^ ((const uint8_t*)&pd)[i]) * 1099511628211ull;
+      bool first; { std::lock_guard<std::mutex> lk(mu); first = seen.insert(k).second; }
+      if (first) LogError("vkCreateGraphicsPipelines failed twice: VkResult %d then %d, key %016llx vs=%s fs=%s gs=%s tcs=%s tes=%s, colors %d fmt0 %d depth fmt %d stencil fmt %d samples %d", (int)cr0, (int)r2, (unsigned long long)k,
+                          pd.stage[0], pd.stage[1], pd.stage[2], pd.stage[3], pd.stage[4], pd.nColor, pd.colorFmt[0], pd.depthFmt, pd.stencilFmt, pd.samples);
+      return VK_NULL_HANDLE;
+    }
+    LogError("vkCreateGraphicsPipelines succeeded on retry (first VkResult %d, vs=%s fs=%s)", (int)cr0, pd.stage[0], pd.stage[1]);
   }
   if (snap_perf::on) {
     const uint64_t dt = snap_perf::now_ns() - perfT0;
@@ -525,6 +548,11 @@ static bool PipelineDeferScene(const ReplayCtx& cx) {
   const TextureImpl* t = cx.rt[0] ? cx.rt[0] : cx.rt[8];
   if (!t || t->b.width != 1920 || t->b.height != 1080 || t->b.target != TT_2D || t->b.samples > 1) return false;
   return (t->b.format == FMT_RGBA16F && !(t->b.flags & TF_DISPLAY)) || t->b.format == FMT_DEPTH32F;
+}
+
+static bool PipelineSkipSafe(const PipeDesc& pd) {
+  static const bool all = [] { const char* e = getenv("SNAP_PIPELINE_SKIP_ALL"); return e && *e == '1'; }();
+  return PipelineSkipSafeFor(pd.blendEn, pd.dsBits, all);   // nvn_pipe_policy.h
 }
 
 VkPipeline GetPipeline(ReplayCtx& cx, DrawState& d, VkPrimitiveTopology topo, const RtInfo& rt) {
@@ -547,6 +575,17 @@ VkPipeline GetPipeline(ReplayCtx& cx, DrawState& d, VkPrimitiveTopology topo, co
     mustHave = rt0->drawStreak < 3;
   }
   if (!mustHave && PipelineShutterWindow()) mustHave = true;   // a photo is being taken: no skipped draws
+  // Skip rule: opaque draws and anything that writes depth are scene geometry and depth pre-passes. Dropping them left a black scene with the already-built
+  // transparent draws on top (upstream v1.4.0 report, slow compiles on a clean driver cache). They wait for the background compile (hot job) or compile inline:
+  // a hitch, not a hole.
+  if (!mustHave && !PipelineSkipSafe(pd)) {
+    mustHave = true;
+    static std::atomic<bool> logged{false};   // runs for every per-frame opaque draw, compiled or not: log once that the rule is active
+    if (!logged.load(std::memory_order_relaxed) && !logged.exchange(true)) {
+      DsSt dsx; dsx.bits = pd.dsBits;
+      Log("pipeline skip rule active: opaque and depth-writing draws never skip (first: blend %u depthWrite %u vs=%s fs=%s)", (unsigned)pd.blendEn, DsGet(dsx, DS_DW, 1), pd.stage[0], pd.stage[1]);
+    }
+  }
   // SNAP_PIPELINE_DEFER=1 (off by default): a draw into the game's main scene colour or depth target (RGBA16F / DEPTH32F, 1920x1080 guest size: redrawn every
   // frame, never a photo, Evaluation or UI target) that is only must-have because the target is in its first two frames is skipped like any per-frame draw,
   // and its pipeline compiles on the worker pool. Not during the shutter window. Costs a missing object for a frame or two after a course load; saves the
@@ -556,7 +595,18 @@ VkPipeline GetPipeline(ReplayCtx& cx, DrawState& d, VkPrimitiveTopology topo, co
   VkPipeline pipe = PipelineAcquire(h, pd, d.prog, &pending, mustHave);   // nvn_pipeline.cpp: ready map, inline or background compile, key recording
   { static const bool dl = getenv("SNAP_PIPELINE_DEFER_LOG") != nullptr; const double ms = (snap_perf::now_ns() - dbgT0) / 1e6;   // DEFER-DEBUG (temporary)
     if (dl && ms > 4.0) { const TextureImpl* t = cx.rt[0] ? cx.rt[0] : cx.rt[8]; fprintf(stderr, "[defer-dbg] p%d inline %.1f ms must %d tgt %s %ux%u fmt %d tgt %d samples %d flags %x streak %d vs=%s fs=%s\n", g_presentCount, ms, (int)mustHave, cx.rt[0] ? "rt0" : "rt8", t ? t->b.width : 0, t ? t->b.height : 0, t ? (int)t->b.format : -1, t ? (int)t->b.target : -1, t ? (int)t->b.samples : 0, t ? (unsigned)t->b.flags : 0, t ? t->drawStreak : -1, pd.stage[0], pd.stage[1]); } }
-  if (!pipe && pending) { snap_perf::count(snap_perf::V_PIPES_SKIPPED); LifeCount(LS_PIPE_SKIP); }   // [nvnfix] SNAP_NVN_STATS
+  if (!pipe && pending) { snap_perf::count(snap_perf::V_PIPES_SKIPPED); LifeCount(LS_PIPE_SKIP); g_pipeSkipFrame.fetch_add(1, std::memory_order_relaxed); }   // [nvnfix] SNAP_NVN_STATS; the present may hold the previous frame
+  if (!pipe && !pending) {   // the compile failed (nvn_pipeline.cpp ES_FAILED / no program): the draw is dropped every frame; say so once per pipeline key
+    static std::mutex mu; static std::unordered_set<uint64_t> seen;
+    uint64_t k = 1469598103934665603ull; for (size_t i = 0; i < sizeof pd; i++) k = (k ^ ((const uint8_t*)&pd)[i]) * 1099511628211ull;
+    bool first; { std::lock_guard<std::mutex> lk(mu); first = seen.insert(k).second; }
+    if (first) {
+      const TextureImpl* t = cx.rt[0] ? cx.rt[0] : cx.rt[8];
+      LifeCount(LS_PIPE_FAIL);
+      LogError("pipeline FAILED, draw dropped every frame: key %016llx vs=%s fs=%s gs=%s tcs=%s tes=%s, target %s guest %ux%u fmt %d samples %d (colors %d, depth fmt %d)", (unsigned long long)k,
+               pd.stage[0], pd.stage[1], pd.stage[2], pd.stage[3], pd.stage[4], cx.rt[0] ? "rt0" : "rt8", t ? t->b.width : 0, t ? t->b.height : 0, t ? (int)t->b.format : -1, t ? (int)t->b.samples : 0, rt.nColor, (int)rt.depth);
+    }
+  }
   return pipe;
 }
 
@@ -734,6 +784,21 @@ void BeginRendering(ReplayCtx& cx, const RtInfo& rt) {
     dep.imageLayout = stc.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
     dep.loadOp = stc.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD; dep.storeOp = stc.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
     if (!w) { w = dt->LevelW(rr.lb); hgt = dt->LevelH(rr.lb); layerCount = rr.yn; }
+    else if (dt->LevelW(rr.lb) != w || dt->LevelH(rr.lb) != hgt) {   // colour and depth of one pass differ in size (an HD-effects layer made at a different size than the depth it tests against)
+      static std::mutex mu; static std::set<std::array<uint32_t, 4>> seen;
+      bool first; { std::lock_guard<std::mutex> lk(mu); first = seen.insert({w, hgt, dt->LevelW(rr.lb), dt->LevelH(rr.lb)}).second; }
+      if (first) LogError("render target size mismatch: colour %ux%u (guest %ux%u fmt %d) vs depth %ux%u (guest %ux%u fmt %d), HD effects x%.2f", w, hgt, cx.rt[0] ? cx.rt[0]->b.width : 0, cx.rt[0] ? cx.rt[0]->b.height : 0, cx.rt[0] ? (int)cx.rt[0]->b.format : -1,
+                          dt->LevelW(rr.lb), dt->LevelH(rr.lb), dt->b.width, dt->b.height, (int)dt->b.format, g_scale.hd);
+    }
+    if (rt.nColor > 0 && cx.rt[0] && g_scale.hd > 1.0f && !(cx.rt[0]->b.flags & TF_DISPLAY) && cx.rt[0]->b.format == FMT_RGBA16F) {   // the scene and its half-size layer: with HD effects the layer is made at the scene size
+      static uint32_t sceneW = 0, sceneH = 0; static std::mutex mu; static std::set<std::array<uint32_t, 4>> seen;
+      const TextureImpl* c0 = cx.rt[0];
+      if (c0->b.width == 1920 && c0->b.height == 1080) { sceneW = w; sceneH = hgt; }
+      else if (c0->b.width == 960 && c0->b.height == 540 && sceneW && (w != sceneW || hgt != sceneH)) {
+        bool first; { std::lock_guard<std::mutex> lk(mu); first = seen.insert({w, hgt, sceneW, sceneH}).second; }
+        if (first) LogError("HD effects layer target %ux%u does not match the scene target %ux%u (HD effects x%.2f)", w, hgt, sceneW, sceneH, g_scale.hd);
+      }
+    }
     if (dt->fi->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) ri.pDepthAttachment = &dep;
     if (dt->fi->aspect & VK_IMAGE_ASPECT_STENCIL_BIT) ri.pStencilAttachment = &stc;
   }

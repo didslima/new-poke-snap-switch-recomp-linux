@@ -13,7 +13,7 @@ Para que a comparação seja justa, mantenha idênticos:
 - **HDR10:** `SNAP_HDR=hdr10` (ou `SNAP_HDR=off` em ambos se testar SDR).
 - **Ultrawide 32:9:** `SNAP_CUTSCENE_ULTRAWIDE=1`.
 - **Frame cap e VSync:** `SNAP_FPS=240` e `SNAP_VSYNC=on` (ou `SNAP_VSYNC=off` em todos).
-- **Isolamento de saves e janela:** `--data-dir /tmp/snap-qa-<modo>` e `SNAP_WINDOW_SAVE=0` (nunca altera `~/.local/share/SnapRecomp`).
+- **Isolamento de saves e janela:** `--data-dir /tmp/snap-qa-<modo>` e `SNAP_WINDOW_SAVE=0` (na Linux `--data-dir` só move a config e os saves; as definições do HLE sem perfil, os caches e os logs continuam em `$XDG_DATA_HOME/SnapRecomp`, por isso defina também `XDG_DATA_HOME`, `XDG_CONFIG_HOME` e `XDG_CACHE_HOME` para uma pasta temporária).
 - **Logs de diagnóstico:** `SNAP_UPSCALE_LOG=1` (ou `2` para `FFX_FSR3UPSCALER_ENABLE_DEBUG_CHECKING` + logs por frame).
 
 ---

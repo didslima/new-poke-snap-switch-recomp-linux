@@ -107,6 +107,8 @@ void set_active(const Active& a);   // tests
 // Resolves the profile for this run and returns the save root to use. Applies pending actions and the legacy migration first.
 // `force_picker`: show the picker even with one profile. Without a picker function the last used profile is taken.
 Active startup(const std::string& root, const std::string& legacy_save, const std::string& want, PickerFn picker, bool force_picker);
+// True while a running game (this process or another) holds <save_root>'s lock (<save_root>/.snap.lock); the same test Store::in_use makes.
+bool save_in_use(const std::string& save_root);
 
 }  // namespace profiles
 }  // namespace hle

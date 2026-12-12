@@ -143,6 +143,14 @@ std::string get_mute() { return snap_window_get_mute_in_background() ? "1" : "0"
 void set_mute(const std::string& v) { snap_window_set_mute_in_background(v != "0"); }
 std::string get_cap() { return std::to_string(snap_window_frame_cap()); }
 void set_cap(const std::string& v) { snap_window_set_frame_cap(std::atoi(v.c_str())); }
+extern "C" const char* snap_vsync_fallback();   // "" or the present mode used instead of the chosen one (runtime/nvn/nvn_vk.cpp)
+// Under the row: the driver lacks the chosen mode (snap_vsync_fallback names the mode used instead, "" = as chosen).
+std::string vsync_note() {
+  const std::string f = snap_vsync_fallback();
+  if (f.empty()) return "";
+  return f == "MAILBOX" ? "Your graphics driver does not offer this mode, so Vsync Fast (MAILBOX) is used instead."
+                        : "Your graphics driver does not offer this mode, so Vsync On (FIFO) is used instead.";
+}
 // Vsync: live through the renderer, remembered as settings key "vsync" (exported as SNAP_VSYNC at the next start; "on" = erased)
 std::string get_vsync() { return snap_vsync_get(); }
 void set_vsync(const std::string& v) {
@@ -455,11 +463,13 @@ std::vector<Opt>& graphics_opts() {
        "auto", {{"auto", "Automatic"}, {"-2", "Sharpest (-2.0)"}, {"-1.5", "-1.5"}, {"-1", "Sharper (-1.0)"}, {"-0.5", "A little sharper (-0.5)"}, {"0", "As the game ships (0)"},
                 {"0.25", "+0.25"}, {"0.5", "Softer (+0.5)"}, {"1", "Much softer (+1.0)"}, {"2", "Softest (+2.0)"}}, 0, 0, "", "SNAP_LOD_BIAS"},
       {"gfx_shadow_res", "Shadow resolution", kChoice, kLive,
-       "Size of the moving shadow map. The game uses 1024. Higher gives crisper shadow edges and uses more video memory.", "default",
+       "Size of the moving shadow map, the one shadow that follows the Pokemon and the camera. The game uses 1024. Higher gives crisper shadow edges and uses more video memory. "
+       "Trees, rocks and ground shadows are baked into the course and do not change.", "default",
        {{"512", "512 (fast, blocky shadows)"}, {"default", "1024 (the game's own)"}, {"2048", "2048"}, {"4096", "4096"}, {"8192", "8192 (very heavy)"}}, 0, 0, "", "SNAP_SHADOW_RES"},
       // in kPresetKeys (2026-11-14): High/Ultra/Maximum double it with the shadow resolution, so shadow detail per meter stays the game's own
       {"gfx_shadow_dist", "Shadow distance", kChoice, kLive,
-       "How far the moving shadows reach (runtime/nvn/nvn_draw.cpp ShadowDistanceOnBind). The same shadow map covers more ground, so shadows get softer; pair it with a higher shadow resolution. Costs no GPU time.", "default",
+       "How far the moving shadow reaches from the camera. Higher values show shadows farther away; the same shadow map then covers a larger area, so edges close up get rougher. Pair it with a higher shadow resolution. "
+       "Trees, rocks and ground shadows are baked into the course and do not change. Whether photo scores change has not been measured.", "default",
        {{"default", "1x (the game's own)"}, {"1.5", "1.5x"}, {"2", "2x"}, {"3", "3x"}, {"4", "4x"}, {"6", "6x"}, {"8", "8x"}, {"12", "12x"}, {"16", "16x"}}, 0, 0, "", "SNAP_SHADOW_DISTANCE"},
       {"contact_shadows", "Contact shadows", kChoice, kLive,
        "Thin screen-space shadows where Pokemon and objects touch the ground, traced toward the sun (runtime/nvn/nvn_contact.cpp). Only frames with the sun's moving shadows get them. Off is the game's own look.", "default",
@@ -512,7 +522,7 @@ std::vector<Opt>& graphics_opts() {
        "The red and blue color fringing at the screen edges in some scenes. Off removes it.", "default",
        {{"default", "On (the game's own)"}, {"off", "Off"}}, 0, 0, "", "SNAP_PASS_OFF"},
       {"gfx_lighting", "Lighting preset", kChoice, kLive,
-       "One switch for the whole lighting look. Enhanced: soft shadows that sharpen where they touch the ground (PCSS), a shadow map that follows your render resolution at twice the reach, ambient occlusion in corners and under objects, and clean contact shadows. Maximum adds a larger shadow map, four times the reach and a finer occlusion pass. The extra passes are skipped while a photo is taken, so scoring is untouched. The separate shadow and occlusion rows above still win over the preset.", "default",
+       "One switch for the whole lighting look. Enhanced: soft shadows that sharpen where they touch the ground (PCSS), a shadow map that follows your render resolution at twice the reach, ambient occlusion in corners and under objects, and clean contact shadows. Maximum adds a larger shadow map, four times the reach and a finer occlusion pass. The occlusion and contact passes are skipped on the photo-select screens that score your photos, but the shadow changes are not, so shadow pixels in a photo differ; whether photo scores change has not been measured. The separate shadow and occlusion rows above still win over the preset.", "default",
        {{"default", "Original"}, {"enhanced", "Enhanced"}, {"maximum", "Maximum"}}, 0, 0, "", "SNAP_LIGHTING"},
       // Atmosphere effects (2026-11-15, runtime/nvn/nvn_atmos.cpp, docs/atmosphere.md): six display-only pre-tonemap effects, each off by default and skipped on photo frames
       {"atmos_shafts", "Light shafts", kChoice, kLive,
@@ -605,7 +615,7 @@ std::vector<Opt>& graphics_opts() {
       {"vsync", "Vsync", kChoice, kLive,
        "On: no tearing (the default). Adaptive: tears only while below the refresh rate. Fast: no tearing and lower latency, renders extra frames. "
        "Off: lowest latency, may tear. The game's own frame pacing is unchanged.", "on",
-       {{"on", "On"}, {"adaptive", "Adaptive"}, {"fast", "Fast"}, {"off", "Off"}}, 0, 0, "", "SNAP_VSYNC", get_vsync, set_vsync},
+       {{"on", "On"}, {"adaptive", "Adaptive"}, {"fast", "Fast"}, {"off", "Off"}}, 0, 0, "", "SNAP_VSYNC", get_vsync, set_vsync, nullptr, nullptr, vsync_note},
       {"ui_smooth", "Smooth interface", kChoice, kLive,
        "Above 60 FPS the menus and the frame and reticle over a Pokemon step 60 times a second, as the game does. On draws them every displayed frame, "
        "moving a moving element a fraction of a step ahead along its own motion, with no added delay. Display only: the game, the score and your photos are unchanged. "
@@ -692,7 +702,11 @@ std::vector<Opt>& photo_opts() {
        "With a render scale or upscaler at 4K, photo select and the album show each photo at 2160x1440 instead of the game's small copy. The game's own photo, save and scoring are unchanged. Uses more disk (about 1 to 2 MB per saved photo, in the save folder's photos_hd) and more GPU memory (up to 256 MB).", snapdef::def("SNAP_HD_PHOTOS"), {}, 0, 1, "%.2f", nullptr, nullptr, nullptr, nullptr, "SNAP_HD_PHOTOS"},
       // runtime/nvn/nvn_hdphoto.cpp (SNAP_HIRES_PHOTOS), read at start; opt-in
       {"hires_photos", "Full-size photo PNGs", kToggle, kRestart,
-       "With HD photos on, each photo the game saves to the album is also written as a lossless PNG at the full render height in the photo's 3:2 shape (4860x3240 with Enhanced at 4K), named like its HD copy in the save folder's photos_hd. The game's photo, its save and scoring are unchanged. About 20 to 30 MB per photo.", "0", {}, 0, 0, "", "SNAP_HIRES_PHOTOS"},      {"", "Expedition", kSection, kLive, "", ""},
+       "With HD photos on, each photo the game saves to the album is also written as a lossless PNG at the full render height in the photo's 3:2 shape (4860x3240 with Enhanced at 4K), named like its HD copy in the save folder's photos_hd. The game's photo, its save and scoring are unchanged. About 20 to 30 MB per photo.", "0", {}, 0, 0, "", "SNAP_HIRES_PHOTOS"},
+      // host/linux/photoexport_posix.cpp (SNAP_HDR_PHOTOS), read at start; opt-in. Linux has no HD photo copy or screenshot, so it rides on the PNG row above.
+      {"hdr_photos", "HDR photo copies", kToggle, kRestart,
+       "Needs HDR output (Graphics tab) and \"Save a PNG of every photo\". Each saved photo PNG is also written as a 16-bit HDR PNG (name.hdr.png: PQ, BT.2020, with brightness data) next to it. It rebuilds the bright parts from the normal picture the same way the HDR display does; it does not record the scene's real light. With HDR output off nothing is written. The game's photo, its save and scoring are unchanged.", "0", {}, 0, 0, "", "SNAP_HDR_PHOTOS"},
+      {"", "Expedition", kSection, kLive, "", ""},
       {"neo_speed", "NEO-ONE speed", kSlider, kRestart,
        "How fast the NEO-ONE rides through a course (0.5 to 3, 1 is the game's own). The ride is shorter or longer, so you see less or more of each scene; Pokemon behave as before. Photos and scoring are not changed.",
        "1", {}, 0.5f, 3.0f, "%.2fx", "SNAP_NEO_SPEED"},
@@ -1139,6 +1153,7 @@ double now_secs() { return std::chrono::duration<double>(std::chrono::steady_clo
 std::vector<ModRow> g_mods;
 double g_mods_loaded = -100;
 std::string g_mods_root;
+std::string g_mods_stamp;   // mods::file_stamp when the list was read: a save refuses when mods.json is no longer that file
 std::string g_mods_msg;
 bool g_mods_err = false;
 
@@ -1152,6 +1167,7 @@ std::string read_all(const fs::path& p) {
 void mods_reload() {
   g_mods_loaded = now_secs();
   g_mods_root = mods::default_root();
+  g_mods_stamp = mods::file_stamp(g_mods_root);   // before the file is read: a change in between is seen at the next save
   g_mods.clear();
   std::error_code ec;
   std::vector<std::pair<std::string, bool>> order;
@@ -1203,30 +1219,26 @@ std::string mods_state() {
   return s;
 }
 
+// The same writer as `--mods` (mods::save_order): it takes mods.json.lock first, replaces only the "packs" value of the file as it is now, keeps every comment,
+// unknown key and number, and refuses a link or a file it cannot keep intact. It also refuses when mods.json changed since this list was read.
 bool mods_save() {
-  hle::Json j = hle::Json::object();
-  hle::Json arr = hle::Json::array();
+  std::vector<mods::OrderEntry> rows;
   for (auto& r : g_mods) {
-    hle::Json e = hle::Json::object();
-    e.set("id", hle::Json::string(r.id));
-    e.set("enabled", hle::Json::boolean_(r.enabled));
-    arr.a.push_back(e);
+    mods::OrderEntry e;
+    e.id = r.id;
+    e.enabled = r.enabled;
+    rows.push_back(e);
   }
-  j.set("packs", arr);
-  std::string out;
-  hle::json_dump(j, out);
-  out += "\n";
-  std::error_code ec;
-  fs::create_directories(g_mods_root, ec);
-  const fs::path p = fs::path(g_mods_root) / "mods.json", tmp = fs::path(g_mods_root) / "mods.json.tmp";
-  {
-    std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
-    f << out;
-    if (!f.good()) { g_mods_msg = sub(tr("Could not write mods.json in %s"), g_mods_root); g_mods_err = true; return false; }
+  std::string err, committed;
+  if (!mods::save_order(g_mods_root, rows, &err, &g_mods_stamp, &committed)) {
+    const bool changed = err.find("changed by something else") != std::string::npos;
+    g_mods_msg = changed ? tr("mods.json was changed by something else since this list was read, so your change was not saved. The list shows the file as it is now.")
+                         : sub(tr("Could not save mods.json: %s"), err);
+    g_mods_err = true;
+    if (changed) mods_reload();
+    return false;
   }
-  fs::rename(tmp, p, ec);
-  if (ec) { fs::remove(p, ec); fs::rename(tmp, p, ec); }
-  if (ec) { g_mods_msg = sub(tr("Could not replace mods.json: %s"), ec.message()); g_mods_err = true; return false; }
+  g_mods_stamp = committed;   // taken by the writer under the lock: the next save compares with this very file, not with whatever is there by now
   g_mods_msg = tr("Saved mods.json. The change applies after a restart.");
   g_mods_err = false;
   return true;
@@ -1436,6 +1448,25 @@ bool options_test_option_when(const std::string& key, std::string* when) {
   return true;
 }
 bool options_test_mods(const std::string& op, const std::string& id, int arg, std::string* state) {
+  // The Mods tab as the player uses it, on the list that is already on screen (no reload first, unlike toggle/move below): "load" is the tab opening or Rescan,
+  // "ui_toggle" / "ui_move" are the on/off box and the arrows followed by the save the tab runs, "msg" is the line the tab shows. The ImGui widgets themselves are not drawn.
+  if (op == "load") { mods_reload(); *state = mods_state(); return true; }
+  if (op == "msg") { *state = std::string(g_mods_err ? "E:" : "O:") + g_mods_msg; return true; }
+  if (op == "state") { *state = mods_state(); return true; }
+  if (op == "ui_toggle" || op == "ui_move") {
+    int i = -1;
+    for (int k = 0; k < (int)g_mods.size(); ++k) if (g_mods[k].id == id) i = k;
+    if (i < 0) return false;
+    if (op == "ui_toggle") g_mods[i].enabled = !g_mods[i].enabled;
+    else {
+      const int j = i + arg;
+      if (j < 0 || j >= (int)g_mods.size()) return false;
+      std::swap(g_mods[i], g_mods[j]);
+    }
+    const bool ok = mods_save();
+    *state = mods_state();
+    return ok;
+  }
   capture_start();
   mods_reload();
   if (op == "toggle" || op == "move") {

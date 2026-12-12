@@ -20,11 +20,19 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <functional>
+#include <string>
+#include <vector>
 #include <unistd.h>
 
 #include "os/os_host.h"
 
 namespace snap_linux {
+
+// host/linux/backups_linux.cpp; defined only in builds that carry the HLE core (the AOT runner), null in the plain one.
+int run_backups_command(const std::vector<std::string> &args, const std::function<void(const std::string &)> &say) __attribute__((weak));
+int run_mods_command(const std::vector<std::string> &args, const std::function<void(const std::string &)> &say) __attribute__((weak));
+int run_restore_backup_command(const std::vector<std::string> &args, const std::function<void(const std::string &)> &say) __attribute__((weak));
 
 namespace {
 
@@ -38,6 +46,9 @@ void print_usage(FILE *out) {
         "usage: snap_boot_linux [--main elf] [--sdk elf] [--main-lib lib.a] [--sdk-lib lib.a] "
         "[--play] [--fullscreen|--windowed|--borderless] [--width W] [--height H] [--monitor N] "
         "[--steam-deck] [--safe-mode] [--profile name] [--romfs dir] [--data-dir dir] [--set key=val] [--version] "
+        "[--vsync on|adaptive|fast|off] [--aniso off|2|4|8|16] [--hdr-photos on|off] [--shiny off|on|n] [--crash-prompt on|off] "
+        "[--backup on|off] [--backup-folder dir] [--backup-keep n] [--backup-include list] "
+        "[--backups list|now|auto|config|verify|restore] [--mods list|conflicts|order|move|enable|disable] [--restore-backup [latest|n|pending [confirm|cancel]]] (docs/command-line.md) "
         "validate|info|shared|init [--probe N] [--libc]|run [--probe N] [--trace file] [--stop-after-init] [--allow-guest-exec]|"
         "eh|lua|bench [--iters N]|all\n");
 }
@@ -182,6 +193,15 @@ ParseStatus parse_args(int argc, char **argv, BootOpts &out, std::string &err) {
     if (cli.version) {
         out.version = true;
         return ParseStatus::Version;
+    }
+    if (cli.action == "backups" || cli.action == "mods" || cli.action == "restore-backup") {   // the launcher actions with a Linux implementation (host/linux/backups_linux.cpp, mods_cli_linux.cpp)
+        out.cmd = cli.action;
+        out.backups_args = cli.action_args;
+        out.cli_env = cli.env;
+        out.cli_sets = cli.sets;
+        out.profile = cli.profile;
+        out.data_dir = cli.data_dir;
+        return ParseStatus::Ok;
     }
     if (!cli.action.empty()) {
         err = "unsupported Windows launcher option: --" + cli.action;
@@ -404,6 +424,31 @@ int bootstrap_main(int argc, char **argv) {
     }
     hle::settings::load();
 #endif
+
+    if (opts.cmd == "backups") {   // no window, no game: the profile backups (docs/sync-backups.md); present only in builds that carry the HLE core
+        if (!snap_linux::run_backups_command) {
+            std::fprintf(stderr, "boot_linux: --backups is not part of this build\n");
+            return 2;
+        }
+        return snap_linux::run_backups_command(opts.backups_args, [](const std::string &s) { std::printf("%s\n", s.c_str()); std::fflush(stdout); });
+    }
+
+    if (opts.cmd == "restore-backup") {   // no window, no game: the whole-save backups (docs/save-backups.md)
+        if (!snap_linux::run_restore_backup_command) {
+            std::fprintf(stderr, "boot_linux: --restore-backup is not part of this build\n");
+            return 2;
+        }
+        return snap_linux::run_restore_backup_command(opts.backups_args, [](const std::string &s) { std::printf("%s\n", s.c_str()); std::fflush(stdout); });
+    }
+
+    if (opts.cmd == "mods") {   // no window, no game: order and conflicts of the mod packs (docs/mods.md)
+        if (!snap_linux::run_mods_command) {
+            std::fprintf(stderr, "boot_linux: --mods is not part of this build\n");
+            return 2;
+        }
+        // mods::cli's text already ends with a newline
+        return snap_linux::run_mods_command(opts.backups_args, [](const std::string &s) { std::fputs(s.c_str(), stdout); std::fflush(stdout); });
+    }
 
     if (opts.cmd == "validate") {
         const PreflightReport rep = run_preflight(opts.main_elf, opts.sdk_elf, opts.main_lib, opts.sdk_lib);

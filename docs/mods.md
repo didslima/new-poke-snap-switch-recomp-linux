@@ -73,8 +73,53 @@ in one top folder (a zipped pack folder works as is). Stored and deflate zips ar
   logged for the first case).
 - Without a `mods.json`, no pack is on except `native-options` (the PC tabs of the options menu), which is on unless
   `mods.json` lists it as disabled.
-- Changes apply at the next game start. There is no hot reload. Nothing in the game files is modified, so turning a pack
-  off is the whole rollback.
+- On Windows, changes apply at the next game start. There is no hot reload. Nothing in the game files is modified, so turning a pack
+  off is the whole rollback. On Linux see the next section.
+
+## Linux
+
+The Linux build has the `--mods` command (`list`, `conflicts`, `order`, `move`, `enable`, `disable`) and nothing else of this system: it reads the packs
+and edits `mods.json`, but **does not load or apply packs when the game runs** yet. What the command prints is the order a build that loads packs would use.
+
+- The mods folder is `$SNAP_MODS_DIR`, else `$XDG_DATA_HOME/SnapRecomp/mods` (`~/.local/share/SnapRecomp/mods`). `--data-dir` does not move it.
+- **What an edit changes:** only the bytes of the top-level `"packs"` value. Every other key, `//` comment, number (`0.123456789`, `12345678901234567890`),
+  `\uXXXX` escape (surrogate pairs included), raw byte and space of the file stays exactly as written. If `"packs"` is not there yet it is added after the last
+  key. The list itself is rewritten as `{"id": ..., "enabled": ...}` entries, one per line.
+- **What it refuses (nothing is written, the file keeps its bytes, the exit status is 1, the message names the file and the reason):**
+  - a file that is not valid JSON (a trailing comma, a missing bracket; the offset is given), is not an object, or starts with a byte order mark;
+  - a `mods.json` that is a symbolic link (also a dangling one) or not a regular file. Edit the file the link points to, or replace the link with a file;
+  - `"packs"` twice at the top level (which one counts is unclear);
+  - a `"packs"` list that would lose something when written again: a `//` comment inside it, an entry with keys other than `id`/`folder`/`enabled`, an
+    `enabled` that is not true/false, an id that is not text, an id written as a surrogate-pair escape, or `"packs"` that is not a list;
+  - two packs whose ids differ only in capitals (`foo` and `Foo`): ids are matched without case, as on Windows, so the command names both and changes nothing.
+    Rename one of them. `--mods list` still works and warns.
+- **One edit at a time:** `enable`, `disable`, `order` and `move` each take an exclusive `flock` on a separate file, `mods.json.lock`, next to `mods.json`, **before they
+  read the current order**, and keep it until the new file has replaced the old one. (`mods.json` itself cannot carry the lock: it is replaced by a rename.) So when
+  several commands run at once they take turns, each one starts from what the one before it wrote, and none of their changes is lost. A command that finds the
+  lock taken waits up to 30 seconds, then stops with "another --mods command has held ..." and writes nothing (run it again). The lock goes away with the process,
+  however it ends. `mods.json.lock` is opened without following links and must be a plain file; a link or a folder with that name is refused and nothing it points
+  at is touched. It is created with mode 0600 and stays in the folder (it is empty; deleting it is harmless). The lock is advisory: it holds back other `--mods`
+  commands and the in-game Mods tab (next item), not an editor or a script that writes `mods.json` without it: such a write can still be lost if it lands between a
+  command's last check and its rename, or it can overwrite a command's result; neither side is told. A `mods.json.lock` that is a pipe, a link or a folder is refused at
+  once (exit 1 and an error), it never waits. A mistyped command (missing or extra arguments, or a direction other than `up`, `down`, `top`, `bottom` or a number)
+  exits with 2 and a usage line **before** anything is created: no `mods` folder, no lock file, no temporary file, and `mods.json` is not read.
+- **The in-game Mods tab uses the same writer.** Its arrows and on/off boxes call the same function as `--mods` (`mods::save_order`): it takes `mods.json.lock` before it
+  reads the file, replaces only the `"packs"` value, so comments, other keys and numbers stay byte for byte, refuses a link and a file it cannot keep intact, uses a
+  unique exclusive temporary file and removes it on failure. The tab also remembers which `mods.json` it showed (size, time, inode): when something else has changed the
+  file since, the save is refused with the file untouched, the tab says "mods.json was changed by something else since this list was read, so your change was not saved"
+  and shows the file as it is now, so a list on screen cannot silently undo a newer `--mods` change; make the change again. If the lock stays held for over 30 seconds,
+  or the file is a link or not valid JSON, the tab shows "Could not save mods.json: ..." and nothing is written. The tab waits for the lock on the game's UI thread, so
+  a lock held by a stuck command freezes the menu for up to 30 seconds. The stamp the tab keeps after its own save is read by the writer while it still holds the lock
+  (`save_order` returns it), so a command that writes right after the tab's save is refused at the tab's next change, not adopted. After a refusal the tab reloads the list
+  and the stamp itself; the next change works without a restart or Rescan, and a second change right after a save needs no reload either. The tests drive these
+  transitions through the tab's own save and reload functions; drawing the ImGui widgets and mouse or controller input are not covered by an automated test. Limits are the
+  same as above: an editor that does not use the lock is not held back.
+- **How it is written:** the new file is created next to `mods.json` under a name nobody else has (exclusive create, no links followed), flushed, checked to read
+  back as the old file with only `"packs"` changed, and renamed over `mods.json` only if `mods.json` is still the file that was read (same inode, size and time).
+  That last check is what protects against a hand edit made while the command runs: if the file changed, the command says so and writes nothing; run it again.
+  The mode of the file is kept. On any failure the temporary file is removed.
+  Limits: a hand edit that lands in the few microseconds between that last check and the rename is not detected (nothing but a lock every editor honours could),
+  and the folder is `fsync`ed after the rename but a power loss can still leave the previous `mods.json`.
 
 ## Conflicts
 
@@ -87,6 +132,45 @@ the list wins. The loader logs each one at startup:
 
 The launcher's Mods page lists the same conflicts (it runs the same loader code): every path two enabled packs both
 change, and which pack wins. Move a pack up to make it win.
+
+### Seeing and changing the order
+
+One loader, one `mods.json`: every way below reads and writes the same file and shows the same conflicts.
+
+- **Launcher, Mods page.** The packs in priority order, with the arrows (or Q and E) beside each one to move it, and a count of shared
+  files per pack. **Compare conflicts** (or X) opens **Which pack wins**: every shared file, textures first. Pick one to see both
+  packs' versions side by side (the winner on the left, the hidden one on the right). A `.nutexb` is shown as a thumbnail (BC1 to BC5,
+  BC7 and RGBA8, any size; the picture is read from your own files, only for the screen, nothing is saved or sent); other files show
+  their sizes. **Enter** puts the losing pack just above the winner and saves `mods.json`. A zip pack is unpacked into
+  `.unpacked` on the first preview, as the game would at its start.
+- **In game, F1 menu, Mods tab.** The same order, arrows and on/off boxes, plus a Conflicts list (pairs of packs and how many files
+  they share, and every file under "Every file"). Order changes need a restart.
+- **Command line, no window** (the game does not start; `--data-dir` and other player flags go before it):
+
+  ```
+  SnapRecomp.exe --mods list                      order, on/off, names
+  SnapRecomp.exe --mods conflicts [--files] [id]  pairs and counts; --files lists every file and the winner; id limits to one pack
+  SnapRecomp.exe --mods order a b c               put these packs on top in this order (the rest follow)
+  SnapRecomp.exe --mods move id up|down|top|bottom|<position>
+  SnapRecomp.exe --mods enable id [id ...]        (and disable)
+  ```
+
+  Exit code 0 is done, 1 a failed write, 2 a bad argument. Packs that are on disk but not in `mods.json` are listed as off and are
+  written into it on the first change. `native-options` and entries whose folder is missing are kept as they are.
+- **Overlap report for a whole mods folder.** `python -I scripts\mods\overlap_report.py [--identical]` counts, for every pair of
+  enabled packs, the files both change and which wins, and writes `analysis\modorder\overlap.md` (read only).
+
+**On Linux.** Only the command line is available: `snap_boot_linux --mods list|conflicts|order|move|enable|disable` (or the same arguments after the
+AppImage), with the same output and exit codes. There is no launcher page, no Which pack wins preview and no F1 conflict list in this build. The
+mods folder is `$SNAP_MODS_DIR`, else `<data folder>/mods` (`$XDG_DATA_HOME/SnapRecomp/mods`; on Windows `--data-dir` moves it, on Linux it does not). Ids are compared without case, as
+on Windows, so on a case-sensitive file system two folders that differ only in capitals (`Foo` and `foo`) count as one pack: the first is ordered and the
+command prints a warning that the other is not listed. **The Linux build does not apply DRP entry packs yet** (the `rt_mod_entry` hook is a no-op in
+`host/linux/hooks_mods_stub.cpp`), so on Linux this command orders and checks `mods.json` for packs that you also use elsewhere, and it does not change
+what the game loads. Tests: `ctest -R "mods_linux|mods_cli_linux"`.
+
+All HD packs (`hd-auto`, `hd-florio`, `hd-pokemon`, `hd_pikachu`, HD shadows and the rest) are ordinary packs: they load through
+`mods.json` like any other, so the same order and conflict list cover them. The only texture path outside `mods.json` is the shiny
+twin folder (`SNAP_SHINY_DIR`, `docs/shiny-mod-plan.md`), which the game reads separately and which is not ordered here.
 
 ## The HD texture pack
 
@@ -137,7 +221,8 @@ code indexes by the original length) must keep its size.
   atomic load and a return.
 - Zips are read by `runtime/hle/zip_read.cpp` (no third-party code; the save importer uses it too).
 - Tests: `tests\mods\run_tests.ps1` (path mapping, index priority, size override, zip packs, conflicts) and
-  `python -I tests\mods\test_make_override.py`.
+  `python -I tests\mods\test_make_override.py`. The same C++ test covers the `--mods` command (`mods::cli`) and the thumbnail
+  reader (`runtime/mods/mods_thumb.cpp`).
 
 ## Code hooks
 

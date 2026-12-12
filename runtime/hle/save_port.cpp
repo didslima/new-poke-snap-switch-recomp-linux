@@ -3,6 +3,7 @@
 #include "save_port.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -22,6 +23,11 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
+
+#include "hle_host.h"   // try_acquire_save_lock: the flock the running game holds (runtime/hle/linux/hle_host_posix.cpp)
 #endif
 
 namespace hle {
@@ -36,6 +42,26 @@ static std::string lower(std::string s) { for (char& c : s) c = (char)std::tolow
 
 static const std::vector<FileSpec>* g_test_table = nullptr;
 void set_expected_files_for_test(const std::vector<FileSpec>* v) { g_test_table = v; }
+
+static void (*g_before_publish)() = nullptr;
+void set_test_hook_before_publish(void (*hook)()) { g_before_publish = hook; }
+
+bool check_generation_files(const std::string& dir, std::string* why) {
+  int cur = 0, old = 0;
+  for (const FileSpec& f : expected_files()) {
+    std::error_code ec;
+    const fs::path p = fs::u8path(dir) / f.name;
+    if (!fs::is_regular_file(p, ec) || ec) { if (why) *why = std::string(f.name) + " is missing"; return false; }
+    const uint64_t sz = (uint64_t)fs::file_size(p, ec);
+    if (ec) { if (why) *why = std::string(f.name) + " cannot be read"; return false; }
+    const bool c = sz == f.size, o = sz == f.old_size;
+    if (!c && !o) { if (why) *why = std::string(f.name) + " is " + std::to_string(sz) + " bytes (expected " + std::to_string(f.size) + (f.old_size != f.size ? " or " + std::to_string(f.old_size) : std::string()) + ")"; return false; }
+    if (c && !o) ++cur;
+    if (o && !c) ++old;
+  }
+  if (cur && old) { if (why) *why = "its files mix the sizes of two save layouts"; return false; }
+  return true;
+}
 
 const std::vector<FileSpec>& expected_files() {
   if (g_test_table) return *g_test_table;
@@ -79,7 +105,9 @@ struct Source {
 
 int64_t to_unix(fs::file_time_type t) {
   using namespace std::chrono;
-  return (int64_t)duration_cast<seconds>(clock_cast<system_clock>(t).time_since_epoch()).count();
+  // clock_cast is C++20 libstdc++ 13+; the Ubuntu 22.04 baseline has GCC 11. This shifts the file clock to the system clock instead.
+  const auto sys = system_clock::now() + duration_cast<system_clock::duration>(t - fs::file_time_type::clock::now());
+  return (int64_t)duration_cast<seconds>(sys.time_since_epoch()).count();
 }
 
 bool list_zip(const fs::path& zp, Source& src, std::string* err) {
@@ -242,7 +270,9 @@ void flush_path(const fs::path& p) {
   HANDLE h = CreateFileW(p.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
   if (h != INVALID_HANDLE_VALUE) { FlushFileBuffers(h); CloseHandle(h); }
 #else
-  (void)p;
+  // fsync the finished file (or folder): a restore or import must not be reported done while its bytes are only in the page cache.
+  int fd = ::open(p.c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd >= 0) { while (::fsync(fd) != 0 && errno == EINTR) {} ::close(fd); }
 #endif
 }
 bool replace_file(const fs::path& from, const fs::path& to) {
@@ -316,7 +346,18 @@ struct FolderLock {
   ~FolderLock() { if (h != INVALID_HANDLE_VALUE) CloseHandle(h); }
 };
 #else
-struct FolderLock { bool open(const fs::path&) { return true; } };
+// The running game holds an exclusive flock on <save_root>/.snap.lock (hle_host_posix.cpp try_acquire_save_lock, from fs_core.cpp mount_save). Take the
+// same lock for the import so the game cannot start mid-write and an import cannot run under a running game; false = held by a game (or unusable).
+// flock locks belong to the open file description, so this also conflicts with a mount in this process and dies with the process, like the Windows one.
+struct FolderLock {
+  void* h = nullptr;
+  bool open(const fs::path& root) {
+    std::error_code ec;
+    fs::create_directories(root, ec);
+    return hle::host::try_acquire_save_lock(S(root / ".snap.lock"), &h) == 0;
+  }
+  ~FolderLock() { if (h) hle::host::release_save_lock(h); }
+};
 #endif
 
 const char* kDefaultUid = "534e4150524543310000000000000001";
@@ -387,6 +428,7 @@ bool import_save(const std::string& input, const std::string& save_root, const s
     if (!ok) return fail("Could not write the generation marker.");
   }
   flush_path(sg::gen_ok(uid, n));
+  if (g_before_publish) g_before_publish();
   {
     const fs::path tmp = uid / "CURRENT.tmp";
     {

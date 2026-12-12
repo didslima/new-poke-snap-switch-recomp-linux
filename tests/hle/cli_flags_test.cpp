@@ -112,6 +112,48 @@ int main() {
     CHECK(snap_cli::first_unknown(snap_cli::parse({"--updates"}).rest) == "--updates");   // ...and is named as unknown
     CHECK(snap_cli::parse({"--play"}).action.empty());
   }
+  {   // the profile backups: --backup* set this run's SNAP_SYNC_BACKUP* variables; --backups owns what follows it
+    auto p = snap_cli::parse({"--backup", "on", "--backup-folder", "/home/a/Sync", "--backup-keep", "7", "--backup-include", "Saves, photos"});
+    CHECK(p.error.empty() && p.rest.empty());
+    CHECK(env_of(p, "SNAP_SYNC_BACKUP") == "1" && env_of(p, "SNAP_SYNC_BACKUP_FOLDER") == "/home/a/Sync");
+    CHECK(env_of(p, "SNAP_SYNC_BACKUP_KEEP") == "7" && env_of(p, "SNAP_SYNC_BACKUP_INCLUDE") == "saves,photos");
+    CHECK(env_of(snap_cli::parse({"--backup", "off"}), "SNAP_SYNC_BACKUP") == "0");
+    CHECK(!snap_cli::parse({"--backup", "maybe"}).error.empty());
+    CHECK(!snap_cli::parse({"--backup-keep", "0"}).error.empty() && !snap_cli::parse({"--backup-keep", "101"}).error.empty() && !snap_cli::parse({"--backup-keep", "x"}).error.empty());
+    CHECK(!snap_cli::parse({"--backup-include", "saves,mods"}).error.empty() && !snap_cli::parse({"--backup-include", ""}).error.empty());
+    CHECK(!snap_cli::parse({"--backup-folder", ""}).error.empty() && !snap_cli::parse({"--backup-folder"}).error.empty());
+    auto b = snap_cli::parse({"--backup-folder", "/x", "--backups", "restore", "2", "--into-current", "--yes"});
+    CHECK(b.error.empty() && b.action == "backups" && b.action_args == V({"restore", "2", "--into-current", "--yes"}));
+    CHECK(env_of(b, "SNAP_SYNC_BACKUP_FOLDER") == "/x");
+    CHECK(snap_cli::parse({"--backups"}).action == "backups" && snap_cli::parse({"--backups"}).action_args.empty());
+    CHECK(!snap_cli::parse({"--play", "--backups", "now"}).error.empty());
+    CHECK(std::string(snap_cli::help_text()).find("--backups") != std::string::npos);
+  }
+  {   // --vsync / --aniso / --hdr-photos / --shiny set the variables the renderer, the photo export and the shiny mod read
+    CHECK(env_of(snap_cli::parse({"--vsync", "fast"}), "SNAP_VSYNC") == "fast" && env_of(snap_cli::parse({"--vsync", "mailbox"}), "SNAP_VSYNC") == "fast");
+    CHECK(env_of(snap_cli::parse({"--vsync", "adaptive"}), "SNAP_VSYNC") == "adaptive" && env_of(snap_cli::parse({"--vsync", "off"}), "SNAP_VSYNC") == "off");
+    CHECK(!snap_cli::parse({"--vsync", "yes"}).error.empty() && !snap_cli::parse({"--vsync"}).error.empty());
+    CHECK(env_of(snap_cli::parse({"--aniso", "off"}), "SNAP_ANISO") == "0" && env_of(snap_cli::parse({"--aniso", "16"}), "SNAP_ANISO") == "16");
+    CHECK(!snap_cli::parse({"--aniso", "3"}).error.empty() && !snap_cli::parse({"--aniso", "32"}).error.empty());
+    CHECK(env_of(snap_cli::parse({"--hdr-photos", "on"}), "SNAP_HDR_PHOTOS") == "1" && env_of(snap_cli::parse({"--hdr-photos", "off"}), "SNAP_HDR_PHOTOS") == "0");
+    CHECK(!snap_cli::parse({"--hdr-photos", "hdr"}).error.empty());
+    auto sh = snap_cli::parse({"--shiny", "256"});
+    CHECK(sh.error.empty() && env_of(sh, "SNAP_SHINY") == "1" && env_of(sh, "SNAP_SHINY_ODDS") == "256");
+    CHECK(env_of(snap_cli::parse({"--shiny", "off"}), "SNAP_SHINY") == "0" && env_of(snap_cli::parse({"--shiny", "on"}), "SNAP_SHINY") == "1");
+    CHECK(!snap_cli::parse({"--shiny", "0.5"}).error.empty() && !snap_cli::parse({"--shiny", "lots"}).error.empty());
+  }
+  {   // --crash-prompt on|off sets SNAP_CRASH_PROMPT for this run
+    CHECK(env_of(snap_cli::parse({"--crash-prompt", "off"}), "SNAP_CRASH_PROMPT") == "0");
+    CHECK(env_of(snap_cli::parse({"--crash-prompt", "on"}), "SNAP_CRASH_PROMPT") == "1");
+    CHECK(!snap_cli::parse({"--crash-prompt", "later"}).error.empty());
+  }
+  {   // --mods owns what follows it (order and conflicts of the mod packs)
+    auto m = snap_cli::parse({"--data-dir", "/d", "--mods", "move", "bb", "top"});
+    CHECK(m.error.empty() && m.action == "mods" && m.action_args == V({"move", "bb", "top"}) && m.data_dir == "/d" && m.rest.empty());
+    CHECK(snap_cli::parse({"--mods"}).action == "mods" && snap_cli::parse({"--mods"}).action_args.empty());
+    CHECK(!snap_cli::parse({"--play", "--mods", "list"}).error.empty());
+    CHECK(std::string(snap_cli::help_text()).find("--mods") != std::string::npos);
+  }
   {   // --restore-backup, --upscalers and --hdtex run without a window: what follows them is theirs, word for word
     auto p = snap_cli::parse({"--data-dir", "D:\\Snap", "--restore-backup", "latest"});
     CHECK(p.error.empty() && p.action == "restore-backup" && p.action_args == V({"latest"}) && p.data_dir == "D:\\Snap" && p.rest.empty());

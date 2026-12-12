@@ -62,10 +62,23 @@ inline stdfs::path fresh(const char* name) {
   return p;
 }
 inline std::string u8(const stdfs::path& p) { auto u = p.u8string(); return std::string(u.begin(), u.end()); }
+// An archiver that is not ours, so the zips these tests read and write are checked against someone else's reader: Windows' bsdtar, elsewhere Python's zipfile.
 inline bool make_zip(const stdfs::path& dir, const stdfs::path& zip) {
   stdfs::remove(zip);
+#ifdef _WIN32
   std::string cmd = "\"\"C:\\Windows\\System32\\tar.exe\" -a -c -f \"" + zip.string() + "\" -C \"" + dir.string() + "\" . 2>nul\"";
+#else
+  std::string cmd = "python3 -I -c 'import os,sys,zipfile\nz=zipfile.ZipFile(sys.argv[1],\"w\",zipfile.ZIP_DEFLATED)\nfor r,_,fs in os.walk(sys.argv[2]):\n  for f in fs:\n    p=os.path.join(r,f); z.write(p,os.path.relpath(p,sys.argv[2]).replace(os.sep,\"/\"))\nz.close()' \"" + zip.string() + "\" \"" + dir.string() + "\" 2>/dev/null";
+#endif
   return std::system(cmd.c_str()) == 0 && stdfs::exists(zip);
+}
+inline bool extract_zip(const stdfs::path& zip, const stdfs::path& to) {
+#ifdef _WIN32
+  std::string cmd = "\"\"C:\\Windows\\System32\\tar.exe\" -x -f \"" + zip.string() + "\" -C \"" + to.string() + "\" 2>nul\"";
+#else
+  std::string cmd = "python3 -I -c 'import sys,zipfile\nzipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' \"" + zip.string() + "\" \"" + to.string() + "\" 2>/dev/null";
+#endif
+  return std::system(cmd.c_str()) == 0;
 }
 inline uint64_t cur_gen(const stdfs::path& uid) { uint64_t n = 0; sg::committed_gen(uid, &n); return n; }
 inline bool has(const std::string& hay, const char* needle) { return hay.find(needle) != std::string::npos; }
@@ -362,8 +375,7 @@ inline void test_zip_export() {
   CHECK(same_save(src, sg::gen_dir(uid2, cur_gen(uid2))));
   // JKSV layout: files at the top of the zip, nothing else; an unrelated tool (bsdtar) lists and extracts it the same way
   auto ex = fresh("ze_extract");
-  std::string cmd = "\"\"C:\\Windows\\System32\\tar.exe\" -x -f \"" + zip.string() + "\" -C \"" + ex.string() + "\" 2>nul\"";
-  CHECK(std::system(cmd.c_str()) == 0);
+  CHECK(extract_zip(zip, ex));
   int n = 0;
   for (auto& e : stdfs::directory_iterator(ex)) { (void)e; ++n; }
   CHECK_EQ(n, 15);

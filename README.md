@@ -337,7 +337,7 @@ Windows 10 or 11 x64. Local tools go under `tools/`, which is git-ignored, and t
 | Rust | none | Building the XOR helper: `rustc -O --crate-type cdylib -o tools/oodle_build/drp_xor.dll scripts/drp_xor/drp_xor.rs` |
 | NSTool | `tools/nstool` | NCA and RomFS extraction |
 | Ghidra 12.1.2 with the Switch loader extension, JDK 21 | `tools/ghidra_*`, `tools/jdk-*` | Function discovery |
-| .NET 10 SDK | none | `scripts/shader_harness`, which the host build needs. It references a manually cloned checkout of the Ryubing Ryujinx shader translator at `tools/ref/ryubing-ryujinx` |
+| .NET 10 SDK | none | `scripts/shader_harness`, which the host build needs. It references the Ryubing Ryujinx shader translator at `tools/ref/ryubing-ryujinx`, pinned to commit `4d5a19d3311b0980fe91ba17dcce9033f57fd280` (`scripts/build-shader-harness.sh` fetches and verifies it) |
 
 `scripts/audit_revisions.py` is the only script that reads `SNAP_DUMPS_DIR` (default `./dumps`): set it to the folder holding your XCI/NSP files and `prod.keys`. NSTool needs `prod.keys` in one of its documented key locations.
 

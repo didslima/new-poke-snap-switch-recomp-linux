@@ -2,6 +2,7 @@
 // Linux window options implementation backing host/window_opts_public.h.
 #pragma once
 
+#include <cstdint>
 #include <string>
 
 #include "window_opts_public.h"

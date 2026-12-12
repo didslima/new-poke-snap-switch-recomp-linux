@@ -231,7 +231,18 @@ void register_fs(std::vector<Entry>& out) {
 extern "C" void snap_screenshot_drain_for_exit(int ms);   // runtime/hle/services_sys.cpp
 extern "C" void snap_photoexport_drain_for_exit(int ms);   // host/mods/photoexport.cpp (no-op where that file is not linked)
 extern "C" void snap_photoexport_drain_none(int) {}
-extern "C" void snap_fs_drain_for_exit(int ms) { snap_screenshot_drain_for_exit(ms < 2000 ? ms : 2000); snap_photoexport_drain_for_exit(ms < 2000 ? ms : 2000); hle::fs::instance().drain_for_exit(ms); }
+// Crash resume (docs/crash-resume.md): a clean exit removes the session marker, so only a session that did not close is noticed at the next start.
+// Linux defines snap_session_end in host/linux/session_linux.cpp; where nothing defines it (tests, the Windows build today) this is a no-op.
+extern "C" void snap_session_end();
+#ifdef _WIN32
+extern "C" void snap_session_end_none() {}
+#pragma comment(linker, "/alternatename:snap_session_end=snap_session_end_none")
+static void session_end() { snap_session_end(); }
+#else
+extern "C" __attribute__((weak)) void snap_session_end();
+static void session_end() { if (snap_session_end) snap_session_end(); }
+#endif
+extern "C" void snap_fs_drain_for_exit(int ms) { snap_screenshot_drain_for_exit(ms < 2000 ? ms : 2000); snap_photoexport_drain_for_exit(ms < 2000 ? ms : 2000); hle::fs::instance().drain_for_exit(ms); session_end(); }   // every clean exit path calls this (window close, guest QuickExit, a graceful signal)
 // Save states (runtime/nvn/nvn_state.cpp calls these from its hooks): open handles at the save, and the fix-up at a load.
 extern "C" void snap_fs_state_save() { hle::fs::instance().state_save(); }
 extern "C" void snap_fs_state_load(int* closed, int* reopened) { hle::fs::instance().state_load(closed, reopened); }

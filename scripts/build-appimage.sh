@@ -73,27 +73,30 @@ fi
 cp -L "${SDL3_PATH}" "${APP_DIR}/usr/lib/libSDL3.so.0"
 chmod 755 "${APP_DIR}/usr/lib/libSDL3.so.0"
 
-# Optionally bundle ShaderHarness if published locally.
-HARNESS_DIR="${SNAP_SHADER_HARNESS_DIR:-}"
-if [[ -z "${HARNESS_DIR}" ]]; then
-  for cand_dir in \
-    "${ROOT_DIR}/tools/shader_harness/bin/Release/net10.0/linux-x64/publish" \
-    "${ROOT_DIR}/scripts/shader_harness/bin/Release/net10.0/linux-x64/publish" \
-    "${ROOT_DIR}/tools/shader_harness/bin/Release/net10.0" \
-    "${ROOT_DIR}/scripts/shader_harness/bin/Release/net10.0"; do
-    if [[ -d "${cand_dir}" ]] && [[ -f "${cand_dir}/ShaderHarness" || -f "${cand_dir}/ShaderHarness.dll" ]]; then
-      HARNESS_DIR="${cand_dir}"
-      break
-    fi
-  done
+# Bundle the ShaderHarness. The game translates its shaders at run time through <exe dir>/shader_harness/ShaderHarness.exe
+# (runtime/nvn/nvn_shader.cpp RunHarness), so an AppImage without it shows a black screen. Required: the build stops when it is missing.
+#   SNAP_SHADER_HARNESS_DIR  a published self-contained harness folder (from scripts/build-shader-harness.sh); default build/shader_harness/publish,
+#                            which this script builds when it is absent (needs the .NET 10 SDK and git; the translator source is fetched at its pinned commit).
+HARNESS_DIR="${SNAP_SHADER_HARNESS_DIR:-${ROOT_DIR}/build/shader_harness/publish}"
+if [[ -z "${SNAP_SHADER_HARNESS_DIR:-}" && ! -f "${HARNESS_DIR}/ShaderHarness.exe" ]]; then
+  echo "ShaderHarness not built yet; running scripts/build-shader-harness.sh..."
+  "${ROOT_DIR}/scripts/build-shader-harness.sh" "${HARNESS_DIR}" || {
+    echo "error: building the ShaderHarness failed; an AppImage without it cannot translate shaders. See scripts/build-shader-harness.sh." >&2
+    exit 1
+  }
 fi
-if [[ -n "${HARNESS_DIR}" && -d "${HARNESS_DIR}" ]] && [[ -f "${HARNESS_DIR}/ShaderHarness" || -f "${HARNESS_DIR}/ShaderHarness.dll" ]]; then
-  mkdir -p "${APP_DIR}/usr/bin/shader_harness"
-  cp -a "${HARNESS_DIR}/." "${APP_DIR}/usr/bin/shader_harness/"
-  if [[ -f "${APP_DIR}/usr/bin/shader_harness/ShaderHarness" ]]; then
-    chmod 755 "${APP_DIR}/usr/bin/shader_harness/ShaderHarness"
-  fi
+if [[ ! -f "${HARNESS_DIR}/ShaderHarness.exe" || ! -f "${HARNESS_DIR}/ShaderHarness.dll" || ! -f "${HARNESS_DIR}/libcoreclr.so" ]]; then
+  echo "error: ${HARNESS_DIR} is not a self-contained linux-x64 ShaderHarness (needs ShaderHarness.exe, ShaderHarness.dll and libcoreclr.so)." >&2
+  echo "       Build it with scripts/build-shader-harness.sh or point SNAP_SHADER_HARNESS_DIR at one." >&2
+  exit 1
 fi
+if command -v file >/dev/null 2>&1 && ! file -b "${HARNESS_DIR}/ShaderHarness.exe" | grep -q 'ELF 64-bit.*x86-64'; then
+  echo "error: ${HARNESS_DIR}/ShaderHarness.exe is not a Linux x86-64 executable (a Windows build cannot run here)." >&2
+  exit 1
+fi
+mkdir -p "${APP_DIR}/usr/bin/shader_harness"
+cp -a "${HARNESS_DIR}/." "${APP_DIR}/usr/bin/shader_harness/"
+chmod 755 "${APP_DIR}/usr/bin/shader_harness/ShaderHarness" "${APP_DIR}/usr/bin/shader_harness/ShaderHarness.exe"
 
 # Generate a clean 256x256 icon without proprietary game assets.
 ICON_PNG="${APP_DIR}/new-pokemon-snap-recomp.png"

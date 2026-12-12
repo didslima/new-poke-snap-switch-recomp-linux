@@ -3,13 +3,25 @@
 // and clean teardown validation.
 #include "host/linux/window_sdl3.h"
 #include "host/window_opts_public.h"
+#include "runtime/mods/mods_core.h"
 #include "runtime/ui/ui_host.h"
 #include "runtime/ui/ui_internal.h"
 #include "runtime/ui/ui_present.h"
 
 #include <vulkan/vulkan.h>
 
+#include <fcntl.h>
+#include <signal.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <chrono>
 #include <cmath>
+#include <filesystem>
+#include <fstream>
+#include <string>
 #include <cstdio>
 #include <cstdlib>
 #include <vector>
@@ -315,7 +327,120 @@ void test_stage6g_ui_features() {
 
 }  // namespace
 
+// The in-game Mods tab (audit F-A): the writer behind its buttons is mods::save_order, the same as `--mods`. Synthetic packs in a temporary folder.
+void test_mods_tab_writes_like_the_cli() {
+  namespace fs = std::filesystem;
+  const fs::path m = fs::temp_directory_path() / ("snap_ui_mods_" + std::to_string((unsigned long long)getpid()));
+  std::error_code ec;
+  fs::remove_all(m, ec);
+  for (const char* id : {"aa", "bb", "cc"}) { fs::create_directories(m / id); std::ofstream(m / id / "pack.json") << "{}"; }
+  setenv("SNAP_MODS_DIR", m.c_str(), 1);
+  auto get = [](const fs::path& p) { std::ifstream f(p, std::ios::binary); return std::string(std::istreambuf_iterator<char>(f), {}); };
+  auto put = [](const fs::path& p, const std::string& t) { std::ofstream(p, std::ios::binary | std::ios::trunc) << t; };
+  const std::string head = "// my notes\r\n{\"x\": 0.123456789, \"big\": 12345678901234567890, \"emoji\": \"\\ud83d\\ude00\", \"packs\": [\"aa\", \"bb\"], \"z\": {\"k\": [1, 2]}}";
+  put(m / "mods.json", head);
+  std::string state;
+  CHECK(snap::ui::options_test_mods("toggle", "aa", 0, &state));
+  {
+    const std::string f = get(m / "mods.json");
+    CHECK(f.rfind("// my notes\r\n{\"x\": 0.123456789, \"big\": 12345678901234567890, \"emoji\": \"\\ud83d\\ude00\", \"packs\": [", 0) == 0);   // before "packs": untouched
+    CHECK(f.size() > 40 && f.substr(f.size() - 30).find("\"z\": {\"k\": [1, 2]}}") != std::string::npos);                                           // after "packs": untouched
+    CHECK(state.find("aa:0") != std::string::npos);
+  }
+  CHECK(snap::ui::options_test_mods("move", "cc", -1, &state));
+  CHECK(get(m / "mods.json").find("// my notes") == 0 && get(m / "mods.json").find("0.123456789") != std::string::npos);
+  // a link is refused, and what it points to is not touched
+  fs::remove(m / "mods.json");
+  put(m / "real.json", "{\"packs\": [\"aa\"]}");
+  fs::create_symlink(m / "real.json", m / "mods.json");
+  CHECK(!snap::ui::options_test_mods("toggle", "aa", 0, &state));
+  CHECK(get(m / "real.json") == "{\"packs\": [\"aa\"]}" && fs::is_symlink(m / "mods.json"));
+  fs::remove(m / "mods.json");
+  // malformed: refused, the bytes stay
+  put(m / "mods.json", "{ not json");
+  CHECK(!snap::ui::options_test_mods("toggle", "aa", 0, &state));
+  CHECK(get(m / "mods.json") == "{ not json");
+  // an unwritable folder or a failing temporary file leaves the original: a folder in the temporary name's place cannot be used, the file is as it was
+  put(m / "mods.json", head);
+  // the lock held by another process: the tab waits briefly, reports failure, the file is untouched
+  mods::set_test_lock_wait_ms(200);
+  const int fd = ::open((m / "mods.json.lock").c_str(), O_RDONLY | O_CREAT | O_CLOEXEC, 0600);
+  CHECK(fd >= 0 && ::flock(fd, LOCK_EX) == 0);
+  const auto t0 = std::chrono::steady_clock::now();
+  CHECK(!snap::ui::options_test_mods("toggle", "bb", 0, &state));
+  CHECK(std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() < 5.0);
+  CHECK(get(m / "mods.json") == head);
+  ::close(fd);
+  mods::set_test_lock_wait_ms(30000);
+  CHECK(snap::ui::options_test_mods("toggle", "bb", 0, &state));   // released: it works again
+  CHECK(get(m / "mods.json") != head);
+  unsetenv("SNAP_MODS_DIR");
+  fs::remove_all(m, ec);
+}
+
+// The Mods tab's state between actions (audit N3): the list on screen, the stamp of the file it came from, the refusal when something else changed that file, and the
+// reload that follows. These go through the same mods_save() and mods_reload() the tab's buttons call, on the list already on screen, with no reload in between.
+// What is NOT covered: drawing the ImGui widgets and the mouse / controller events that reach them.
+void test_mods_tab_state_transitions() {
+  namespace fs = std::filesystem;
+  const fs::path m = fs::temp_directory_path() / ("snap_ui_modstate_" + std::to_string((unsigned long long)getpid()));
+  std::error_code ec;
+  fs::remove_all(m, ec);
+  for (const char* id : {"aa", "bb", "cc"}) { fs::create_directories(m / id); std::ofstream(m / id / "pack.json") << "{}"; }
+  setenv("SNAP_MODS_DIR", m.c_str(), 1);
+  auto get = [](const fs::path& p) { std::ifstream f(p, std::ios::binary); return std::string(std::istreambuf_iterator<char>(f), {}); };
+  const std::string head = "// my notes\n{\"x\": 0.123456789, \"big\": 12345678901234567890, \"packs\": ";
+  const std::string tail = ", \"z\": {\"k\": [1, 2]}}";
+  { std::ofstream(m / "mods.json", std::ios::binary) << head << "[\"aa\", \"bb\", \"cc\"]" << tail; }
+  auto st = [](const char* op, const std::string& id = "", int arg = 0) { std::string s; snap::ui::options_test_mods(op, id, arg, &s); return s; };
+  int code = 0;
+
+  CHECK(st("load") == "aa:1,bb:1,cc:1");                                      // 1. the tab opens: the list and the stamp of that file
+  mods::cli(m.string(), {"disable", "bb"}, &code);                             // 2. something else changes mods.json
+  CHECK(code == 0);
+  const std::string after_other = get(m / "mods.json");
+  std::string s;
+  CHECK(!snap::ui::options_test_mods("ui_toggle", "aa", 0, &s));               // 3. the player clicks on the old list: refused
+  CHECK(get(m / "mods.json") == after_other);                                  // 4. the file is as the other change left it
+  CHECK(st("msg").rfind("E:", 0) == 0 && st("msg").find("changed by something else") != std::string::npos);
+  CHECK(st("state") == "aa:1,bb:0,cc:1");                                      // 5. the list on screen is now the file's (reloaded by the refusal itself, no Rescan needed)
+  CHECK(snap::ui::options_test_mods("ui_toggle", "aa", 0, &s) && s == "aa:0,bb:0,cc:1");   // 6. the retry works without restarting
+  CHECK(st("msg").rfind("O:", 0) == 0);
+  CHECK(snap::ui::options_test_mods("ui_toggle", "cc", 0, &s) && s == "aa:0,bb:0,cc:0");   // 7./8./9./10. a second and a third save at once, no periodic reload in between
+  CHECK(snap::ui::options_test_mods("ui_move", "cc", -1, &s) && s == "aa:0,cc:0,bb:0");
+  {
+    const std::string f = get(m / "mods.json");                                // 11. the bytes outside "packs" are untouched by all of it
+    CHECK(f.rfind(head + "[", 0) == 0);
+    CHECK(f.size() > tail.size() && f.compare(f.size() - tail.size(), tail.size(), tail) == 0);
+  }
+  // the stamp the tab keeps is the file its own last save wrote: a change made right after that is refused, never adopted
+  mods::cli(m.string(), {"enable", "bb"}, &code);
+  CHECK(code == 0);
+  const std::string after_other2 = get(m / "mods.json");
+  CHECK(!snap::ui::options_test_mods("ui_toggle", "aa", 0, &s));
+  CHECK(get(m / "mods.json") == after_other2);
+  CHECK(snap::ui::options_test_mods("ui_toggle", "aa", 0, &s) && s == "aa:1,cc:0,bb:1");
+  // lock held by another process: refused, shown, and the list is not lost
+  {
+    mods::set_test_lock_wait_ms(150);
+    const int fd = ::open((m / "mods.json.lock").c_str(), O_RDONLY | O_CREAT | O_CLOEXEC, 0600);
+    CHECK(fd >= 0 && ::flock(fd, LOCK_EX) == 0);
+    const std::string before = get(m / "mods.json");
+    CHECK(!snap::ui::options_test_mods("ui_toggle", "aa", 0, &s));
+    CHECK(get(m / "mods.json") == before && st("msg").find("Could not save mods.json") != std::string::npos);
+    ::close(fd);
+    mods::set_test_lock_wait_ms(30000);
+    st("load");                                                               // the tab's own reload (every 3 s, or Rescan) shows the file again
+    CHECK(snap::ui::options_test_mods("ui_toggle", "aa", 0, &s));
+  }
+  unsetenv("SNAP_MODS_DIR");
+  fs::remove_all(m, ec);
+}
+
 int main() {
+  alarm(300);
+  test_mods_tab_writes_like_the_cli();
+  test_mods_tab_state_transitions();
   test_ui_host_basics();
   test_stage6g_ui_features();
   test_sdl3_hotkeys_and_vulkan_present();

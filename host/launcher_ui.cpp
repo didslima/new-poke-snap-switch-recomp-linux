@@ -412,32 +412,58 @@ void set_preset(const std::string& v) {
   }
 }
 
-// The Device row (host/steamdeck.h, docs/steam-deck.md): "steamdeck" writes the whole Steam Deck table, "desktop" erases it again. The row shows
-// Steam Deck only while every value of the table is stored, so changing any one of them afterwards shows Desktop.
-std::string get_device() {
-  for (const snapdeck::Kv& kv : snapdeck::cfg()) if (g.cfg.get(kv.key, "") != kv.val) return "desktop";
-  const hle::Json* m = g.win.j.get("mode");
-  const hle::Json* w = g.win.j.get("width");
-  const hle::Json* h = g.win.j.get("height");
-  if (!m || m->type != hle::Json::Str || m->s != snapdeck::window_mode()) return "desktop";
-  if (!w || w->type != hle::Json::Num || (int)w->n != snapdeck::kWidth || !h || h->type != hle::Json::Num || (int)h->n != snapdeck::kHeight) return "desktop";
-  return "steamdeck";
-}
-void set_device(const std::string& v) {
-  if (v == "steamdeck") {
-    for (const snapdeck::Kv& kv : snapdeck::cfg()) g.cfg.set(kv.key, kv.val);
-    g.win.j.set("mode", hle::Json::string(snapdeck::window_mode()));
-    g.win.j.set("width", hle::Json::number(snapdeck::kWidth));
-    g.win.j.set("height", hle::Json::number(snapdeck::kHeight));
-    g.win.j.set("maximized", hle::Json::boolean_(false));
-  } else if (v == "desktop") {
-    for (const snapdeck::Kv& kv : snapdeck::cfg()) g.cfg.erase(kv.key);
-    g.win.j.set("mode", hle::Json::string("windowed"));
-  } else return;
-  g.cfg.save();
-  g.win.save();
-}
-
+// The Device row (host/steamdeck.h, docs/steam-deck.md): "steamdeck" writes the whole Steam Deck table, "desktop" erases it again. The row shows
+
+// Steam Deck only while every value of the table is stored, so changing any one of them afterwards shows Desktop.
+
+std::string get_device() {
+
+  for (const snapdeck::Kv& kv : snapdeck::cfg()) if (g.cfg.get(kv.key, "") != kv.val) return "desktop";
+
+  const hle::Json* m = g.win.j.get("mode");
+
+  const hle::Json* w = g.win.j.get("width");
+
+  const hle::Json* h = g.win.j.get("height");
+
+  if (!m || m->type != hle::Json::Str || m->s != snapdeck::window_mode()) return "desktop";
+
+  if (!w || w->type != hle::Json::Num || (int)w->n != snapdeck::kWidth || !h || h->type != hle::Json::Num || (int)h->n != snapdeck::kHeight) return "desktop";
+
+  return "steamdeck";
+
+}
+
+void set_device(const std::string& v) {
+
+  if (v == "steamdeck") {
+
+    for (const snapdeck::Kv& kv : snapdeck::cfg()) g.cfg.set(kv.key, kv.val);
+
+    g.win.j.set("mode", hle::Json::string(snapdeck::window_mode()));
+
+    g.win.j.set("width", hle::Json::number(snapdeck::kWidth));
+
+    g.win.j.set("height", hle::Json::number(snapdeck::kHeight));
+
+    g.win.j.set("maximized", hle::Json::boolean_(false));
+
+  } else if (v == "desktop") {
+
+    for (const snapdeck::Kv& kv : snapdeck::cfg()) g.cfg.erase(kv.key);
+
+    g.win.j.set("mode", hle::Json::string("windowed"));
+
+  } else return;
+
+  g.cfg.save();
+
+  g.win.save();
+
+}
+
+
+
 // ---- the display (for VRR and "fit to display") ----------------------------------------------------------------------
 BOOL CALLBACK mon_handle_cb(HMONITOR m, HDC, LPRECT, LPARAM lp) { ((std::vector<HMONITOR>*)lp)->push_back(m); return TRUE; }
 void read_display() {
@@ -907,7 +933,7 @@ void build_pages() {
                              "Keeps ground and walls sharp at shallow angles. 16x costs almost nothing on a PC graphics card."));
     p.items.push_back(choice("Lighting", "gfx_lighting", S_CFG, "default",
                              {{"default", "Original"}, {"enhanced", "Enhanced"}, {"maximum", "Maximum"}},
-                             "One switch for the whole lighting look. Enhanced adds soft shadows that sharpen where they touch the ground, shading in corners and clean contact shadows. Maximum adds a larger shadow map, four times the reach and finer shading. Photos and scoring are untouched."));
+                             "One switch for the whole lighting look. Enhanced adds soft shadows that sharpen where they touch the ground, shading in corners and clean contact shadows. Maximum adds a larger shadow map, four times the reach and finer shading. The shading is not drawn on the photo-select screens that score your photos, but the shadow changes are, so shadow pixels in a photo differ. Whether photo scores change has not been measured."));
     p.items.push_back(choice("Bounce light", "gfx_bounce", S_CFG, "default",
                              {{"default", "Off"}, {"1", "On"}},
                              "Colored light that bounces off nearby surfaces, such as green from grass onto a Pokemon. Display only; photos and scoring are untouched."));

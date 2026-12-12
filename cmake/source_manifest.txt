@@ -13,7 +13,6 @@ shared   runtime/fx/ocean_fft/ocean_gpu.cpp
 shared   runtime/hle/access.cpp
 shared   runtime/hle/btn_icons.cpp
 shared   runtime/hle/freecam.cpp
-shared   runtime/hle/fs.cpp
 shared   runtime/hle/fs_core.cpp
 shared   runtime/hle/hid.cpp
 shared   runtime/hle/hle_config.cpp
@@ -57,6 +56,9 @@ windows  host/album.cpp   # #include <bcrypt.h>, #include <wincodec.h>, #include
 windows  host/benchmark.cpp   # #include <d3d11.h>, #include <dxgi.h>, #include <shellapi.h> ...
 windows  host/boot.cpp   # #include <dbghelp.h>, #include <tlhelp32.h>, #include <windows.h> ...
 shared   host/hooks.cpp
+linux    host/linux/mods_cli_linux.cpp   # --mods command (pack order and conflicts) through runtime/mods/mods_core.cpp
+linux    host/linux/session_linux.cpp   # crash resume: session marker and the notice after a session that did not close
+linux    host/linux/backups_linux.cpp   # --backups command and the after-exit run for the profile backups to a sync folder
 linux    host/linux/boot_linux.cpp   # Linux runner executable entry point (stage 5B)
 linux    host/linux/crash_linux.cpp   # Linux POSIX signal handlers and async-signal-safe diagnostics (stage 5C)
 linux    host/linux/hooks_mods_stub.cpp   # explicit no-op stubs for unported host/mods/* called by host/hooks.cpp
@@ -111,10 +113,12 @@ windows  runtime/audio/audio_wasapi.cpp
 linux    runtime/audio/linux/audio_host_posix.cpp
 linux    runtime/audio/linux/audio_sdl3.cpp
 shared   runtime/hle/cheats.cpp
+windows  runtime/hle/fs.cpp   # #ifdef _WIN32 and #pragma comment(linker ...) (the session-end weak alias); built on Linux too, through SNAP_LINUX_HLE_CORE_SOURCES in CMakeLists.txt (the #else branch)
 windows  runtime/hle/input_backends.cpp   # #include <windows.h>, DWORD, FreeLibrary ...
 windows  runtime/hle/modhooks.cpp   # #include <windows.h>, _WIN32, __except ...
-windows  runtime/hle/save_backup.cpp   # #include <windows.h>, NOMINMAX, WIN32_LEAN_AND_MEAN ...
-windows  runtime/hle/save_port.cpp   # #include <windows.h>, CreateFileW, HANDLE ...
+windows  runtime/hle/save_backup.cpp   # #include <windows.h>, NOMINMAX, WIN32_LEAN_AND_MEAN ...; built on Linux too, through SNAP_LINUX_SAVE_SOURCES in CMakeLists.txt (POSIX branches)
+windows  runtime/hle/save_port.cpp   # #include <windows.h>, CreateFileW, HANDLE ...; built on Linux too, through SNAP_LINUX_SAVE_SOURCES in CMakeLists.txt (POSIX branches)
+windows  runtime/hle/sync_backup.cpp   # #include <windows.h>, CreateFileW, HANDLE ...; built on Linux too, through SNAP_LINUX_SAVE_SOURCES in CMakeLists.txt (POSIX branches)
 windows  runtime/mods/mods.cpp   # #include <windows.h>, CreateFileA, DWORD ...
 shared   runtime/nvn/nvn_aa.cpp
 shared   runtime/nvn/nvn_alpha.cpp

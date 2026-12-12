@@ -210,7 +210,7 @@ uint64_t rd64(const uint8_t* p) { return (uint64_t)rd32(p) | ((uint64_t)rd32(p +
 
 }  // namespace
 
-bool list(const fs::path& zp, std::vector<Entry>& out, std::string* err) {
+bool list(const fs::path& zp, std::vector<Entry>& out, std::string* err, uint64_t max_total) {
   std::ifstream f(zp, std::ios::binary);
   if (!f) { *err = "The zip file could not be opened: " + S(zp); return false; }
   f.seekg(0, std::ios::end);
@@ -248,9 +248,9 @@ bool list(const fs::path& zp, std::vector<Entry>& out, std::string* err) {
     uint64_t cs = rd32(&cd[p + 20]), us = rd32(&cd[p + 24]), lho = rd32(&cd[p + 42]);
     size_t nl = rd16(&cd[p + 28]), el = rd16(&cd[p + 30]), cl = rd16(&cd[p + 32]);
     if (p + 46 + nl + el + cl > cd.size()) { *err = "That zip file is damaged (entry overruns the directory)."; return false; }
-    std::string name((const char*)&cd[p + 46], nl);
+    std::string name((const char*)(cd.data() + p + 46), nl);
     for (char& c : name) if (c == '\\') c = '/';
-    const uint8_t* ex = &cd[p + 46 + nl];
+    const uint8_t* ex = cd.data() + p + 46 + nl;   // not &cd[...]: with no extra field in the last entry this is one past the end, and operator[] aborts under _GLIBCXX_ASSERTIONS (hardened distro builds)
     for (size_t q = 0; q + 4 <= el;) {
       uint16_t id = rd16(ex + q), sz = rd16(ex + q + 2);
       if (q + 4 + sz > el) break;
@@ -267,7 +267,7 @@ bool list(const fs::path& zp, std::vector<Entry>& out, std::string* err) {
     if (flags & 1) { *err = "That zip file is password protected."; return false; }
     if (++files > kMaxFiles) { *err = "That zip file has too many files (more than " + std::to_string(kMaxFiles) + ")."; return false; }
     total_us += us;
-    if (us > (4ull << 30) || total_us > (4ull << 30)) { *err = "That zip file expands to more than 4 GB, so it was refused."; return false; }
+    if (us > max_total || total_us > max_total) { *err = "That zip file expands to more than 4 GB, so it was refused."; return false; }
     Entry se;
     se.rel = name; se.size = us; se.csize = cs; se.lho = lho; se.method = method; se.crc = crc;
     out.push_back(se);

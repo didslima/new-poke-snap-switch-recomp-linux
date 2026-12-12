@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: MIT
 // Linux XDG photo directory and self-contained lossless PNG writer for host/mods/photoexport.cpp.
 #include "../mods/photoexport_host.h"
+#include "../../runtime/nvn/hdrphoto_core.h"
 
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <strings.h>
 #include <ctime>
+#include <new>
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -46,6 +50,102 @@ void push_chunk(std::vector<uint8_t> &out, const char type[4], const uint8_t *da
     if (len && data) out.insert(out.end(), data, data + len);
     const uint32_t crc = png_crc32(out.data() + type_off, 4 + len);
     push_be32(out, crc);
+}
+
+
+// ---- HDR photo copies (SNAP_HDR_PHOTOS=1; docs/hdr-photos.md) -------------------------------------------------------------------------------------
+// Strong definition: runtime/nvn/linux/nvn_hdr_posix.cpp. This weak default says "no HDR output", so a binary without the renderer writes nothing extra.
+extern "C" __attribute__((weak)) int snap_hdr_photo_state(float*, float*, float*) { return 0; }
+
+bool hdr_wanted() {
+    const char *e = std::getenv("SNAP_HDR_PHOTOS");   // read each time: the env is what settings.cfg exports at start; tests flip it
+    return e && (e[0] == '1' || !strcasecmp(e, "on") || !strcasecmp(e, "true") || !strcasecmp(e, "yes"));
+}
+
+// zlib stream of stored (uncompressed) DEFLATE blocks, the same framing write_png uses for the SDR file.
+std::vector<uint8_t> zlib_stored(const std::vector<uint8_t> &raw) {
+    uint32_t s1 = 1, s2 = 0;
+    for (uint8_t b : raw) { s1 = (s1 + b) % 65521u; s2 = (s2 + s1) % 65521u; }
+    std::vector<uint8_t> z;
+    z.reserve(raw.size() + (raw.size() / 65535 + 1) * 5 + 6);
+    z.push_back(0x78);
+    z.push_back(0x01);
+    size_t off = 0;
+    do {
+        const size_t n = std::min<size_t>(65535u, raw.size() - off);
+        const bool last = off + n == raw.size();
+        z.push_back(last ? 1 : 0);
+        z.push_back(static_cast<uint8_t>(n & 0xFF)); z.push_back(static_cast<uint8_t>(n >> 8));
+        z.push_back(static_cast<uint8_t>(~n & 0xFF)); z.push_back(static_cast<uint8_t>((~n >> 8) & 0xFF));
+        z.insert(z.end(), raw.begin() + off, raw.begin() + off + n);
+        off += n;
+    } while (off < raw.size());
+    push_be32(z, (s2 << 16) | s1);
+    return z;
+}
+
+bool write_file_atomic(const std::string &path, const std::vector<uint8_t> &bytes) {
+    const std::string tmp = path + ".tmp";
+    std::FILE *fp = std::fopen(tmp.c_str(), "wb");
+    if (!fp) return false;
+    const size_t wr = std::fwrite(bytes.data(), 1, bytes.size(), fp);
+    const int fl = std::fflush(fp);
+    const int cl = std::fclose(fp);
+    std::error_code ec;
+    if (wr != bytes.size() || fl != 0 || cl != 0) { fs::remove(tmp, ec); return false; }
+    fs::rename(tmp, path, ec);
+    if (ec) { fs::remove(tmp, ec); return false; }
+    return true;
+}
+
+// <stem>.hdr.png for <stem>.png. Extra file only: any failure is logged and the SDR photo is unaffected.
+void write_hdr_copy(const std::string &sdr_path, int w, int h, const uint8_t *bgra) {
+    static int last_state = -1;   // log the "wanted but HDR output is off" reason once per change, like upstream
+    if (!hdr_wanted()) return;
+    float paper = 200.f, peak = 1000.f, expand = 0.3f;
+    const int active = snap_hdr_photo_state(&paper, &peak, &expand);
+    if (last_state != active) {
+        last_state = active;
+        if (active) std::fprintf(stderr, "[hdrphoto] HDR photo copies on: <name>.hdr.png (PQ, BT.2020, reconstructed highlights, peak %.0f nits)\n", peak);
+        else std::fprintf(stderr, "[hdrphoto] HDR photo copies are on but HDR output is off (set SNAP_HDR=hdr10 or scrgb and use an HDR display): nothing is written\n");
+    }
+    if (!active) return;
+    const size_t dot = sdr_path.find_last_of('.'), sl = sdr_path.find_last_of('/');
+    const std::string stem = (dot != std::string::npos && (sl == std::string::npos || dot > sl)) ? sdr_path.substr(0, dot) : sdr_path;
+    const std::string path = stem + ".hdr.png";
+    try {
+        snap_hdrphoto::Params pr;
+        pr.paper = paper; pr.peak = peak; pr.expand = expand;
+        std::vector<uint16_t> rgb;
+        snap_hdrphoto::Stats st;
+        snap_hdrphoto::convert(bgra, static_cast<uint32_t>(w), static_cast<uint32_t>(h), true, pr, rgb, st);
+        const size_t row = static_cast<size_t>(w) * 6;
+        std::vector<uint8_t> raw(static_cast<size_t>(h) * (row + 1));
+        for (int y = 0; y < h; y++) {
+            uint8_t *d = raw.data() + static_cast<size_t>(y) * (row + 1);
+            *d++ = 0;   // filter None
+            const uint16_t *s = rgb.data() + static_cast<size_t>(y) * w * 3;
+            for (int i = 0; i < w * 3; i++) { *d++ = static_cast<uint8_t>(s[i] >> 8); *d++ = static_cast<uint8_t>(s[i] & 0xFF); }
+        }
+        const std::vector<uint8_t> idat = zlib_stored(raw);
+        std::vector<uint8_t> png;
+        static const uint8_t kSig[8] = {137, 80, 78, 71, 13, 10, 26, 10};
+        png.insert(png.end(), kSig, kSig + 8);
+        uint8_t ihdr[13] = {};
+        for (int i = 0; i < 4; i++) { ihdr[i] = static_cast<uint8_t>(static_cast<uint32_t>(w) >> (24 - 8 * i)); ihdr[4 + i] = static_cast<uint8_t>(static_cast<uint32_t>(h) >> (24 - 8 * i)); }
+        ihdr[8] = 16;   // bit depth
+        ihdr[9] = 2;    // colour type: RGB
+        push_chunk(png, "IHDR", ihdr, sizeof ihdr);
+        push_chunk(png, "IDAT", idat.data(), idat.size());
+        push_chunk(png, "IEND", nullptr, 0);
+        if (!snap_hdrphoto::add_hdr_chunks(png, pr, st) || !write_file_atomic(path, png)) {
+            std::fprintf(stderr, "[hdrphoto] FAILED to write %s\n", path.c_str());
+            return;
+        }
+        std::fprintf(stderr, "[hdrphoto] wrote %s (%dx%d, %zu bytes, max %.0f nits, avg-max %.0f nits)\n", path.c_str(), w, h, png.size(), st.maxCll, st.maxFall);
+    } catch (const std::bad_alloc &) {
+        std::fprintf(stderr, "[hdrphoto] out of memory making %s; HDR copy skipped\n", path.c_str());
+    }
 }
 
 }  // namespace
@@ -171,6 +271,7 @@ bool write_png(const std::string &path, int w, int h, const uint8_t *bgra, size_
         fs::remove(tmp, ec);
         return false;
     }
+    write_hdr_copy(path, w, h, bgra);   // SNAP_HDR_PHOTOS with HDR output on: an extra <name>.hdr.png from the same pixels
     return true;
 }
 

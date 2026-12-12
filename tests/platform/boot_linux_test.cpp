@@ -110,10 +110,29 @@ int main() {
         CHECK(!o.cli_env.empty());
 
         // Windows-only launcher actions must fail cleanly on Linux.
-        for (const char *wact : {"--restore-backup", "--upscalers", "--hdtex", "--check-install", "--report"}) {
+        for (const char *wact : {"--upscalers", "--hdtex", "--check-install", "--report"}) {
             err.clear();
             CHECK(run_parse({"snap_boot_linux", wact}, o, err) == snap_linux::ParseStatus::Error);
             CHECK(err.find("unsupported Windows launcher option") != std::string::npos);
+        }
+
+        // The launcher actions that have a Linux implementation (no window, no game): the command and its arguments are handed over as they came.
+        for (const char *act : {"--restore-backup", "--backups", "--mods"}) {
+            snap_linux::BootOpts a;
+            err.clear();
+            CHECK(run_parse({"snap_boot_linux", "--data-dir", "/tmp/d", act, "latest", "--x"}, a, err) == snap_linux::ParseStatus::Ok);
+            CHECK(a.cmd == std::string(act).substr(2));
+            CHECK(a.backups_args.size() == 2 && a.backups_args[0] == "latest" && a.backups_args[1] == "--x");
+            CHECK(a.data_dir == "/tmp/d");
+        }
+        {   // --backup* flags before --backups become environment for that run
+            snap_linux::BootOpts a;
+            err.clear();
+            CHECK(run_parse({"snap_boot_linux", "--backup", "on", "--backup-folder", "/x", "--backups", "now"}, a, err) == snap_linux::ParseStatus::Ok);
+            CHECK(a.cmd == "backups" && a.backups_args.size() == 1 && a.backups_args[0] == "now");
+            bool on = false, folder = false;
+            for (const auto &kv : a.cli_env) { on |= kv.first == "SNAP_SYNC_BACKUP" && kv.second == "1"; folder |= kv.first == "SNAP_SYNC_BACKUP_FOLDER" && kv.second == "/x"; }
+            CHECK(on && folder);
         }
 
         // Steam Deck preset: applies 1280x800 borderless + handheld cfg keys, and later explicit overrides win.
