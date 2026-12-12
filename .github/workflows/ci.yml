@@ -25,8 +25,8 @@ env:
 
 jobs:
   linux:
-    name: Linux build and tests (Ubuntu 22.04, clang)
-    runs-on: ubuntu-22.04
+    name: Linux build and tests (Ubuntu 24.04, clang)
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
@@ -37,9 +37,9 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update -qq
-          # clang/ninja/cmake: the build. libvulkan-dev: the Vulkan loader the CMake find step wants (the headers come from the pinned build below).
+          # clang-20/ninja/cmake: the build (clang 18, the Ubuntu 24.04 default, fails tls_host_fibers_*; see docs/ci.md). libvulkan-dev: the Vulkan loader the CMake find step wants (the headers come from the pinned build below).
           # openssl/curl: the updater tests. python3-yaml/python3-jsonschema: the release-workflow and RecompLauncher manifest tests (required, not optional).
-          sudo apt-get install -y -qq --no-install-recommends clang cmake ninja-build ccache libvulkan-dev openssl curl python3-yaml python3-jsonschema git
+          sudo apt-get install -y -qq --no-install-recommends clang-20 cmake ninja-build ccache libvulkan-dev openssl curl python3-yaml python3-jsonschema git
 
       - name: Cache pinned dependencies (SDL3, Vulkan headers)
         id: deps-cache
@@ -72,7 +72,7 @@ jobs:
         run: |
           set -euo pipefail
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_C_COMPILER=clang-20 -DCMAKE_CXX_COMPILER=clang++-20 \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/deps/sdl3" \
             -DVulkan_INCLUDE_DIR="$RUNNER_TEMP/deps/vulkan-headers/include" \
@@ -110,7 +110,7 @@ jobs:
 
   scripts:
     name: Scripts and packaging inputs
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Stage 6C-B1: isolated unit tests for portable HID/Input core (hid.cpp + input_core.cpp).
 // Uses a synthetic Backend and synthetic Cpu structs; never initializes SDL3 or executes guest code.
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>

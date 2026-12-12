@@ -4,7 +4,7 @@ Linux x86_64 only. This project does not target Windows and nothing here builds 
 
 `.github/workflows/ci.yml` runs on pull requests, on pushes to `main`, `release/**` and `integration/**`, and by hand. It has read-only access and no secrets. Two jobs:
 
-**linux** (Ubuntu 22.04, clang): installs the packages, builds SDL3 and the Vulkan headers from sources pinned by commit (`scripts/ci-build-deps.sh`, cached), makes the generated files a fresh checkout lacks, fetches the pinned RecompLauncher schema (hash-checked), configures, builds, and runs the whole ctest suite through `scripts/ci_ctest.py`.
+**linux** (Ubuntu 24.04, clang 20): installs the packages, builds SDL3 and the Vulkan headers from sources pinned by commit (`scripts/ci-build-deps.sh`, cached), makes the generated files a fresh checkout lacks, fetches the pinned RecompLauncher schema (hash-checked), configures, builds, and runs the whole ctest suite through `scripts/ci_ctest.py`.
 
 **scripts**: shell syntax, Python compile, and `SNAP_VERIFY_PIN_ONLY=1 scripts/build-shader-harness.sh`, which fetches the pinned Ryubing/Ryujinx translator commit and checks the git object ids the ShaderHarness build relies on. It needs the network and the third-party host `git.ryujinx.app`; if that host is down the job fails visibly, it is not skipped.
 
@@ -26,6 +26,10 @@ The test step sets `REQUIRE_RECOMPLAUNCHER_SCHEMA=1` (the pinned schema must be 
 | `launcher_config_linux` | `data_dir` check at line 148; depends on the user's data folder | baseline |
 | `source_classification` | `runtime/audio/audio_null.cpp` (`_WIN32`) and `runtime/hle/input_core.cpp` (`#pragma comment`) are classed shared but use Windows-only constructs | baseline |
 | `hle_core_linux` | CI only: needs the real `generated/unimplemented.cpp` (more than 50 stubs) | CI placeholder |
+
+## Compiler version matters (clang 18 fails tls_host_fibers_*)
+
+`tls_host_fibers_plain` and `_ssp` check that a fiber hopping between host threads sees the right thread-local state. They pass with clang 20 (Ubuntu 24.04 package `clang-20`) and with Fedora's clang 21, and **fail deterministically with clang 18**, the Ubuntu 24.04 default (the "right after a resume g_tls_cpu still names the resumer's Cpu" count is 199 of 599). CI therefore pins clang-20. The cause was not investigated; it looks like a compiler that reuses a thread-local address across the fiber switch. Release AppImages should be built with a compiler that passes these tests (see [release-process.md](release-process.md)). Ubuntu 22.04 (clang 14) cannot build the test suite at all (no `__builtin_elementwise_*`).
 
 ## The audio_sdl3_linux race (fixed)
 

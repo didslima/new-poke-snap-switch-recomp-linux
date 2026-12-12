@@ -31,7 +31,7 @@ def main():
     ap.add_argument('-j', type=int, default=4)
     a = ap.parse_args()
     known = read_known(a.known)
-    junit = Path(a.build) / 'ctest-junit.xml'
+    junit = (Path(a.build) / 'ctest-junit.xml').resolve()   # ctest writes a relative --output-junit path inside the build folder, so pass an absolute one
     r = subprocess.run(['ctest', '--test-dir', a.build, '-j', str(a.j), '--output-on-failure', '--output-junit', str(junit)])
     if not junit.exists():
         print('::error::ctest produced no JUnit report')

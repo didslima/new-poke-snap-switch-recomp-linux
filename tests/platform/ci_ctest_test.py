@@ -18,7 +18,8 @@ class Judge(unittest.TestCase):
         (d / 'CMakeLists.txt').write_text('cmake_minimum_required(VERSION 3.16)\nproject(t NONE)\nenable_testing()\n' + ''.join(
             f'add_test(NAME {n} COMMAND {sys.executable} -c "import sys; sys.exit({rc})")\n' for n, rc in tests.items()))
         b = d / 'b'
-        subprocess.run(['cmake', '-S', str(d), '-B', str(b)], check=True, capture_output=True)
+        gen = ['-G', 'Ninja'] if shutil.which('ninja') else []
+        subprocess.run(['cmake', '-S', str(d), '-B', str(b)] + gen, check=True, capture_output=True)
         return d, b
 
     def judge(self, tests, known, min_tests=1):

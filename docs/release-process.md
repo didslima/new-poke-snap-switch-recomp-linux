@@ -16,7 +16,7 @@ In a clean worktree of the exact commit (the commit the workflow will run on), w
 
 1. `generated/` and the AOT libraries `build/linux-aot-abi3/{main,sdk}/lib/lib*.a` built from your own game dump (see [linux-port.md](linux-port.md)).
 2. Build the ShaderHarness: `./scripts/build-shader-harness.sh` (needs the .NET 10 SDK; it checks the pinned translator source).
-3. Configure and build in an Ubuntu 22.04 environment so the binary needs only glibc 2.34:
+3. Configure and build in an Ubuntu 22.04 environment so the binary needs only glibc 2.34. **Compiler:** CI pins clang 20 because `tls_host_fibers_*` fail with clang 18 ([ci.md](ci.md)); Ubuntu 22.04's clang 14 is older still and its test suite does not compile. Before releasing, build and run those two tests with the compiler you release with (`ctest -R tls_host_fibers`), or release with clang 20 or newer:
 
 ```
 cmake -S . -B build/release -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \

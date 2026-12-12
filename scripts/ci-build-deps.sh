@@ -32,15 +32,15 @@ trap 'rm -rf "${SRC}"' EXIT
 
 echo "== Vulkan headers ${VKH_COMMIT}"
 fetch_pinned "${VKH_URL}" "${VKH_COMMIT}" "${SRC}/vkh"
-cmake -S "${SRC}/vkh" -B "${SRC}/vkh-build" -DCMAKE_INSTALL_PREFIX="${PREFIX}/vulkan-headers" > /dev/null
-cmake --install "${SRC}/vkh-build" > /dev/null
+cmake -S "${SRC}/vkh" -B "${SRC}/build/vkh" -G Ninja -DCMAKE_INSTALL_PREFIX="${PREFIX}/vulkan-headers" > /dev/null
+cmake --install "${SRC}/build/vkh" > /dev/null
 grep -q "VK_HEADER_VERSION 341" "${PREFIX}/vulkan-headers/include/vulkan/vulkan_core.h"
 
 echo "== SDL3 ${SDL_COMMIT}"
 fetch_pinned "${SDL_URL}" "${SDL_COMMIT}" "${SRC}/sdl"
-cmake -S "${SRC}/sdl" -B "${SRC}/sdl-build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="${PREFIX}/sdl3" \
-  -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF -DSDL_INSTALL_TESTS=OFF -DSDL_UNIX_CONSOLE_BUILD=ON > /dev/null
-cmake --build "${SRC}/sdl-build" > /dev/null
-cmake --install "${SRC}/sdl-build" > /dev/null
+cmake -S "${SRC}/sdl" -B "${SRC}/build/sdl" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="${PREFIX}/sdl3" \
+  -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF -DSDL_INSTALL_TESTS=OFF -DSDL_UNIX_CONSOLE_BUILD=ON -DSDL_X11=OFF -DSDL_WAYLAND=OFF -DSDL_KMSDRM=OFF > /dev/null
+cmake --build "${SRC}/build/sdl" > /dev/null
+cmake --install "${SRC}/build/sdl" > /dev/null
 ls "${PREFIX}/sdl3"/lib*/libSDL3.so* > /dev/null
 echo "dependencies installed in ${PREFIX}"
