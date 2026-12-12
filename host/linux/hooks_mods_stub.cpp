@@ -16,6 +16,8 @@
 #include <mutex>
 #include <string>
 #include <strings.h>
+#include <sys/uio.h>
+#include <unistd.h>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -30,7 +32,7 @@ extern "C" __attribute__((weak)) uint64_t snap_present_count(void) { return 0; }
 
 namespace hle::input {
 __attribute__((weak)) bool route_on() { return false; }
-__attribute__((weak)) void route_rail(uint64_t, float) {}
+__attribute__((weak)) void route_rail(uint64_t, float, float) {}
 __attribute__((weak)) void route_ui(uint64_t, const char *, const char *, int, const char *, uint64_t) {}
 }  // namespace hle::input
 
@@ -436,10 +438,23 @@ void rt_gm_font_atlas_dims(Cpu *) {}
 void rt_gm_font_glyph1(Cpu *) {}
 void rt_gm_font_glyph2(Cpu *) {}
 void rt_gm_font_fix(Cpu *) {}
+// Rail object R (x19): curve pointer at R+0x30, curve length (float) at curve+0x3c, progress at R+0x70 (AGENTS.md, NEO-ONE note). Reads guest
+// memory through process_vm_readv so a stale pointer gives -1 (unknown) instead of a fault. Anything not finite and > 0 is "unknown".
+float rail_curve_len(uint64_t rail) {
+    auto rd = [](uint64_t addr, void *out, size_t n) {
+        if (!ptr_plausible(addr)) return false;
+        iovec l{out, n}, r{reinterpret_cast<void *>(static_cast<uintptr_t>(addr)), n};
+        return process_vm_readv(getpid(), &l, 1, &r, 1, 0) == static_cast<ssize_t>(n);
+    };
+    uint64_t curve = 0;
+    float len = -1.0f;
+    if (!rd(rail + 0x30, &curve, sizeof curve) || !rd(curve + 0x3c, &len, sizeof len)) return -1.0f;
+    return std::isfinite(len) && len > 0.0f ? len : -1.0f;
+}
 void rt_gm_neo_speed(Cpu *c) {
     on_ride_tick();
     if (c && hle::input::route_on() && ptr_plausible(c->x[19] + 0x70)) {
-        hle::input::route_rail(c->x[19], *reinterpret_cast<const float *>(c->x[19] + 0x70));
+        hle::input::route_rail(c->x[19], *reinterpret_cast<const float *>(c->x[19] + 0x70), rail_curve_len(c->x[19]));
     }
 }
 void rt_gm_film_c(Cpu *) {}
