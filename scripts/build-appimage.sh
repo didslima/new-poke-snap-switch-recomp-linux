@@ -132,15 +132,10 @@ X-AppImage-Version=${VERSION}
 EOF
 cp -a "${APP_DIR}/new-pokemon-snap-recomp.desktop" "${APP_DIR}/usr/share/applications/new-pokemon-snap-recomp.desktop"
 
-cat > "${APP_DIR}/AppRun" <<'EOF'
-#!/usr/bin/env bash
-set -euo pipefail
-HERE="$(cd "$(dirname "$0")" && pwd)"
-export LD_LIBRARY_PATH="${HERE}/usr/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
-export NVN_CACHE_DIR="${NVN_CACHE_DIR:-${XDG_CACHE_HOME:-${HOME}/.cache}/SnapRecomp/nvn_cache}"
-export SNAP_CUTSCENE_ULTRAWIDE="${SNAP_CUTSCENE_ULTRAWIDE:-1}"
-exec "${HERE}/usr/bin/snap_boot_linux" "$@"
-EOF
+# AppRun is a file of its own (scripts/AppRun) so its RecompLauncher handling can be tested.
+cp "${ROOT_DIR}/scripts/AppRun" "${APP_DIR}/AppRun"
+# RecompLauncher reads recomplauncher.json from the AppDir root of the AppImage (docs/recomplauncher.md).
+cp "${ROOT_DIR}/recomplauncher.json" "${APP_DIR}/recomplauncher.json"
 chmod 755 "${APP_DIR}/AppRun"
 
 rm -f "${OUT_FILE}" "${OUT_FILE}.sha256"

@@ -1,0 +1,70 @@
+{
+  "$schema": "https://raw.githubusercontent.com/elripalda/RecompLauncher/7d8bc7a59d472402ada20e2fff2fbbf806e10797/docs/recomplauncher.schema.json",
+  "format": 1,
+  "name": "New Pokémon Snap Recomp (Linux)",
+  "repo": "didslima/new-poke-snap-switch-recomp-linux",
+  "inputs": [
+    {
+      "id": "romfs",
+      "label": "The extracted RomFS folder of your New Pokémon Snap 2.0.1 copy.",
+      "formats": [{ "type": "folder" }]
+    },
+    {
+      "id": "main_elf",
+      "label": "main.elf: the game's main module converted to an ELF (scripts/nso2elf.py).",
+      "formats": [{ "type": "file", "extensions": ["elf"] }]
+    },
+    {
+      "id": "sdk_elf",
+      "label": "sdk.elf: the game's sdk module converted to an ELF (scripts/nso2elf.py).",
+      "formats": [{ "type": "file", "extensions": ["elf"] }]
+    },
+    {
+      "id": "main_lib",
+      "label": "libsnap_main.a: the native library built from main.elf (recomp/snap_build_linux.py).",
+      "formats": [{ "type": "file", "extensions": ["a"] }]
+    },
+    {
+      "id": "sdk_lib",
+      "label": "libsnap_sdk.a: the native library built from sdk.elf (recomp/snap_build_linux.py).",
+      "formats": [{ "type": "file", "extensions": ["a"] }]
+    }
+  ],
+  "prepare": {
+    "program": ["AppRun"],
+    "args": [
+      "prepare-inputs",
+      "--main", "{input:main_elf}",
+      "--sdk", "{input:sdk_elf}",
+      "--main-lib", "{input:main_lib}",
+      "--sdk-lib", "{input:sdk_lib}",
+      "--romfs", "{input:romfs}",
+      "--stage-dir", "{data}/game-inputs"
+    ],
+    "label": "Checking the game files and staging them",
+    "done": ["{data}/game-inputs/stage.json"]
+  },
+  "start": {
+    "program": ["AppRun"],
+    "args": [
+      "--play",
+      "--allow-guest-exec",
+      "--main", "{data}/game-inputs/main.elf",
+      "--sdk", "{data}/game-inputs/sdk.elf",
+      "--main-lib", "{data}/game-inputs/libsnap_main.a",
+      "--sdk-lib", "{data}/game-inputs/libsnap_sdk.a",
+      "--romfs", "{data}/game-inputs/romfs"
+    ]
+  },
+  "saves": ["{data}/xdg-data/SnapRecomp/profiles"],
+  "folders": {
+    "game": [{ "path": "{data}" }],
+    "photos": [{ "path": "{data}/xdg-data/SnapRecomp/photos" }]
+  },
+  "system": {
+    "linux": {
+      "glibc": "2.34",
+      "graphics": { "vulkan": "1.3" }
+    }
+  }
+}

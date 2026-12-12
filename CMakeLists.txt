@@ -568,6 +568,9 @@ if(UNIX AND NOT APPLE)
   add_test(NAME prepare_inputs_linux
     COMMAND ${CMAKE_COMMAND} -E env SNAP_BOOT_LINUX_BIN=$<TARGET_FILE:snap_boot_linux>
             ${Python3_EXECUTABLE} -I ${PROJECT_SOURCE_DIR}/tests/platform/prepare_inputs_linux_test.py)
+  add_test(NAME recomplauncher_linux
+    COMMAND ${CMAKE_COMMAND} -E env SNAP_BOOT_LINUX_BIN=$<TARGET_FILE:snap_boot_linux>
+            ${Python3_EXECUTABLE} -I ${PROJECT_SOURCE_DIR}/tests/platform/recomplauncher_linux_test.py)
   add_executable(snap_sha256_test tests/platform/sha256_test.cpp runtime/util/sha256.cpp)
   target_compile_features(snap_sha256_test PRIVATE cxx_std_20)
   add_test(NAME sha256 COMMAND snap_sha256_test)
