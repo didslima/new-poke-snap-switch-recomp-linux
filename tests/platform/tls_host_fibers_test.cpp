@@ -94,7 +94,14 @@ static thread_local uint64_t t_counter = 0;
 // as a cached thread_local address, found here in the test itself. Asked through a function the compiler cannot see through, it is always fresh.
 __attribute__((noinline)) static uint64_t self_id() { __asm__ volatile("" ::: "memory"); return (uint64_t)pthread_self(); }
 __attribute__((noinline)) static uint64_t tl_get() { __asm__ volatile("" ::: "memory"); return t_val; }
-__attribute__((noinline)) static volatile uint64_t *tl_addr() { __asm__ volatile("" ::: "memory"); return &t_val; }
+// The address the test keeps across a fiber hop must really be an address taken on the old thread. A compiler that sees `return &t_val` may
+// recompute it where it is used (clang 14 does), which silently turns the stale address into a fresh one and the demonstration into a no-op. The empty asm
+// makes the returned pointer a value the compiler knows nothing about.
+__attribute__((noinline)) static volatile uint64_t *tl_addr() { volatile uint64_t *p = &t_val; __asm__ volatile("" : "+r"(p) :: "memory"); return p; }
+// loader::g_tls_cpu read as a function call: a read written inline in fiber_main lets the compiler compute &g_tls_cpu once for the whole function (clang 18
+// does, before the loop) and reuse it after the fiber has moved to another host thread, so the test would read the previous thread's variable instead
+// of the one this thread has. What is checked below is the program's behavior, so every read has to be a fresh one.
+__attribute__((noinline)) static Cpu *tls_cpu_now() { __asm__ volatile("" ::: "memory"); return loader::g_tls_cpu; }
 __attribute__((noinline)) static void tl_bump() { __asm__ volatile("" ::: "memory"); t_counter++; }
 __attribute__((noinline)) static uint64_t tl_counter() { __asm__ volatile("" ::: "memory"); return t_counter; }
 
@@ -126,10 +133,10 @@ static void fiber_main(Cpu *c) {
         MISMATCH(c != (Cpu *)(uintptr_t)e.thread_cpu);
         MISMATCH(osk::gld<uint64_t>(c->tpidr + 0x20) == e.word);
         // loader::g_tls_cpu: host-thread state. The call that switched to this fiber was made on the resuming thread with its own Cpu
-        const bool stale = loader::g_tls_cpu == (Cpu *)(uintptr_t)e.thread_cpu;
+        const bool stale = tls_cpu_now() == (Cpu *)(uintptr_t)e.thread_cpu;
         g_tlscpu_stale_ok += stale;
         callt(c, g_thunk_curt);                                   // the fiber's own host call
-        g_tlscpu_after_call_ok += loader::g_tls_cpu == c;
+        g_tlscpu_after_call_ok += tls_cpu_now() == c;
         // a thread_local address taken now and one asked for again after the next resume
         volatile uint64_t *cached = tl_addr();
         tl_bump();
