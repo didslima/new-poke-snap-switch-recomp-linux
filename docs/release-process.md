@@ -1,0 +1,52 @@
+# Making a release (maintainer)
+
+Linux x86_64 only. The complete AppImage is **built on your machine** from your own game files; GitHub only checks, checksums, signs and publishes it ([release-signing-setup.md](release-signing-setup.md) for the one-time key and environment setup, [updates.md](updates.md) for what users' updaters verify).
+
+Versions: `v1.5.0-linux.1-rc.1`, `-rc.2`, then `v1.5.0-linux.1`. A release candidate is a GitHub prerelease; a stable release is not.
+
+## 1. Before building
+
+- The branch to release (`release/…`) is reviewed and merged; CI is green on it ([ci.md](ci.md)); the known-failure list is unchanged or explained.
+- `runtime/updater/release_keys.h` holds the production public key(s) (otherwise users' updaters cannot verify the release).
+- Pick the version string, for example `VER=1.5.0-linux.1-rc.1`. `scripts/build-appimage.sh` refuses anything that is not a release version unless `SNAP_DEV_BUILD=1`, which is for test builds only.
+
+## 2. Build the AppImage locally
+
+In a clean worktree of the exact commit (the commit the workflow will run on), with the game-derived inputs copied in:
+
+1. `generated/` and the AOT libraries `build/linux-aot-abi3/{main,sdk}/lib/lib*.a` built from your own game dump (see [linux-port.md](linux-port.md)).
+2. Build the ShaderHarness: `./scripts/build-shader-harness.sh` (needs the .NET 10 SDK; it checks the pinned translator source).
+3. Configure and build in an Ubuntu 22.04 environment so the binary needs only glibc 2.34:
+
+```
+cmake -S . -B build/release -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+  -DSNAP_RELEASE_BUILD=ON -DCMAKE_EXE_LINKER_FLAGS=-no-pie -DSNAP_VERSION=1.5.0 -DSNAP_LINUX_PORT_VERSION=$VER \
+  -DCMAKE_PREFIX_PATH=<sdl3 prefix>
+cmake --build build/release --target snap_boot_linux
+SNAP_LINUX_PORT_VERSION=$VER SNAP_BUILD_DIR=$PWD/build/release SNAP_SDL3_PATH=<libSDL3.so.0> SNAP_DIST_DIR=$PWD/dist bash scripts/build-appimage.sh
+```
+
+4. Check what you built: `sha256sum dist/New-Pokemon-Snap-Linux-v$VER-x86_64.AppImage`; confirm the file name is exactly that; confirm it contains `recomplauncher.json` and `AppRun` (`--appimage-extract`); confirm no diagnostic strings or game files are inside.
+
+## 3. Validate by hand (CI cannot)
+
+On a machine with the isolated test environment (never your primary save):
+
+- starts, main menu, a full ride; the mouse look (also while the NEO-ONE is blocked, and after the course ends); photos and the Photodex;
+- `update-status` shows the right version and `managed: no`; with `SNAP_UPDATE_DISABLE=1` or `RECOMPLAUNCHER_DATA` set the update commands refuse;
+- the AppImage under RecompLauncher: setup with the five inputs, play, close, saves under the launcher's data folder only;
+- save compatibility with the previous release (import/export).
+
+Record what you ran and on which GPU/driver in the release notes. Anything not run is listed as untested.
+
+## 4. Draft release and workflow
+
+1. Create a **draft** release that points at the release commit and holds only the AppImage:
+   `gh release create v$VER --draft --prerelease --target $(git rev-parse HEAD) --title "…" --notes-file notes.md dist/New-Pokemon-Snap-Linux-v$VER-x86_64.AppImage`
+   (omit `--prerelease` only for a stable release; the workflow checks the flag against the tag).
+2. Actions → **Release** → Run workflow on the release branch with `tag=v$VER`, `dry_run` **on**. The `collect` job prints `SHA256SUMS`; compare it with your own `sha256sum` **before** approving signing.
+3. Approve the `release-signing` environment. The `sign` job signs, then verifies with the app's own verifier. Read its log.
+4. Run it again with `dry_run` **off**. A release candidate publishes after the signing approval; a **stable** release also waits for the separate `release-publish-stable` approval. `make_latest` stays off unless you choose it for a stable release; a release candidate can never be Latest.
+5. Afterwards, from an older install, `update-check --update-channel testing` should offer it (a stable release is offered on the default channel).
+
+If anything looks wrong at any step, delete the draft; nothing is public until the publish job runs.
