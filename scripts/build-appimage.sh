@@ -4,7 +4,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="${SNAP_LINUX_PORT_VERSION:-${SNAP_VERSION:-1.3.0-linux.1-rc1}}"
+VERSION="${SNAP_LINUX_PORT_VERSION:-${SNAP_VERSION:-1.5.0-linux.1}}"
 BUILD_DIR="${SNAP_BUILD_DIR:-${ROOT_DIR}/build/cmake-partb}"
 OUT_DIR="${SNAP_DIST_DIR:-${ROOT_DIR}/dist}"
 # A release AppImage must carry a version the updater understands (vX.Y.Z-linux.N or -rc.M) and the workflow expects in its file name

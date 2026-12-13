@@ -167,7 +167,7 @@ Only continue when every step behaved as described. If something differs, stop a
 
 Only after Part 3, and only on the real repository.
 
-1. `release.yml` and `ci.yml` must be on `main` (a normal reviewed merge, for example PR #3) before a real release can be dispatched.
+1. `release.yml` (and the scripts, updater sources and `third_party/monocypher` it builds the verifier from) must be on the **default branch `main`** before a real release can be dispatched: GitHub only starts a `workflow_dispatch` workflow from the default branch. Merging a PR into `release/*` (for example PR #3) does not do this. Bring them to `main` with their own reviewed PR. Because the run is on `main`, the draft release's target commit must be the current tip of `main` (the workflow checks `target_commitish == github.sha`).
 2. Put the two **public** hex strings in `runtime/updater/release_keys.h` and commit through a normal reviewed change:
 
    ```cpp
