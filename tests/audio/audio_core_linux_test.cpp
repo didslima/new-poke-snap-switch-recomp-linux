@@ -288,16 +288,72 @@ void test_core_mix_volume_mute_and_checks() {
   for (uint64_t i = 0; i < read_n; ++i) peak = std::max(peak, std::fabs(tap[i]));
   CHECK(peak > 0.2f);
 
-  // Mute silences output without changing master volume
+  // Helpers on the backend's own counters (no sleeping for a guessed time)
+  auto stats_now = [] { SnapAudioStats s{}; snap_audio_get_stats(&s); return s; };
+  auto wait_frames = [&](uint64_t more) {                                      // the backend has pulled `more` further frames
+    const uint64_t want = stats_now().framesMixed + more;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (stats_now().framesMixed < want && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    return stats_now().framesMixed >= want;
+  };
+  // Mute silences the output without changing the master volume. The master volume and mute follow a 30 ms gain slew (kGainSlewMs in audio_out.cpp: no click),
+  // so one 20 ms buffer is gone before the ramp has finished. The buffer here is 300 ms, long enough for the ramp to end and for silence to be seen while the
+  // buffer is still playing; mute is applied while it plays.
+  const int kLongFrames = 14400;                                              // 300 ms at 48 kHz
+  std::vector<int16_t> longPcm((size_t)kLongFrames * 2, 16384);               // 0.5 float
+  SnapAudioOutBuffer longBuf{};
+  snap_nn_audio_SetAudioOutBufferInfo(&longBuf, longPcm.data(), longPcm.size() * sizeof(int16_t), longPcm.size() * sizeof(int16_t));
+  while (snap_audio_tap_read(drain.data(), drain.size()) > 0) {}
+  snap_nn_audio_AppendAudioOutBuffer(audioOut, &longBuf);
   snap_audio_set_muted(1);
   CHECK(snap_audio_get_muted() == 1);
+  CHECK(wait_released(audioOut, 3000) == &longBuf);
+  CHECK(wait_frames(960));                                                    // a buffer is released inside the pull that consumes it; the tap is written at the end of that pull
+  std::vector<float> mtap((size_t)kLongFrames * 2 + 8192);
+  std::vector<float> all;
+  for (uint64_t n; (n = snap_audio_tap_read(mtap.data(), mtap.size())) > 0;) all.insert(all.end(), mtap.begin(), mtap.begin() + (std::ptrdiff_t)n);
+  CHECK(all.size() >= (size_t)kLongFrames * 2);
+  // find the loudest sample, then require a monotone decay after it and silence for the last 50 ms of the audio
+  size_t peakAt = 0;
+  for (size_t i = 0; i < all.size(); ++i) if (std::fabs(all[i]) > std::fabs(all[peakAt])) peakAt = i;
+  CHECK(std::fabs(all[peakAt]) > 0.2f);                                       // the buffer was audible until the mute took effect
+  float prev = std::fabs(all[peakAt]);
+  bool monotone = true;
+  for (size_t i = peakAt; i < all.size(); i += 2) {                           // left channel; a constant input, so the envelope is the gain
+    const float a_ = std::fabs(all[i]);
+    if (a_ > prev + 1e-4f) { monotone = false; break; }
+    prev = a_;
+  }
+  CHECK(monotone);                                                            // the gain only goes down after mute: no jump back up, no click
+  const size_t tailFrames = 2400;                                             // the last 50 ms of the 300 ms buffer, well past the 30 ms ramp
+  float tailPeak = 0.0f;
+  for (size_t i = (size_t)kLongFrames * 2 - tailFrames * 2; i < (size_t)kLongFrames * 2; ++i) tailPeak = std::max(tailPeak, std::fabs(all[i]));
+  CHECK(tailPeak <= 1e-4f);                                                   // muted means silent once the ramp is over
+  // Mute does not touch the master volume, and unmuting brings the sound back (ramping up, so wait for the ramp)
+  CHECK(snap_audio_get_volume(SNAP_VOL_MASTER) == 1.0f);
+  snap_audio_set_muted(0);
   while (snap_audio_tap_read(drain.data(), drain.size()) > 0) {}
-  snap_nn_audio_AppendAudioOutBuffer(audioOut, &buf);
-  CHECK(wait_released(audioOut) == &buf);
-  const uint64_t muted_n = snap_audio_tap_read(tap.data(), tap.size());
-  CHECK(muted_n > 0);
-  // Last block in tap must be 0 after ramp-down
-  CHECK(near(tap[muted_n - 1], 0.0f, 1e-4f));
+  snap_nn_audio_AppendAudioOutBuffer(audioOut, &longBuf);
+  CHECK(wait_released(audioOut, 3000) == &longBuf);
+  CHECK(wait_frames(960));
+  all.clear();
+  for (uint64_t n; (n = snap_audio_tap_read(mtap.data(), mtap.size())) > 0;) all.insert(all.end(), mtap.begin(), mtap.begin() + (std::ptrdiff_t)n);
+  float unmutedTail = 0.0f;
+  for (size_t i = (size_t)kLongFrames * 2 - tailFrames * 2; i < (size_t)kLongFrames * 2 && i < all.size(); ++i) unmutedTail = std::max(unmutedTail, std::fabs(all[i]));
+  CHECK(unmutedTail > 0.4f);                                                  // back to ~0.5 after the ramp up
+
+  // Underruns: a started AudioOut with nothing queued makes the next device pull (the null backend pulls every 10 ms) short, and that is counted, unmuted
+  // only (a muted pull is not counted: audio_out.cpp core_mix). Nothing here depends on how the test thread and the backend thread interleave: it waits
+  // for the backend's own counters.
+  CHECK(wait_frames(960));                                                    // let the backend settle after the last buffer: at least two pulls
+  const uint64_t u0 = stats_now().underruns;                                  // the queue is empty and the AudioOut is started and unmuted: pulls are short
+  CHECK(wait_frames(960));
+  CHECK(stats_now().underruns > u0);
+  snap_audio_set_muted(1);
+  CHECK(wait_frames(960));                                                    // two pulls so the mute is certainly in effect for what follows
+  const uint64_t u1 = stats_now().underruns;
+  CHECK(wait_frames(2400));                                                   // five more pulls, all muted
+  CHECK(stats_now().underruns == u1);                                         // a muted starved pull is not an underrun
   snap_audio_set_muted(0);
 
   // Diagnostics checks (also stop backend before calling core_mix with invalid args)
