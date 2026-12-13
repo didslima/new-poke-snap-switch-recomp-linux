@@ -90,7 +90,7 @@ for e in release-signing release-publish-stable release-publish-rc; do
 done
 ```
 
-Expected: `release-signing` and `release-publish-stable` list your login as reviewer; `release-publish-rc` lists none; all three print `custom_branch_policies: true` and the two lines `branch release/*` and `tag v*`. (These response shapes come from GitHub's API description; if a field differs, compare with Settings → Environments.)
+Expected: `release-signing` and `release-publish-stable` list your login as reviewer; `release-publish-rc` lists none; all three print `custom_branch_policies: true` and exactly one policy line, `branch main` (no `release/*`, no `tag v*`). (These response shapes come from GitHub's API description; if a field differs, compare with Settings → Environments.)
 
 Repository settings to check once (Settings → Actions → General):
 
@@ -103,14 +103,14 @@ Repository settings to check once (Settings → Actions → General):
 
 Goal: see the `collect`, `inspect`, `sign` and `publish` jobs run on GitHub once, with nothing real at stake. The first run on GitHub is expected to find a problem: neither workflow has ever run there.
 
-1. **Create the throw-away repository** (public, an unrelated name) and make the reviewed branch its default branch:
+1. **Create the throw-away repository** (public, an unrelated name). Its `main` carries the reviewed tooling (it is the branch the workflow is dispatched from, and the only one the environments admit, as in production), and `release/v1.4.0`, the branch the source policy lists, carries the same commit:
 
    ```sh
    RHS=OWNER/snap-release-rehearsal
    gh repo create $RHS --public --description "throw-away: release workflow rehearsal"
-   cd <your checkout of the branch under review>
-   git push https://github.com/$RHS.git HEAD:refs/heads/release/rehearsal
-   gh repo edit $RHS --default-branch release/rehearsal
+   cd <your checkout of the reviewed tooling, e.g. the PR branch>
+   git push https://github.com/$RHS.git HEAD:refs/heads/main HEAD:refs/heads/release/v1.4.0
+   gh repo edit $RHS --default-branch main
    ```
 
 2. **Make the disposable key pair** in a throw-away folder (never the production one):
@@ -121,13 +121,13 @@ Goal: see the `collect`, `inspect`, `sign` and `publish` jobs run on GitHub once
    openssl pkey -in disposable.pem -pubout -outform DER | tail -c 32 | od -An -tx1 | tr -d ' \n'; echo
    ```
 
-3. **Embed only the disposable public key** in a commit on the rehearsal branch (in a separate clone, so your real checkout is untouched):
+3. **Embed only the disposable public key** in a commit on the rehearsal repository's `main` (in a separate clone, so your real checkout is untouched):
 
    ```sh
-   git clone --branch release/rehearsal https://github.com/$RHS.git ~/rehearsal-clone && cd ~/rehearsal-clone
+   git clone --branch main https://github.com/$RHS.git ~/rehearsal-clone && cd ~/rehearsal-clone
    sed -i "s|kReleaseKeyCurrent = \"\"|kReleaseKeyCurrent = \"<disposable public hex>\"|" runtime/updater/release_keys.h
    python3 scripts/release_sign.py keys        # must print exactly that hex
-   git commit -am "rehearsal: disposable key" && git push origin release/rehearsal
+   git commit -am "rehearsal: disposable key" && git push origin main
    ```
 
 4. **Configure the three environments in the rehearsal repository** (Part 2 with `REPO=$RHS`), then add the disposable key as the environment secret:
@@ -140,7 +140,7 @@ Goal: see the `collect`, `inspect`, `sign` and `publish` jobs run on GitHub once
 
    ```sh
    TAG=v0.0.1-linux.1-rc.1
-   SRC=$(git rev-parse HEAD)   # a commit on a branch listed in .github/release-source-branches
+   SRC=$(git rev-parse origin/release/v1.4.0)   # the tip of a branch listed in .github/release-source-branches (not the key commit, which is only on main)
    python3 scripts/make_dummy_appimage.py --out "New-Pokemon-Snap-Linux-$TAG-x86_64.AppImage" --commit "$SRC"   # a dummy, not runnable: its squashfs holds snap-source-commit
    gh release create $TAG --repo $RHS --draft --prerelease --title "rehearsal" --notes "throw-away" "New-Pokemon-Snap-Linux-$TAG-x86_64.AppImage"
    ```
@@ -152,7 +152,7 @@ Goal: see the `collect`, `inspect`, `sign` and `publish` jobs run on GitHub once
    gh run list --repo $RHS --workflow release.yml --limit 1
    ```
 
-   Read the `collect` log: it prints `SHA256SUMS`; compare the hash with `sha256sum` of your local dummy file. Approve `release-signing` in the Actions UI. The `sign` log must end with `verified: v0.0.1-linux.1-rc.1 (current key), 1 assets`. The `publish` job is skipped.
+   Read the `collect` log: it prints `SHA256SUMS`; compare the hash with `sha256sum` of your local dummy file. Approve `release-signing` in the Actions UI. The `sign` log must end with `verified: v0.0.1-linux.1-rc.1 at <the 40-hex source commit> (current key), 1 assets`. The `publish` job is skipped.
 
 7. **Publish path, release candidate:** run again with `-f dry_run=false`; approve `release-signing`; the RC publishes without a second approval. Check the release is a prerelease, is **not** Latest, and has the AppImage, `SHA256SUMS` and `SHA256SUMS.sig`.
 8. **Publish path, stable:** make a second draft the same way as step 5 with `TAG=v0.0.2-linux.1` (a file with that tag in its name, and no `--prerelease`), run with `dry_run=false`, and confirm that it stops for `release-publish-stable` after the signing approval. With `make_latest=false` it must not become Latest.
@@ -179,7 +179,7 @@ Only after Part 3, and only on the real repository.
    ```sh
    cd <your checkout, with the keys committed>
    mkdir -p /tmp/selftest && echo hello > /tmp/selftest/x.AppImage
-   python3 scripts/release_sign.py sums --tag v0.0.1-linux.1-rc.1 --out /tmp/selftest/SHA256SUMS /tmp/selftest/x.AppImage
+   python3 scripts/release_sign.py sums --tag v0.0.1-linux.1-rc.1 --source 0123456789abcdef0123456789abcdef01234567 --out /tmp/selftest/SHA256SUMS /tmp/selftest/x.AppImage
    mapfile -t K < <(python3 scripts/release_sign.py keys)
    SNAP_RELEASE_SIGNING_KEY="$(cat ~/snap-release-keys/snap-release-current.pem)" \
      python3 scripts/release_sign.py sign --in /tmp/selftest/SHA256SUMS --out /tmp/selftest/SHA256SUMS.sig --expect-pub "${K[0]}" --expect-pub "${K[1]}"

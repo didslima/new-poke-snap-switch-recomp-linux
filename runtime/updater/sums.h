@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // The signed checksum file of a release (`SHA256SUMS`) and its strict parser.
 //
-// Format, byte for byte (the release workflow writes exactly this, scripts/release-sums.sh):
+// Format, byte for byte (the release workflow writes exactly this, scripts/release_sign.py sums):
 //   # snap-linux-release 2 tag=<tag> prerelease=<0|1> source=<40 lowercase hex>\n
 //   <64 lowercase hex>  <asset name>\n          (two spaces, one line per asset, LF only, the file ends with LF)
 // The header line is part of what is signed, so a signed file cannot be replayed under another tag or prerelease flag, and it names the full commit the

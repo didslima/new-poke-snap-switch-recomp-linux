@@ -11,7 +11,7 @@
       0600 file in a private temporary folder for the one openssl call, then is overwritten and removed. It is never printed or passed on a command line.
       Refuses to sign unless the key's public half is one of the --expect-pub keys (the keys the app embeds), so a wrong secret cannot produce a signature
       that looks fine and fails on every user's machine.
-  release_sign.py appimage-commit --file APPIMAGE
+  release_sign.py appimage-commit --file APPIMAGE [--timeout SECONDS]
       prints the source commit recorded inside an AppImage (its squashfs file snap-source-commit), read with unsquashfs; the AppImage is never run.
   release_sign.py pubpem --hex HEX
       prints the PEM of a raw Ed25519 public key (for `openssl pkeyutl -verify`).
@@ -150,7 +150,14 @@ def appimage_offset(path):
             die('not a type 2 AppImage (64-bit little-endian ELF with the AI\\x02 marker)')
         shoff = struct.unpack_from('<Q', h, 0x28)[0]
         shentsize, shnum = struct.unpack_from('<HH', h, 0x3A)
+        size = os.fstat(f.fileno()).st_size
+        # the ELF fields are the uploader's data: check them before using them as a file offset (a section table of 64-byte entries; the squashfs
+        # superblock is 96 bytes and must lie inside the file, after the 64-byte ELF header)
+        if shentsize != 64 or shnum == 0 or shoff < 64 or shoff > size:
+            die('the AppImage has an implausible ELF section header table')
         off = shoff + shentsize * shnum
+        if off < 64 or off + 96 > size:
+            die('the squashfs offset computed from the ELF headers lies outside the file')
         f.seek(off)
         if f.read(4) != b'hsqs':
             die('no squashfs image where the AppImage runtime ends')
@@ -160,13 +167,25 @@ def appimage_offset(path):
 def cmd_appimage_commit(a):
     """Prints the source commit recorded inside the AppImage (file snap-source-commit at the root of its squashfs), read without running it."""
     off = appimage_offset(a.file)
-    # read at most 65 bytes of the file, then stop unsquashfs: a huge or sparse entry is never buffered
+    # read at most 65 bytes of the file, then stop unsquashfs: a huge or sparse entry is never buffered. A watchdog kills it after --timeout seconds,
+    # so a malformed image that makes unsquashfs hang or crawl cannot stall the job (the read below then sees end of file).
+    import threading
     proc = subprocess.Popen(['unsquashfs', '-o', str(off), '-cat', a.file, 'snap-source-commit'], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    timed_out = threading.Event()
+
+    def watchdog():
+        timed_out.set()
+        proc.kill()
+    timer = threading.Timer(a.timeout, watchdog)
+    timer.start()
     try:
         data = proc.stdout.read(65)
     finally:
+        timer.cancel()
         proc.kill()
-        proc.wait(timeout=30)
+        proc.wait()
+    if timed_out.is_set():
+        die(f'reading the AppImage with unsquashfs took longer than {a.timeout} seconds')
     if not data or len(data) > 64:
         die('the AppImage has no readable snap-source-commit file, or it is too large')
     text = data.decode('ascii', 'replace')
@@ -181,7 +200,7 @@ def main():
     s = sp.add_parser('sums'); s.add_argument('--tag', required=True); s.add_argument('--source', required=True); s.add_argument('--out', required=True); s.add_argument('files', nargs='+'); s.set_defaults(fn=cmd_sums)
     k = sp.add_parser('keys'); k.add_argument('--header', default=os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'runtime', 'updater', 'release_keys.h')); k.set_defaults(fn=cmd_keys)
     g = sp.add_parser('sign'); g.add_argument('--in', dest='infile', required=True); g.add_argument('--out', required=True); g.add_argument('--expect-pub', action='append'); g.set_defaults(fn=cmd_sign)
-    ac = sp.add_parser('appimage-commit'); ac.add_argument('--file', required=True); ac.set_defaults(fn=cmd_appimage_commit)
+    ac = sp.add_parser('appimage-commit'); ac.add_argument('--file', required=True); ac.add_argument('--timeout', type=float, default=30.0, help='seconds before unsquashfs is killed (default 30)'); ac.set_defaults(fn=cmd_appimage_commit)
     pp = sp.add_parser('pubpem'); pp.add_argument('--hex', required=True); pp.set_defaults(fn=cmd_pubpem)
     a = p.parse_args()
     a.fn(a)
