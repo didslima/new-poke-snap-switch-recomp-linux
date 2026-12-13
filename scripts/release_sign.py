@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Release checksum and signature tooling (docs/updates.md, docs/release-signing-setup.md).
 
-  release_sign.py sums  --tag TAG --out SHA256SUMS FILE...
-      writes the signed-format checksum file: a header line naming the tag and prerelease flag, then `<sha256>  <name>` per file.
+  release_sign.py sums  --tag TAG --source SHA40 --out SHA256SUMS FILE...
+      writes the signed-format checksum file: a header line naming the tag, the prerelease flag and the declared source commit, then `<sha256>  <name>` per file.
       The prerelease flag is derived from the tag (an `-rc.M` tag is a prerelease), never passed in.
   release_sign.py keys  [--header runtime/updater/release_keys.h]
       prints the public keys (64 hex digits) embedded in the app, one per line.
@@ -11,6 +11,8 @@
       0600 file in a private temporary folder for the one openssl call, then is overwritten and removed. It is never printed or passed on a command line.
       Refuses to sign unless the key's public half is one of the --expect-pub keys (the keys the app embeds), so a wrong secret cannot produce a signature
       that looks fine and fails on every user's machine.
+  release_sign.py appimage-commit --file APPIMAGE
+      prints the source commit recorded inside an AppImage (its squashfs file snap-source-commit), read with unsquashfs; the AppImage is never run.
   release_sign.py pubpem --hex HEX
       prints the PEM of a raw Ed25519 public key (for `openssl pkeyutl -verify`).
 
@@ -26,6 +28,7 @@ import sys
 import tempfile
 
 SPKI_PREFIX = bytes.fromhex('302a300506032b6570032100')
+SOURCE_RE = re.compile(r'^[0-9a-f]{40}$')
 NAME_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}$')
 TAG_RE = re.compile(r'^v(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})-linux\.([1-9][0-9]{0,5})(-rc\.([1-9][0-9]{0,5}))?$')
 
@@ -36,12 +39,14 @@ def die(msg, code=1):
 
 
 def cmd_sums(a):
+    if not SOURCE_RE.match(a.source):
+        die('--source must be a full 40-character lowercase hex commit SHA')
     m = TAG_RE.match(a.tag)
     if not m:
         die(f'"{a.tag}" is not a release tag (vX.Y.Z-linux.N or vX.Y.Z-linux.N-rc.M)')
     pre = '1' if m.group(5) else '0'
     seen = set()
-    lines = [f'# snap-linux-release 1 tag={a.tag} prerelease={pre}']
+    lines = [f'# snap-linux-release 2 tag={a.tag} prerelease={pre} source={a.source}']
     for f in a.files:
         name = os.path.basename(f)
         if not NAME_RE.match(name) or '..' in name:
@@ -136,12 +141,41 @@ def cmd_sign(a):
             shutil.rmtree(d, ignore_errors=True)
 
 
+def appimage_offset(path):
+    """Where the squashfs of a type-2 AppImage starts: the end of the ELF runtime (section header table end). Nothing is executed."""
+    import struct
+    with open(path, 'rb') as f:
+        h = f.read(64)
+        if len(h) < 64 or h[:4] != b'\x7fELF' or h[4] != 2 or h[5] != 1 or h[8:11] != b'AI\x02':
+            die('not a type 2 AppImage (64-bit little-endian ELF with the AI\\x02 marker)')
+        shoff = struct.unpack_from('<Q', h, 0x28)[0]
+        shentsize, shnum = struct.unpack_from('<HH', h, 0x3A)
+        off = shoff + shentsize * shnum
+        f.seek(off)
+        if f.read(4) != b'hsqs':
+            die('no squashfs image where the AppImage runtime ends')
+    return off
+
+
+def cmd_appimage_commit(a):
+    """Prints the source commit recorded inside the AppImage (file snap-source-commit at the root of its squashfs), read without running it."""
+    off = appimage_offset(a.file)
+    r = subprocess.run(['unsquashfs', '-o', str(off), '-cat', a.file, 'snap-source-commit'], capture_output=True, timeout=120)
+    if r.returncode != 0 or len(r.stdout) > 64:
+        die('the AppImage has no readable snap-source-commit file')
+    text = r.stdout.decode('ascii', 'replace')
+    if not re.fullmatch(r'[0-9a-f]{40}\n', text):
+        die('snap-source-commit is not one full lowercase 40-hex commit SHA and a newline')
+    print(text.strip())
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sp = p.add_subparsers(dest='cmd', required=True)
-    s = sp.add_parser('sums'); s.add_argument('--tag', required=True); s.add_argument('--out', required=True); s.add_argument('files', nargs='+'); s.set_defaults(fn=cmd_sums)
+    s = sp.add_parser('sums'); s.add_argument('--tag', required=True); s.add_argument('--source', required=True); s.add_argument('--out', required=True); s.add_argument('files', nargs='+'); s.set_defaults(fn=cmd_sums)
     k = sp.add_parser('keys'); k.add_argument('--header', default=os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'runtime', 'updater', 'release_keys.h')); k.set_defaults(fn=cmd_keys)
     g = sp.add_parser('sign'); g.add_argument('--in', dest='infile', required=True); g.add_argument('--out', required=True); g.add_argument('--expect-pub', action='append'); g.set_defaults(fn=cmd_sign)
+    ac = sp.add_parser('appimage-commit'); ac.add_argument('--file', required=True); ac.set_defaults(fn=cmd_appimage_commit)
     pp = sp.add_parser('pubpem'); pp.add_argument('--hex', required=True); pp.set_defaults(fn=cmd_pubpem)
     a = p.parse_args()
     a.fn(a)

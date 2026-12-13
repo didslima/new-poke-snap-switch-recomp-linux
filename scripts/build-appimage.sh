@@ -30,6 +30,23 @@ if [[ ! -x "${BIN_SRC}" ]]; then
   exit 1
 fi
 
+# The source commit this AppImage is built from, recorded inside it (snap-source-commit) so the release workflow can check that the commit it is told
+# about is the one the file declares. A release build must come from a clean TRACKED tree (untracked files such as test-environment/ are ignored): a
+# dirty tree has no commit that describes it. A dev build (SNAP_DEV_BUILD=1) may be dirty, and then records nothing, so it can never be released.
+SOURCE_COMMIT=""
+if git -C "${ROOT_DIR}" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  if [[ -z "$(git -C "${ROOT_DIR}" status --porcelain --untracked-files=no)" ]]; then
+    SOURCE_COMMIT="$(git -C "${ROOT_DIR}" rev-parse HEAD)"
+  fi
+fi
+if [[ ! "${SOURCE_COMMIT}" =~ ^[0-9a-f]{40}$ ]]; then
+  SOURCE_COMMIT=""
+  if [[ "${SNAP_DEV_BUILD:-0}" != "1" ]]; then
+    echo "error: a release AppImage must be built from a git checkout with no modified tracked files (it records the full source commit). Commit or discard the changes, or set SNAP_DEV_BUILD=1 for a test build." >&2
+    exit 2
+  fi
+fi
+
 APPIMAGETOOL="${APPIMAGETOOL:-${HOME}/.cache/snap-appimage/appimagetool-x86_64.AppImage}"
 if [[ ! -x "${APPIMAGETOOL}" ]]; then
   if command -v appimagetool >/dev/null 2>&1; then
@@ -48,6 +65,10 @@ mkdir -p "${APP_DIR}/usr/bin" "${APP_DIR}/usr/lib" \
          "${APP_DIR}/usr/share/icons/hicolor/256x256/apps" \
          "${OUT_DIR}"
 
+if [[ -n "${SOURCE_COMMIT}" ]]; then
+  printf '%s\n' "${SOURCE_COMMIT}" > "${APP_DIR}/snap-source-commit"
+  chmod 644 "${APP_DIR}/snap-source-commit"
+fi
 cp -a "${BIN_SRC}" "${APP_DIR}/usr/bin/snap_boot_linux"
 chmod 755 "${APP_DIR}/usr/bin/snap_boot_linux"
 

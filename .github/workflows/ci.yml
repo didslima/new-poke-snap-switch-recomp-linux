@@ -39,7 +39,7 @@ jobs:
           sudo apt-get update -qq
           # clang-20/ninja/cmake: the build (clang 20 is what the whole recipe was validated with; tls_host_fibers_* pass on clang 14 to 21 since 8461e63, history in docs/ci.md). libvulkan-dev: the Vulkan loader the CMake find step wants (the headers come from the pinned build below).
           # openssl/curl: the updater tests. python3-yaml/python3-jsonschema: the release-workflow and RecompLauncher manifest tests (required, not optional).
-          sudo apt-get install -y -qq --no-install-recommends clang-20 cmake ninja-build ccache libvulkan-dev openssl curl python3-yaml python3-jsonschema git
+          sudo apt-get install -y -qq --no-install-recommends clang-20 cmake ninja-build ccache libvulkan-dev openssl curl python3-yaml python3-jsonschema git squashfs-tools
 
       - name: Cache pinned dependencies (SDL3, Vulkan headers)
         id: deps-cache
@@ -87,6 +87,7 @@ jobs:
           # Make a missing dependency a failure instead of a silent skip.
           REQUIRE_RECOMPLAUNCHER_SCHEMA: "1"
           SNAP_REQUIRE_OPENSSL: "1"
+          SNAP_REQUIRE_SQUASHFS: "1"
           REQUIRE_PYYAML: "1"
           SDL_AUDIO_DRIVER: dummy
         run: |
@@ -121,6 +122,6 @@ jobs:
           set -euo pipefail
           for f in scripts/*.sh; do bash -n "$f"; done
           bash -n scripts/AppRun
-          python3 -m py_compile scripts/ci_ctest.py scripts/release_sign.py
+          python3 -m py_compile scripts/ci_ctest.py scripts/release_sign.py scripts/make_dummy_appimage.py
       - name: The ShaderHarness translator pin still exists upstream and matches
         run: SNAP_VERIFY_PIN_ONLY=1 RYUJINX_DIR="$RUNNER_TEMP/ryujinx-pin" scripts/build-shader-harness.sh

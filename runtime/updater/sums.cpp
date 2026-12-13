@@ -37,12 +37,17 @@ bool parse_sums(const std::string &text, ReleaseSums *out, std::string *err) {
         line_no++;
         const std::string where = "line " + std::to_string(line_no) + ": ";
         if (line_no == 1) {
-            static const std::string pre = "# snap-linux-release 1 tag=";
+            static const std::string pre = "# snap-linux-release 2 tag=";
             if (line.compare(0, pre.size(), pre) != 0) return fail(where + "missing or unsupported header");
             const size_t sp = line.find(" prerelease=", pre.size());
             if (sp == std::string::npos) return fail(where + "the header has no prerelease flag");
             r.tag = line.substr(pre.size(), sp - pre.size());
-            const std::string pf = line.substr(sp + 12);
+            const size_t sc = line.find(" source=", sp + 12);
+            if (sc == std::string::npos) return fail(where + "the header has no source commit");
+            const std::string pf = line.substr(sp + 12, sc - (sp + 12));
+            r.source = line.substr(sc + 8);
+            if (r.source.size() != 40) return fail(where + "the source commit must be 40 lowercase hex digits");
+            for (char c : r.source) if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return fail(where + "the source commit must be 40 lowercase hex digits");
             Version v;
             if (!parse_version(r.tag, &v) || r.tag[0] != 'v') return fail(where + "the header tag '" + r.tag + "' is not a release tag");
             if (pf != "0" && pf != "1") return fail(where + "the prerelease flag must be 0 or 1");

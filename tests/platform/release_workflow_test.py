@@ -105,5 +105,35 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertIn('[[ "$PRE" == false && "$MAKE_LATEST" == true ]] && latest=true', pub)
 
 
+    def test_source_commit_is_an_input_checked_everywhere(self):
+        inp = self.on['workflow_dispatch']['inputs']['source_commit']
+        self.assertTrue(inp['required'])
+        self.assertEqual(inp['type'], 'string')
+        collect = self.text[self.text.index('  collect:'):self.text.index('  sign:')]
+        self.assertIn('release_source_check.sh "$TAG" "$SOURCE"', collect)          # exists, permitted branch, tag still free
+        self.assertIn('release_sign.py appimage-commit', collect)                   # what the AppImage itself declares
+        self.assertIn('--source "$SOURCE"', collect)                                # and it goes into the signed header
+        self.assertIn('refs/heads/$default', collect)                               # dispatched from the default branch only
+        code = '\n'.join(l for l in self.text.splitlines() if not l.lstrip().startswith('#'))
+        self.assertNotIn('target_commitish', code)    # nothing is tied to the tip of main any more
+        self.assertNotIn('github.sha', code)
+        for m in re.finditer(r'snap_release_verify (collected|signed)/SHA256SUMS[^\n]*', self.text):
+            self.assertTrue(m.group(0).rstrip().endswith('"$SOURCE"'), m.group(0))
+
+    def test_tag_is_made_at_the_source_commit_after_the_second_approval(self):
+        pub = self.text[self.text.index('  publish:'):]
+        self.assertIn('git/refs" -f ref="refs/tags/$TAG" -f sha="$SOURCE"', pub)
+        self.assertLess(pub.index('git/refs'), pub.index('--method PATCH'))        # the tag exists before the draft is published
+        self.assertIn('release_source_check.sh "$TAG" "$SOURCE"', pub)             # re-checked after the approval wait
+        self.assertIn('[[ "$tagged" == "$SOURCE" ]]', pub)
+        self.assertEqual(self.jobs['publish']['environment'], "${{ needs.collect.outputs.channel == 'stable' && 'release-publish-stable' || 'release-publish-rc' }}")
+
+    def test_source_branch_policy_file(self):
+        pol = (ROOT / '.github' / 'release-source-branches').read_text().splitlines()
+        names = [l.split('#')[0].strip() for l in pol if l.split('#')[0].strip()]
+        self.assertEqual(names, ['release/v1.4.0'])      # exact names, no patterns
+        for n in names:
+            self.assertNotRegex(n, r'[*?\[\]]')
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)

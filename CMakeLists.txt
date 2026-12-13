@@ -589,6 +589,12 @@ if(UNIX AND NOT APPLE)
     COMMAND ${Python3_EXECUTABLE} -I ${PROJECT_SOURCE_DIR}/tests/platform/release_workflow_test.py)
   add_test(NAME appimage_version
     COMMAND ${Python3_EXECUTABLE} -I ${PROJECT_SOURCE_DIR}/tests/platform/appimage_version_test.py)
+  add_test(NAME source_commit
+    COMMAND ${Python3_EXECUTABLE} -I ${PROJECT_SOURCE_DIR}/tests/platform/source_commit_test.py)
+  add_test(NAME release_source_check
+    COMMAND ${Python3_EXECUTABLE} -I ${PROJECT_SOURCE_DIR}/tests/platform/release_source_check_test.py)
+  add_test(NAME release_verify_cli
+    COMMAND ${Python3_EXECUTABLE} -I ${PROJECT_SOURCE_DIR}/tests/platform/release_verify_cli_test.py)
   add_test(NAME ci_workflow
     COMMAND ${Python3_EXECUTABLE} -I ${PROJECT_SOURCE_DIR}/tests/platform/ci_workflow_test.py)
   add_test(NAME ci_ctest_judge

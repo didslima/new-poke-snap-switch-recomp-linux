@@ -3,11 +3,15 @@
 # The AppImage is built on the maintainer's machine, not here: it needs the game's generated code and AOT libraries, which are made from a game dump and
 # must never be on a CI runner. The maintainer uploads the AppImage to a DRAFT release with the tag, then starts this workflow by hand. Three jobs:
 #
-#   collect  no secrets, no environment. Checks the draft's assets, builds the verifier from this commit, writes SHA256SUMS.
+#   collect  no secrets, no environment. Checks the source commit (exists, on a permitted branch, the tag is new), the draft's assets, that the AppImage
+#            itself declares that source commit, builds the verifier from this commit, writes SHA256SUMS (its signed header names the source commit).
 #   sign     environment `release-signing`: runs only after a required reviewer approves, on an allowed branch/tag. The ONLY job that can read
 #            SNAP_RELEASE_SIGNING_KEY, and only in its signing step. Signs SHA256SUMS, then verifies the signature with the app's own embedded keys.
 #   publish  environment `release-publish-stable` (required reviewers: a second, separate approval) or `release-publish-rc`. Re-verifies everything, then
-#            uploads SHA256SUMS and SHA256SUMS.sig and publishes the draft. Skipped when dry_run is true (the default).
+#            creates the tag AT THE SOURCE COMMIT (never at main), uploads SHA256SUMS and SHA256SUMS.sig and publishes the draft. Skipped when dry_run is true.
+#
+# The signature authenticates the maintainer's DECLARATION of the source commit. The AppImage cannot be rebuilt here (it contains code made from the maintainer's own
+# game dump), so nothing proves that the file was compiled from that commit: see docs/release-signing-setup.md, "What the source commit does and does not prove".
 #
 # Triggers: workflow_dispatch only. No pull_request, pull_request_target, push or schedule trigger exists, so a fork or an untrusted workflow cannot reach
 # the signing key. Nothing here sets the Latest release unless make_latest is chosen.
@@ -18,6 +22,10 @@ on:
     inputs:
       tag:
         description: "Release tag (vX.Y.Z-linux.N or vX.Y.Z-linux.N-rc.M). A DRAFT release with this tag must hold the AppImage."
+        required: true
+        type: string
+      source_commit:
+        description: "The full 40-character commit the AppImage was built from. It must be on a branch listed in .github/release-source-branches, and the AppImage must declare it. The publish job tags exactly this commit."
         required: true
         type: string
       dry_run:
@@ -59,9 +67,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           MAKE_LATEST: ${{ inputs.make_latest }}
           REPO: ${{ github.repository }}
-          SHA: ${{ github.sha }}
+          SOURCE: ${{ inputs.source_commit }}
+          REF: ${{ github.ref }}
         run: |
           set -euo pipefail
+          default=$(gh api "repos/$REPO" --jq .default_branch)
+          [[ "$REF" == "refs/heads/$default" ]] || { echo "::error::this workflow must be dispatched from the default branch ($default), not $REF"; exit 1; }
           re='^v(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})-linux\.[1-9][0-9]{0,5}(-rc\.[1-9][0-9]{0,5})?$'
           [[ "$TAG" =~ $re ]] || { echo "::error::'$TAG' is not a release tag"; exit 1; }
           if [[ "$TAG" == *-rc.* ]]; then pre=true; channel=rc; else pre=false; channel=stable; fi
@@ -69,8 +80,10 @@ jobs:
           # a draft has no tag yet, so it is found by listing the releases
           gh api "repos/$REPO/releases?per_page=100" --paginate | jq -s 'add' > all.json
           jq -e --arg t "$TAG" '[.[] | select(.tag_name == $t)] | length == 1' all.json > /dev/null || { echo "::error::expected exactly one release with tag $TAG"; exit 1; }
-          jq -e --arg t "$TAG" --arg p "$pre" --arg sha "$SHA" '.[] | select(.tag_name == $t) | .draft == true and (.prerelease | tostring) == $p and .target_commitish == $sha' all.json > /dev/null \
-            || { echo "::error::the release must be a draft, with the prerelease flag matching the tag, targeting exactly this commit ($SHA)"; exit 1; }
+          jq -e --arg t "$TAG" --arg p "$pre" '.[] | select(.tag_name == $t) | .draft == true and (.prerelease | tostring) == $p' all.json > /dev/null \
+            || { echo "::error::the release must be a draft, with the prerelease flag matching the tag"; exit 1; }
+          # the commit the release is built from: exists, on a permitted branch, and the tag is still free (the draft has no tag yet)
+          bash scripts/release_source_check.sh "$TAG" "$SOURCE"
           id=$(jq -r --arg t "$TAG" '.[] | select(.tag_name == $t) | .id' all.json)
           echo "$id" > release_id
           echo "prerelease=$pre" >> "$GITHUB_OUTPUT"
@@ -78,6 +91,7 @@ jobs:
           echo "release_id=$id" >> "$GITHUB_OUTPUT"
       - name: Download and check the draft's assets
         env:
+          SOURCE: ${{ inputs.source_commit }}
           TAG: ${{ inputs.tag }}
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -102,6 +116,11 @@ jobs:
           h = open(p, 'rb').read(16)
           assert h[:4] == b'\x7fELF' and h[8:11] == b'AI\x02', 'not an AppImage (ELF with the type 2 marker)'
           PY
+          # the AppImage's own declaration of the commit it was built from, read out of its squashfs (it is never run)
+          sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends squashfs-tools
+          declared=$(python3 scripts/release_sign.py appimage-commit --file "assets/New-Pokemon-Snap-Linux-$TAG-x86_64.AppImage")
+          [[ "$declared" == "$SOURCE" ]] || { echo "::error::the AppImage declares source commit $declared, not the requested $SOURCE"; exit 1; }
+          echo "the AppImage declares source commit $declared"
       - name: Build the verifier from this commit
         run: |
           set -euo pipefail
@@ -112,9 +131,10 @@ jobs:
       - name: Write SHA256SUMS
         env:
           TAG: ${{ inputs.tag }}
+          SOURCE: ${{ inputs.source_commit }}
         run: |
           set -euo pipefail
-          python3 scripts/release_sign.py sums --tag "$TAG" --out SHA256SUMS assets/*
+          python3 scripts/release_sign.py sums --tag "$TAG" --source "$SOURCE" --out SHA256SUMS assets/*
           cat SHA256SUMS
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         with:
@@ -161,12 +181,13 @@ jobs:
       - name: Verify the signature with the app's own verifier
         env:
           TAG: ${{ inputs.tag }}
+          SOURCE: ${{ inputs.source_commit }}
           PRE: ${{ needs.collect.outputs.prerelease }}
         run: |
           set -euo pipefail
           chmod +x collected/snap_release_verify
           flag=0; [[ "$PRE" == true ]] && flag=1
-          collected/snap_release_verify collected/SHA256SUMS collected/SHA256SUMS.sig "$TAG" "$flag"
+          collected/snap_release_verify collected/SHA256SUMS collected/SHA256SUMS.sig "$TAG" "$flag" "$SOURCE"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         with:
           name: release-signed
@@ -204,15 +225,17 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           ID: ${{ needs.collect.outputs.release_id }}
-          SHA: ${{ github.sha }}
+          SOURCE: ${{ inputs.source_commit }}
         run: |
           set -euo pipefail
           chmod +x collected/snap_release_verify
           flag=0; [[ "$PRE" == true ]] && flag=1
           cmp collected/SHA256SUMS signed/SHA256SUMS
-          collected/snap_release_verify signed/SHA256SUMS signed/SHA256SUMS.sig "$TAG" "$flag"
+          collected/snap_release_verify signed/SHA256SUMS signed/SHA256SUMS.sig "$TAG" "$flag" "$SOURCE"
           gh api "repos/$REPO/releases/$ID" > rel.json
-          jq -e --arg sha "$SHA" '.draft == true and .target_commitish == $sha' rel.json > /dev/null || { echo "::error::the draft changed"; exit 1; }
+          jq -e '.draft == true' rel.json > /dev/null || { echo "::error::the draft changed"; exit 1; }
+          # still true at publish time: the commit is on a permitted branch and nobody has made the tag in the meantime
+          bash scripts/release_source_check.sh "$TAG" "$SOURCE"
           mkdir now
           jq -r '.assets[] | "\(.id) \(.name)"' rel.json | while read -r aid name; do
             gh api -H 'Accept: application/octet-stream' "repos/$REPO/releases/assets/$aid" > "now/$name"
@@ -227,6 +250,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           ID: ${{ needs.collect.outputs.release_id }}
+          SOURCE: ${{ inputs.source_commit }}
         run: |
           set -euo pipefail
           for f in SHA256SUMS SHA256SUMS.sig; do
@@ -234,4 +258,10 @@ jobs:
           done
           latest=false
           [[ "$PRE" == false && "$MAKE_LATEST" == true ]] && latest=true
+          # the tag is made here, at the source commit, so publishing the draft uses it instead of tagging the tip of main
+          gh api --method POST "repos/$REPO/git/refs" -f ref="refs/tags/$TAG" -f sha="$SOURCE" > /dev/null
           gh api --method PATCH "repos/$REPO/releases/$ID" -F draft=false -F prerelease="$PRE" -f make_latest="$latest" > /dev/null
+          # and it must really be there
+          tagged=$(gh api "repos/$REPO/git/ref/tags/$TAG" --jq .object.sha)
+          [[ "$tagged" == "$SOURCE" ]] || { echo "::error::the tag $TAG points at $tagged, not at the source commit $SOURCE"; exit 1; }
+          echo "published $TAG at $SOURCE"
