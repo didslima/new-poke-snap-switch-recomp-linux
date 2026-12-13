@@ -19,6 +19,7 @@ NEEDS = unittest.skipUnless(UT and Path(UT).is_file(), 'SNAP_UPDATER_TEST_BIN no
 if os.environ.get('SNAP_REQUIRE_OPENSSL') == '1' and not shutil.which('openssl'):
     raise RuntimeError('SNAP_REQUIRE_OPENSSL=1 but openssl is not installed')
 NEEDS_OPENSSL = unittest.skipUnless(shutil.which('openssl'), 'openssl not installed')
+SRC = 'a' * 40
 OK, NOCURL, NETWORK, TIMEOUT, HTTPERR, INTERRUPTED, TOOLARGE, IO = range(8)
 
 
@@ -55,7 +56,7 @@ class SigningInterop(unittest.TestCase):
     def make(self, tag='v1.5.0-linux.1', files=None, key=None):
         sums = Path(self.td) / 'SHA256SUMS'
         sig = Path(self.td) / 'SHA256SUMS.sig'
-        r = run(SIGN, 'sums', '--tag', tag, '--out', sums, *(files or [self.img, self.notes]))
+        r = run(SIGN, 'sums', '--tag', tag, '--source', SRC, '--out', sums, *(files or [self.img, self.notes]))
         self.assertEqual(r.returncode, 0, r.stderr)
         r = run(SIGN, 'sign', '--in', sums, '--out', sig, '--expect-pub', self.pub, env=sign_env(key or self.pem))
         return sums, sig, r
@@ -73,10 +74,23 @@ class SigningInterop(unittest.TestCase):
     def test_sums_file_format(self):
         sums, sig, _ = self.make('v1.5.0-linux.1-rc.2')
         lines = sums.read_text().split('\n')
-        self.assertEqual(lines[0], '# snap-linux-release 1 tag=v1.5.0-linux.1-rc.2 prerelease=1')
+        self.assertEqual(lines[0], '# snap-linux-release 2 tag=v1.5.0-linux.1-rc.2 prerelease=1 source=' + SRC)
         self.assertEqual(lines[-1], '')
         self.assertEqual(len(lines), 4)
         self.assertRegex(lines[1], r'^[0-9a-f]{64}  New-Pokemon-Snap-Linux-v1\.5\.0-linux\.1-x86_64\.AppImage$')
+
+    def test_a_source_commit_is_required_and_must_be_40_lowercase_hex(self):
+        out = Path(self.td) / 'S'
+        self.assertNotEqual(run(SIGN, 'sums', '--tag', 'v1.5.0-linux.1', '--out', out, self.img).returncode, 0)   # no --source at all
+        for bad in ('', 'a' * 39, 'a' * 41, 'A' * 40, 'g' * 40, 'main', 'HEAD', 'abc1234'):
+            self.assertNotEqual(run(SIGN, 'sums', '--tag', 'v1.5.0-linux.1', '--source', bad, '--out', out, self.img).returncode, 0, bad)
+
+    def test_the_signed_source_commit_cannot_be_swapped(self):
+        sums, sig, _ = self.make()
+        other = Path(self.td) / 'sums.other'
+        other.write_text(sums.read_text().replace('source=' + SRC, 'source=' + 'b' * 40))
+        self.assertEqual(self.verify(sums, sig, 'v1.5.0-linux.1', '0').returncode, 0)
+        self.assertEqual(self.verify(other, sig, 'v1.5.0-linux.1', '0').returncode, 1)
 
     def test_tampering_and_mismatches_fail(self):
         sums, sig, _ = self.make()
@@ -134,15 +148,15 @@ class SigningInterop(unittest.TestCase):
 
     def test_sums_tool_rejects_bad_input(self):
         out = Path(self.td) / 'S'
-        self.assertNotEqual(run(SIGN, 'sums', '--tag', 'v1.5.0', '--out', out, self.img).returncode, 0)
-        self.assertNotEqual(run(SIGN, 'sums', '--tag', 'v1.5.0-linux.1-rc1', '--out', out, self.img).returncode, 0)
-        self.assertNotEqual(run(SIGN, 'sums', '--tag', 'v1.5.0-linux.1', '--out', out, self.img, self.img).returncode, 0)   # duplicate name
+        self.assertNotEqual(run(SIGN, 'sums', '--tag', 'v1.5.0', '--source', SRC, '--out', out, self.img).returncode, 0)
+        self.assertNotEqual(run(SIGN, 'sums', '--tag', 'v1.5.0-linux.1-rc1', '--source', SRC, '--out', out, self.img).returncode, 0)
+        self.assertNotEqual(run(SIGN, 'sums', '--tag', 'v1.5.0-linux.1', '--source', SRC, '--out', out, self.img, self.img).returncode, 0)   # duplicate name
         bad = Path(self.td) / 'bad name.txt'
         bad.write_text('x')
-        self.assertNotEqual(run(SIGN, 'sums', '--tag', 'v1.5.0-linux.1', '--out', out, bad).returncode, 0)
+        self.assertNotEqual(run(SIGN, 'sums', '--tag', 'v1.5.0-linux.1', '--source', SRC, '--out', out, bad).returncode, 0)
         reserved = Path(self.td) / 'SHA256SUMS'
         reserved.write_text('x')
-        self.assertNotEqual(run(SIGN, 'sums', '--tag', 'v1.5.0-linux.1', '--out', out, reserved).returncode, 0)
+        self.assertNotEqual(run(SIGN, 'sums', '--tag', 'v1.5.0-linux.1', '--source', SRC, '--out', out, reserved).returncode, 0)
 
     def test_key_header_parsing(self):
         h = Path(self.td) / 'keys.h'

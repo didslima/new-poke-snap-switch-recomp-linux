@@ -7,7 +7,7 @@ Versions: `v1.5.0-linux.1-rc.1`, `-rc.2`, then `v1.5.0-linux.1`. A release candi
 ## 1. Before building
 
 - The branch to release (`release/…`) is reviewed and merged; CI is green on it ([ci.md](ci.md)); the known-failure list is unchanged or explained.
-- `.github/workflows/release.yml` is on `main` (GitHub starts a `workflow_dispatch` workflow only from the default branch's file), the three environments exist, and the rehearsal in [release-signing-setup.md](release-signing-setup.md#part-3-rehearsal-with-a-disposable-key-and-a-throw-away-tag) went as described. Until then no real release can be published.
+- `.github/workflows/release.yml`, `scripts/release_source_check.sh` and `.github/release-source-branches` are on `main` (GitHub starts a `workflow_dispatch` workflow only from the default branch's file), the three environments exist, and the rehearsal in [release-signing-setup.md](release-signing-setup.md#part-3-rehearsal-with-a-disposable-key-and-a-throw-away-tag) went as described. Until then no real release can be published.
 - `runtime/updater/release_keys.h` holds the production public key(s) (otherwise users' updaters cannot verify the release).
 - Pick the version string, for example `VER=1.5.0-linux.1-rc.1`. `scripts/build-appimage.sh` refuses anything that is not a release version unless `SNAP_DEV_BUILD=1`, which is for test builds only.
 
@@ -42,14 +42,21 @@ Record what you ran and on which GPU/driver in the release notes. Anything not r
 
 ## 4. Draft release and workflow
 
-1. Create a **draft** release that points at the release commit and holds only the AppImage:
-   `gh release create v$VER --draft --prerelease --target $(git rev-parse HEAD) --title "…" --notes-file notes.md dist/New-Pokemon-Snap-Linux-v$VER-x86_64.AppImage`
+0. Build from a **clean checkout of the release commit**: `scripts/build-appimage.sh` refuses modified tracked files and a project nested inside another git repository (untracked files such as `test-environment/` are ignored) and records the full commit SHA inside the AppImage (`snap-source-commit`). That commit must already be pushed and be on a branch listed in `.github/release-source-branches`. Note it: `SRC=$(git rev-parse HEAD)`.
+1. Create a **draft** release holding only the AppImage. It needs no tag and no commit target: the publish job creates the tag at `$SRC`:
+   `gh release create v$VER --draft --prerelease --title "…" --notes-file notes.md dist/New-Pokemon-Snap-Linux-v$VER-x86_64.AppImage`
    (omit `--prerelease` only for a stable release; the workflow checks the flag against the tag).
-2. Actions → **Release** → Run workflow on the release branch with `tag=v$VER`, `dry_run` **on**. The `collect` job prints `SHA256SUMS`; compare it with your own `sha256sum` **before** approving signing.
+2. Actions → **Release** → Run workflow on the default branch `main` (the only branch it can run from) with `tag=v$VER`, `source_commit=$SRC` and `dry_run` **on**. The `collect` job prints `SHA256SUMS`; compare it with your own `sha256sum` **before** approving signing.
 3. Approve the `release-signing` environment. The `sign` job signs, then verifies with the app's own verifier. Read its log.
 4. Run it again with `dry_run` **off**. A release candidate publishes after the signing approval; a **stable** release also waits for the separate `release-publish-stable` approval. `make_latest` stays off unless you choose it for a stable release; a release candidate can never be Latest.
 5. Afterwards, from an older install, `update-check --update-channel testing` should offer it (a stable release is offered on the default channel).
 
 If anything looks wrong at any step, delete the draft; nothing is public until the publish job runs.
 
-**If a run fails after it uploaded `SHA256SUMS` and `SHA256SUMS.sig`** (the publish step uploads them and then makes the draft public as a last call), the release is still a draft but now holds those two files, and `collect` refuses a draft with extra assets. Delete the two files from the draft (Releases, edit the draft) and run the workflow again; do not publish the draft by hand.
+**If the publish job fails part way** it has done, in this order: uploaded `SHA256SUMS` and `SHA256SUMS.sig` to the draft; created the tag at the source commit; turned the draft into a public release; checked the tag. Look at what exists before doing anything (`gh release view TAG --json isDraft,assets`; `gh api repos/OWNER/REPO/git/ref/tags/TAG`), then:
+
+- **Still a draft, no tag:** delete `SHA256SUMS` and `SHA256SUMS.sig` from the draft (`collect` refuses a draft holding anything but the AppImage) and run the workflow again.
+- **Still a draft, tag exists** (the failure came after the tag was created): do both of the above and also delete the tag, `gh api -X DELETE repos/OWNER/REPO/git/refs/tags/TAG`. `collect` and `publish` refuse a tag that already exists, so the re-run cannot start until it is gone. Check first that the tag really is the one this workflow made (it points at your `source_commit`).
+- **Already public:** do not re-run and do not delete the tag. If the tag-target check reported a wrong target, treat it as a bad release: take the release back to a draft and tell the maintainers, then repair it with a new tag number rather than moving a published tag.
+
+Never publish the draft by hand.

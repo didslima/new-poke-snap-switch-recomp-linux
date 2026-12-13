@@ -118,8 +118,9 @@ static std::string fake_appimage(const std::string &tag, size_t pad = 4096) {
     return s;
 }
 
+#define SRCF " source=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 static std::string sums_text(const std::string &tag, bool pre, const std::vector<std::pair<std::string, std::string>> &files) {
-    std::string t = "# snap-linux-release 1 tag=" + tag + " prerelease=" + (pre ? "1" : "0") + "\n";
+    std::string t = "# snap-linux-release 2 tag=" + tag + " prerelease=" + (pre ? "1" : "0") + " source=" + std::string(40, 'a') + "\n";
     for (auto &f : files) t += snap_util::sha256_hex(f.second.data(), f.second.size()) + "  " + f.first + "\n";
     return t;
 }
@@ -264,13 +265,14 @@ static void test_rfc8032() {
 
 static void test_sums_parser() {
     const std::string h(64, 'a');
-    const std::string hdr = "# snap-linux-release 1 tag=v1.5.0-linux.1 prerelease=0\n";
+    const std::string hdr = "# snap-linux-release 2 tag=v1.5.0-linux.1 prerelease=0" SRCF "\n";
     const std::string good = hdr + h + "  New-Pokemon-Snap-Linux-v1.5.0-linux.1-x86_64.AppImage\n" + std::string(64, 'b') + "  notes.txt\n";
     ReleaseSums s;
     std::string e;
     CHECK(parse_sums(good, &s, &e));
+    CHECK(s.source == std::string(40, 'a'));
     CHECK(s.tag == "v1.5.0-linux.1" && !s.prerelease && s.entries.size() == 2 && s.find("notes.txt") && !s.find("nope"));
-    CHECK(parse_sums("# snap-linux-release 1 tag=v1.5.0-linux.1-rc.1 prerelease=1\n" + h + "  a.bin\n", &s, &e) && s.prerelease);
+    CHECK(parse_sums("# snap-linux-release 2 tag=v1.5.0-linux.1-rc.1 prerelease=1" SRCF "\n" + h + "  a.bin\n", &s, &e) && s.prerelease);
 
     struct Bad { const char *why; std::string text; };
     const std::string e1 = h + "  a.bin\n";
@@ -281,15 +283,22 @@ static void test_sums_parser() {
         {"header only", hdr},
         {"second header", hdr + hdr + e1},
         {"header not first", e1 + hdr},
-        {"unknown format", "# snap-linux-release 2 tag=v1.5.0-linux.1 prerelease=0\n" + e1},
-        {"tag without v", "# snap-linux-release 1 tag=1.5.0-linux.1 prerelease=0\n" + e1},
-        {"old tag style", "# snap-linux-release 1 tag=v1.3.0-linux.1-rc1 prerelease=1\n" + e1},
-        {"no prerelease field", "# snap-linux-release 1 tag=v1.5.0-linux.1\n" + e1},
-        {"prerelease=2", "# snap-linux-release 1 tag=v1.5.0-linux.1 prerelease=2\n" + e1},
-        {"prerelease=true", "# snap-linux-release 1 tag=v1.5.0-linux.1 prerelease=true\n" + e1},
-        {"stable tag flagged prerelease", "# snap-linux-release 1 tag=v1.5.0-linux.1 prerelease=1\n" + e1},
-        {"rc tag flagged stable", "# snap-linux-release 1 tag=v1.5.0-linux.1-rc.1 prerelease=0\n" + e1},
-        {"extra header field", "# snap-linux-release 1 tag=v1.5.0-linux.1 prerelease=0 x=1\n" + e1},
+        {"old format 1", "# snap-linux-release 1 tag=v1.5.0-linux.1 prerelease=0 source=" + std::string(40, 'a') + "\n" + e1},
+        {"tag without v", "# snap-linux-release 2 tag=1.5.0-linux.1 prerelease=0" SRCF "\n" + e1},
+        {"old tag style", "# snap-linux-release 2 tag=v1.3.0-linux.1-rc1 prerelease=1" SRCF "\n" + e1},
+        {"no prerelease field", "# snap-linux-release 2 tag=v1.5.0-linux.1\n" + e1},
+        {"prerelease=2", "# snap-linux-release 2 tag=v1.5.0-linux.1 prerelease=2" SRCF "\n" + e1},
+        {"prerelease=true", "# snap-linux-release 2 tag=v1.5.0-linux.1 prerelease=true" SRCF "\n" + e1},
+        {"stable tag flagged prerelease", "# snap-linux-release 2 tag=v1.5.0-linux.1 prerelease=1" SRCF "\n" + e1},
+        {"rc tag flagged stable", "# snap-linux-release 2 tag=v1.5.0-linux.1-rc.1 prerelease=0" SRCF "\n" + e1},
+        {"extra header field", "# snap-linux-release 2 tag=v1.5.0-linux.1 prerelease=0" SRCF " x=1\n" + e1},
+        {"no source", "# snap-linux-release 2 tag=v1.5.0-linux.1 prerelease=0\n" + e1},
+        {"empty source", "# snap-linux-release 2 tag=v1.5.0-linux.1 prerelease=0 source=\n" + e1},
+        {"short source", "# snap-linux-release 2 tag=v1.5.0-linux.1 prerelease=0 source=" + std::string(39, 'a') + "\n" + e1},
+        {"long source", "# snap-linux-release 2 tag=v1.5.0-linux.1 prerelease=0 source=" + std::string(41, 'a') + "\n" + e1},
+        {"uppercase source", "# snap-linux-release 2 tag=v1.5.0-linux.1 prerelease=0 source=" + std::string(40, 'A') + "\n" + e1},
+        {"non-hex source", "# snap-linux-release 2 tag=v1.5.0-linux.1 prerelease=0 source=" + std::string(39, 'a') + "g\n" + e1},
+        {"source before prerelease", "# snap-linux-release 2 tag=v1.5.0-linux.1 source=" + std::string(40, 'a') + " prerelease=0\n" + e1},
         {"duplicate name", hdr + e1 + std::string(64, 'c') + "  a.bin\n"},
         {"duplicate line", hdr + e1 + e1},
         {"path with directory", hdr + h + "  sub/a.bin\n"},
@@ -310,7 +319,7 @@ static void test_sums_parser() {
         {"blank line", hdr + "\n" + e1},
         {"comment line", hdr + "# hello\n" + e1},
         {"trailing space in name", hdr + h + "  a.bin \n"},
-        {"CRLF", "# snap-linux-release 1 tag=v1.5.0-linux.1 prerelease=0\r\n" + e1},
+        {"CRLF", "# snap-linux-release 2 tag=v1.5.0-linux.1 prerelease=0" SRCF "\r\n" + e1},
         {"NUL byte", hdr + h + std::string("  a\0b\n", 6)},
         {"non-ASCII", hdr + h + "  \xc3\xa9.bin\n"},
         {"name with space", hdr + h + "  a b.bin\n"},
@@ -384,7 +393,7 @@ static void test_keys_and_rotation() {
         const KeySet only_k1 = keyset(k1.pub_hex.c_str(), nullptr);
         int found = 0;
         for (int i = 0; i < 400 && found < 3; i++) {
-            const std::string m = "# snap-linux-release 1 tag=" + tag + " prerelease=0\n" + std::string(64, 'a') + "  a" + std::to_string(i) + ".bin\n";
+            const std::string m = "# snap-linux-release 2 tag=" + tag + " prerelease=0" SRCF "\n" + std::string(64, 'a') + "  a" + std::to_string(i) + ".bin\n";
             if (ed25519_verify(forged, zero, m.data(), m.size())) {
                 found++;
                 CHECK(verify_release_sums(only_k1, m, std::string(reinterpret_cast<char *>(forged), 64), tag, false, nullptr).status == VerifyStatus::BadSignature);
@@ -416,7 +425,7 @@ static void test_keys_and_rotation() {
     CHECK(verify_release_sums(both, rcsums, k1.sign(rcsums), "v1.5.0-linux.1", false, nullptr).status == VerifyStatus::TagMismatch);
 
     // a correctly signed but malformed file is refused after the signature check
-    const std::string dup = "# snap-linux-release 1 tag=" + tag + " prerelease=0\n" + std::string(64, 'a') + "  a.bin\n" + std::string(64, 'b') + "  a.bin\n";
+    const std::string dup = "# snap-linux-release 2 tag=" + tag + " prerelease=0" SRCF "\n" + std::string(64, 'a') + "  a.bin\n" + std::string(64, 'b') + "  a.bin\n";
     CHECK(verify_release_sums(both, dup, k1.sign(dup), tag, false, nullptr).status == VerifyStatus::BadSums);
 }
 
@@ -606,7 +615,7 @@ static void test_flow_rejections() {
         const std::string name = appimage_asset_name("v1.5.0-linux.2");
         w.publish("v1.5.0-linux.2", false);
         const std::string h(64, 'a');
-        const std::string dup = "# snap-linux-release 1 tag=v1.5.0-linux.2 prerelease=0\n" + h + "  " + name + "\n" + h + "  " + name + "\n";
+        const std::string dup = "# snap-linux-release 2 tag=v1.5.0-linux.2 prerelease=0" SRCF "\n" + h + "  " + name + "\n" + h + "  " + name + "\n";
         w.fetch.routes[w.base("v1.5.0-linux.2") + kSumsAsset].body = dup;
         w.fetch.routes[w.base("v1.5.0-linux.2") + kSigAsset].body = w.key.sign(dup);
         w.list();

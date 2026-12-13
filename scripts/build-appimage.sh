@@ -4,6 +4,10 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+# An inherited GIT_DIR / GIT_WORK_TREE / GIT_INDEX_FILE ... would point every git call below at some other repository, past the checks that
+# decide which commit gets recorded. Drop all of git's repository-location variables; git then discovers the repository from ROOT_DIR alone.
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_NAMESPACE GIT_PREFIX GIT_CEILING_DIRECTORIES GIT_DISCOVERY_ACROSS_FILESYSTEM GIT_CONFIG GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT GIT_REPLACE_REF_BASE GIT_GRAFT_FILE GIT_SHALLOW_FILE GIT_IMPLICIT_WORK_TREE GIT_NO_REPLACE_OBJECTS GIT_QUARANTINE_PATH
 VERSION="${SNAP_LINUX_PORT_VERSION:-${SNAP_VERSION:-1.5.0-linux.1}}"
 BUILD_DIR="${SNAP_BUILD_DIR:-${ROOT_DIR}/build/cmake-partb}"
 OUT_DIR="${SNAP_DIST_DIR:-${ROOT_DIR}/dist}"
@@ -30,16 +34,57 @@ if [[ ! -x "${BIN_SRC}" ]]; then
   exit 1
 fi
 
-APPIMAGETOOL="${APPIMAGETOOL:-${HOME}/.cache/snap-appimage/appimagetool-x86_64.AppImage}"
-if [[ ! -x "${APPIMAGETOOL}" ]]; then
-  if command -v appimagetool >/dev/null 2>&1; then
-    APPIMAGETOOL="$(command -v appimagetool)"
-  else
-    echo "Downloading appimagetool-x86_64.AppImage to ${APPIMAGETOOL}..."
-    mkdir -p "$(dirname "${APPIMAGETOOL}")"
-    curl -fsSL -L "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage" -o "${APPIMAGETOOL}"
-    chmod +x "${APPIMAGETOOL}"
+# The source commit this AppImage is built from, recorded inside it (snap-source-commit) so the release workflow can check that the commit it is told
+# about is the one the file declares. It is the checkout's HEAD at packaging time; the script does not rebuild the binary it packages, so building from that commit is the maintainer's job. A release build must come from a clean TRACKED tree (untracked files such as test-environment/ are ignored): a
+# dirty tree has no commit that describes it. A dev build (SNAP_DEV_BUILD=1) may be dirty, and then records nothing, so it can never be released.
+# The checkout must BE the project: git's top level has to be this script's project root. A project folder nested inside some other repository would otherwise
+# be stamped with the outer repository's HEAD (and the outer repository's status would hide the project's own changes).
+SOURCE_COMMIT=""
+GIT_TOP="$(git -C "${ROOT_DIR}" rev-parse --show-toplevel 2>/dev/null || true)"
+if [[ -n "${GIT_TOP}" && "$(cd "${GIT_TOP}" && pwd -P)" == "$(cd "${ROOT_DIR}" && pwd -P)" ]]; then
+  if [[ -z "$(git -C "${ROOT_DIR}" status --porcelain --untracked-files=no)" ]]; then
+    SOURCE_COMMIT="$(git -C "${ROOT_DIR}" rev-parse HEAD)"
   fi
+elif [[ -n "${GIT_TOP}" ]]; then
+  echo "error: ${ROOT_DIR} is inside another git repository (${GIT_TOP}); a release AppImage must be built from a checkout whose top level is the project itself." >&2
+  [[ "${SNAP_DEV_BUILD:-0}" == "1" ]] || exit 2
+fi
+if [[ ! "${SOURCE_COMMIT}" =~ ^[0-9a-f]{40}$ ]]; then
+  SOURCE_COMMIT=""
+  if [[ "${SNAP_DEV_BUILD:-0}" != "1" ]]; then
+    echo "error: a release AppImage must be built from a git checkout with no modified tracked files (it records the full source commit). Commit or discard the changes, or set SNAP_DEV_BUILD=1 for a test build." >&2
+    exit 2
+  fi
+fi
+
+# appimagetool is run on the maintainer's machine and makes the file that gets signed, so it is a fixed, published release checked against a SHA-256
+# before it is ever executed (the old "continuous" download changed under us and was not checked). The digest is the one GitHub publishes for the
+# 1.9.1 asset; to move to another release, change both lines below together. APPIMAGETOOL=/path/to/tool is an explicit choice and is used as given.
+APPIMAGETOOL_VERSION="1.9.1"
+APPIMAGETOOL_SHA256="ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0"
+if [[ -n "${APPIMAGETOOL:-}" ]]; then
+  [[ -x "${APPIMAGETOOL}" ]] || { echo "error: APPIMAGETOOL=${APPIMAGETOOL} is not an executable file" >&2; exit 2; }
+  echo "Using appimagetool from APPIMAGETOOL (not checked against the pinned ${APPIMAGETOOL_VERSION} digest): ${APPIMAGETOOL}"
+else
+  APPIMAGETOOL="${HOME}/.cache/snap-appimage/appimagetool-${APPIMAGETOOL_VERSION}-x86_64.AppImage"
+  if [[ -e "${APPIMAGETOOL}" ]]; then
+    got="$(sha256sum "${APPIMAGETOOL}" | cut -d' ' -f1)"
+    [[ "${got}" == "${APPIMAGETOOL_SHA256}" ]] || { echo "error: ${APPIMAGETOOL} has SHA-256 ${got}, not the pinned ${APPIMAGETOOL_SHA256}. Delete it to download it again." >&2; exit 2; }
+  else
+    echo "Downloading appimagetool ${APPIMAGETOOL_VERSION} to ${APPIMAGETOOL}..."
+    mkdir -p "$(dirname "${APPIMAGETOOL}")"
+    tmp="$(mktemp "${APPIMAGETOOL}.XXXXXX")"
+    curl -fsSL -L "https://github.com/AppImage/appimagetool/releases/download/${APPIMAGETOOL_VERSION}/appimagetool-x86_64.AppImage" -o "${tmp}"
+    got="$(sha256sum "${tmp}" | cut -d' ' -f1)"
+    if [[ "${got}" != "${APPIMAGETOOL_SHA256}" ]]; then
+      rm -f "${tmp}"
+      echo "error: the downloaded appimagetool has SHA-256 ${got}, not the pinned ${APPIMAGETOOL_SHA256}; not using it." >&2
+      exit 2
+    fi
+    chmod +x "${tmp}"
+    mv "${tmp}" "${APPIMAGETOOL}"
+  fi
+  [[ -x "${APPIMAGETOOL}" ]] || chmod +x "${APPIMAGETOOL}"
 fi
 
 rm -rf "${APP_DIR}"
@@ -48,6 +93,10 @@ mkdir -p "${APP_DIR}/usr/bin" "${APP_DIR}/usr/lib" \
          "${APP_DIR}/usr/share/icons/hicolor/256x256/apps" \
          "${OUT_DIR}"
 
+if [[ -n "${SOURCE_COMMIT}" ]]; then
+  printf '%s\n' "${SOURCE_COMMIT}" > "${APP_DIR}/snap-source-commit"
+  chmod 644 "${APP_DIR}/snap-source-commit"
+fi
 cp -a "${BIN_SRC}" "${APP_DIR}/usr/bin/snap_boot_linux"
 chmod 755 "${APP_DIR}/usr/bin/snap_boot_linux"
 
