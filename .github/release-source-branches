@@ -1,0 +1,4 @@
+# The branches a release's source commit may come from (scripts/release_source_check.sh). Exact names, one per line, no patterns.
+# The commit must be the tip of one of these branches or an ancestor of it. Changing this list is a change to the release policy: it goes through a
+# reviewed pull request to main like any other workflow change (docs/release-signing-setup.md, "Source commit policy").
+release/v1.4.0
