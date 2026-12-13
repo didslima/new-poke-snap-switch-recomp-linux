@@ -364,7 +364,7 @@ if(UNIX AND NOT APPLE)
   add_test(NAME hid_linux COMMAND snap_hid_linux_test)
 
   # Whole-save backups, save import/export, zip profile backups: upstream's test bodies plus the "game holds the save" cases Windows-only there.
-  snap_os_test(snap_save_backup_linux_test tests/platform/save_backup_linux_test.cpp ${SNAP_LINUX_HLE_CORE_SOURCES} ${SNAP_LINUX_SAVE_SOURCES} runtime/os/perf.cpp runtime/os/linux/os_host_posix.cpp)
+  snap_os_test(snap_save_backup_linux_test tests/platform/save_backup_linux_test.cpp ${SNAP_LINUX_HLE_CORE_SOURCES} ${SNAP_LINUX_SAVE_SOURCES} host/linux/crash_linux.cpp runtime/os/perf.cpp runtime/os/linux/os_host_posix.cpp)
   target_include_directories(snap_save_backup_linux_test PRIVATE host)
   target_compile_options(snap_save_backup_linux_test PRIVATE -w)
   add_test(NAME save_backup_linux COMMAND snap_save_backup_linux_test)

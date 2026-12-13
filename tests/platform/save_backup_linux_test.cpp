@@ -3,6 +3,7 @@
 // Runs upstream v1.5.0's own test bodies (tests/hle/{save_port,save_backup,sync_backup}_tests.h, unchanged) and adds what those only run on Windows:
 // "a running game holds the save folder" through the same flock the game takes (hle_host_posix.cpp), in this process and from another one.
 // Every folder is under the temp directory; nothing reads or writes real user data.
+#include <poll.h>
 #include <signal.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -28,6 +29,7 @@
 #include "hle/save_gen.h"
 #include "hle/sync_backup.h"
 #include "linux/backups_linux.h"
+#include "linux/crash_linux.h"
 #include "linux/session_linux.h"
 
 namespace stdfs = std::filesystem;
@@ -389,6 +391,120 @@ inline void test_session_after_kill_and_clean_exit() {
   waitpid(pid, &st, 0);
   CHECK(!snap_linux::session_previous("").found);
   close(up[0]); close(up[1]);
+}
+
+// ---- a shutdown signal and the session marker (host/linux/crash_linux.cpp + session_linux.cpp, as the present loop in init_linux.cpp uses them) ----
+// Every wait below is bounded (poll with a deadline, waitpid with a deadline, then SIGKILL), so a broken handler fails the test and cannot hang CI.
+extern "C" void snap_fs_drain_for_exit(int ms);   // runtime/hle/fs.cpp: what every graceful exit calls, and it ends the session
+inline bool wait_readable(int fd, int ms) { struct pollfd p = {fd, POLLIN, 0}; return poll(&p, 1, ms) == 1 && (p.revents & POLLIN); }
+
+// Waits for `pid` for at most `ms`; kills it when it does not end in time. Returns waitpid's status, or -1 when it had to be killed.
+inline int reap_bounded(pid_t pid, int ms) {
+  int st = 0;
+  for (int i = 0; i < ms; ++i) {
+    const pid_t r = waitpid(pid, &st, WNOHANG);
+    if (r == pid) return st;
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  kill(pid, SIGKILL);
+  waitpid(pid, &st, 0);
+  return -1;
+}
+
+// A child that owns the marker with the normal signal handlers installed. `ready` is written once both are in place. In the graceful mode it then
+// does what the present loop does: poll check_present_exit, and on a request run snap_fs_drain_for_exit (which ends the session) and _Exit(code).
+// In the forced mode it does not poll (nobody honours the first request): it reports through `ready` when the handler has recorded it, then waits
+// to be forced out by the second one. Exit 9x means the child itself could not do its part.
+inline pid_t spawn_signal_game(bool graceful, int ready[2]) {
+  std::fflush(nullptr);
+  const pid_t pid = fork();
+  if (pid != 0) return pid;
+  close(ready[0]);
+  if (!snap_linux::install_signal_handlers(true)) _exit(91);
+  if (!snap_linux::session_begin()) _exit(92);
+  char c = 'r';
+  if (write(ready[1], &c, 1) != 1) _exit(93);
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+  for (;;) {
+    if (std::chrono::steady_clock::now() > deadline) _exit(94);
+    if (graceful) {
+      int code = 0;
+      if (snap_linux::check_present_exit(false, &code)) {
+        snap_fs_drain_for_exit(100);
+        std::fflush(nullptr);
+        std::_Exit(code);
+      }
+    } else if (snap_linux::shutdown_requested()) {
+      c = 'q';
+      if (write(ready[1], &c, 1) != 1) _exit(95);
+      // the second request ends this process inside the handler; the wait only has to outlast it
+      for (;;) { if (std::chrono::steady_clock::now() > deadline) _exit(96); std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+}
+
+// ONE SIGTERM from outside: the game leaves through the graceful path, so it exits 128 + SIGTERM and takes its marker with it.
+inline void test_session_one_sigterm_is_graceful() {
+  struct sigaction cur{};
+  if (sigaction(SIGTERM, nullptr, &cur) != 0 || (!(cur.sa_flags & SA_SIGINFO) && cur.sa_handler == SIG_IGN)) return;   // ignored here (nohup): the installer keeps SIG_IGN
+  const stdfs::path d = fresh("lx9_dir");
+  set_crash_dir(d);
+  int ready[2];
+  CHECK(pipe(ready) == 0);
+  const pid_t pid = spawn_signal_game(true, ready);
+  close(ready[1]);
+  char c = 0;
+  const bool up = wait_readable(ready[0], 10000) && read(ready[0], &c, 1) == 1 && c == 'r';
+  CHECK(up);
+  if (up) {
+    CHECK(stdfs::exists(d / "session.marker"));                       // the game owns it while it runs
+    CHECK(kill(pid, SIGTERM) == 0);                                   // exactly one
+  }
+  const int st = reap_bounded(pid, 15000);
+  if (!up) kill(pid, SIGKILL);
+  CHECK(st != -1 && WIFEXITED(st) && WEXITSTATUS(st) == 128 + SIGTERM);
+  CHECK(!stdfs::exists(d / "session.marker"));                        // removed by the drain, not left for the next start to report
+  CHECK(!snap_linux::session_previous("").found);
+  close(ready[0]);
+}
+
+// A SECOND request that arrives before the first was honoured forces the exit at once (nobody is polling): still 128 + SIGTERM, but the drain never
+// ran, so the marker stays and the next start reports an unclean session. The parent sends the second request only after the child reported that the
+// handler recorded the first, so the order does not depend on timing (two requests sent together can merge into one).
+inline void test_session_second_sigterm_forces_exit_and_keeps_marker() {
+  struct sigaction cur{};
+  if (sigaction(SIGTERM, nullptr, &cur) != 0 || (!(cur.sa_flags & SA_SIGINFO) && cur.sa_handler == SIG_IGN)) return;
+  const stdfs::path d = fresh("lx10_dir");
+  set_crash_dir(d);
+  int ready[2];
+  CHECK(pipe(ready) == 0);
+  const pid_t pid = spawn_signal_game(false, ready);
+  close(ready[1]);
+  char c = 0;
+  bool up = wait_readable(ready[0], 10000) && read(ready[0], &c, 1) == 1 && c == 'r';
+  CHECK(up);
+  bool recorded = false;
+  if (up) {
+    CHECK(kill(pid, SIGTERM) == 0);                                   // first: only recorded
+    c = 0;
+    recorded = wait_readable(ready[0], 10000) && read(ready[0], &c, 1) == 1 && c == 'q';
+    CHECK(recorded);
+    if (recorded) {
+      CHECK(stdfs::exists(d / "session.marker"));                     // still there: the first request alone ends nothing
+      CHECK(kill(pid, SIGTERM) == 0);                                 // second: forced out
+    }
+  }
+  const int st = reap_bounded(pid, 15000);
+  if (!recorded) kill(pid, SIGKILL);
+  CHECK(st != -1 && WIFEXITED(st) && WEXITSTATUS(st) == 128 + SIGTERM);
+  CHECK(stdfs::exists(d / "session.marker"));
+  const auto prev = snap_linux::session_previous("");
+  CHECK(prev.found && prev.unclean && !prev.running);                 // the owner is gone: the next start reports it
+  CHECK(has(snap_linux::session_notice(prev), "closed unexpectedly"));
+  snap_linux::session_acknowledge();
+  CHECK(!snap_linux::session_previous("").found);
+  close(ready[0]);
 }
 
 inline void test_session_stale_pid_torn_marker_and_switch() {
@@ -1135,6 +1251,8 @@ int main() {
       {"linux.backups_command", lx_test::test_backups_command},
       {"linux.session_marker", lx_test::test_session_marker_lifecycle},
       {"linux.session_kill_clean", lx_test::test_session_after_kill_and_clean_exit},
+      {"linux.session_one_sigterm_graceful", lx_test::test_session_one_sigterm_is_graceful},
+      {"linux.session_second_sigterm_forced", lx_test::test_session_second_sigterm_forces_exit_and_keeps_marker},
       {"linux.session_stale_torn_flagged", lx_test::test_session_stale_pid_torn_marker_and_switch},
       {"linux.restore_backup_command", lx_test::test_restore_backup_command},
       {"linux.restore_latest_skips_damaged", lx_test::test_restore_latest_skips_damaged_backups},
