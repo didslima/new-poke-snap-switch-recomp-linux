@@ -42,7 +42,7 @@ Record what you ran and on which GPU/driver in the release notes. Anything not r
 
 ## 4. Draft release and workflow
 
-0. Build from a **clean checkout of the release commit**: `scripts/build-appimage.sh` refuses modified tracked files (untracked files such as `test-environment/` are ignored) and records the full commit SHA inside the AppImage (`snap-source-commit`). That commit must already be pushed and be on a branch listed in `.github/release-source-branches`. Note it: `SRC=$(git rev-parse HEAD)`.
+0. Build from a **clean checkout of the release commit**: `scripts/build-appimage.sh` refuses modified tracked files and a project nested inside another git repository (untracked files such as `test-environment/` are ignored) and records the full commit SHA inside the AppImage (`snap-source-commit`). That commit must already be pushed and be on a branch listed in `.github/release-source-branches`. Note it: `SRC=$(git rev-parse HEAD)`.
 1. Create a **draft** release holding only the AppImage. It needs no tag and no commit target: the publish job creates the tag at `$SRC`:
    `gh release create v$VER --draft --prerelease --title "…" --notes-file notes.md dist/New-Pokemon-Snap-Linux-v$VER-x86_64.AppImage`
    (omit `--prerelease` only for a stable release; the workflow checks the flag against the tag).

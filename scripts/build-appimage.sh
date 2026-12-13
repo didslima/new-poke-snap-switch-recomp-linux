@@ -33,11 +33,17 @@ fi
 # The source commit this AppImage is built from, recorded inside it (snap-source-commit) so the release workflow can check that the commit it is told
 # about is the one the file declares. It is the checkout's HEAD at packaging time; the script does not rebuild the binary it packages, so building from that commit is the maintainer's job. A release build must come from a clean TRACKED tree (untracked files such as test-environment/ are ignored): a
 # dirty tree has no commit that describes it. A dev build (SNAP_DEV_BUILD=1) may be dirty, and then records nothing, so it can never be released.
+# The checkout must BE the project: git's top level has to be this script's project root. A project folder nested inside some other repository would otherwise
+# be stamped with the outer repository's HEAD (and the outer repository's status would hide the project's own changes).
 SOURCE_COMMIT=""
-if git -C "${ROOT_DIR}" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+GIT_TOP="$(git -C "${ROOT_DIR}" rev-parse --show-toplevel 2>/dev/null || true)"
+if [[ -n "${GIT_TOP}" && "$(cd "${GIT_TOP}" && pwd -P)" == "$(cd "${ROOT_DIR}" && pwd -P)" ]]; then
   if [[ -z "$(git -C "${ROOT_DIR}" status --porcelain --untracked-files=no)" ]]; then
     SOURCE_COMMIT="$(git -C "${ROOT_DIR}" rev-parse HEAD)"
   fi
+elif [[ -n "${GIT_TOP}" ]]; then
+  echo "error: ${ROOT_DIR} is inside another git repository (${GIT_TOP}); a release AppImage must be built from a checkout whose top level is the project itself." >&2
+  [[ "${SNAP_DEV_BUILD:-0}" == "1" ]] || exit 2
 fi
 if [[ ! "${SOURCE_COMMIT}" =~ ^[0-9a-f]{40}$ ]]; then
   SOURCE_COMMIT=""

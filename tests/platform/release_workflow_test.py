@@ -137,5 +137,27 @@ class ReleaseWorkflow(unittest.TestCase):
         for n in names:
             self.assertNotRegex(n, r'[*?\[\]]')
 
+    def test_the_step_that_opens_the_appimage_has_no_token_and_no_secret(self):
+        steps = [s for s in self.steps('collect') if 'appimage-commit' in s.get('run', '')]
+        self.assertEqual(len(steps), 1)
+        st = steps[0]
+        self.assertEqual(sorted(st.get('env', {})), ['SOURCE', 'TAG'])             # nothing else, in particular no GH_TOKEN
+        self.assertNotIn('github.token', str(st))
+        self.assertNotIn('secrets.', str(st))
+        self.assertNotIn('gh api', st['run'])                                       # and it makes no API call
+        self.assertNotIn('GH_TOKEN', st['run'])
+        # the step that does hold the token never opens the squashfs
+        for other in self.steps('collect'):
+            if 'GH_TOKEN' in other.get('env', {}):
+                self.assertNotIn('unsquashfs', other.get('run', ''))
+                self.assertNotIn('appimage-commit', other.get('run', ''))
+        # and the validation is still there, in order: the header check before the squashfs read, the comparison with the input after it
+        names = [s.get('name', '') for s in self.steps('collect')]
+        self.assertLess(names.index("Download and check the draft's assets"), names.index(st['name']))
+        self.assertLess(names.index(st['name']), names.index('Write SHA256SUMS'))
+        self.assertIn('[[ "$declared" == "$SOURCE" ]]', st['run'])
+        # no job-wide token in env that every step would inherit
+        self.assertNotIn('env', self.jobs['collect'])
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)

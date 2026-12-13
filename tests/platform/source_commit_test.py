@@ -85,6 +85,49 @@ class BuildScript(unittest.TestCase):
         self.assertIn('could not locate libSDL3', r.stderr)
         self.assertFalse(self.recorded().exists())
 
+    def nest(self):
+        """The project moved into a subfolder of another git repository (the outer one is the git top level; the project has no .git of its own)."""
+        outer = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, outer, True)
+        g = ['git', '-c', 'user.name=t', '-c', 'user.email=t@invalid']
+        sh('git', 'init', '-q', '-b', 'main', cwd=outer)
+        (outer / 'outer.txt').write_text('o\n')
+        sh(*g, 'add', 'outer.txt', cwd=outer)
+        sh(*g, 'commit', '-q', '-m', 'outer', cwd=outer)
+        inner = outer / 'project'
+        shutil.copytree(self.td, inner, ignore=shutil.ignore_patterns('.git'))
+        return outer, inner
+
+    def test_a_project_nested_in_another_repository_is_refused(self):
+        outer, inner = self.nest()
+        outer_head = sh('git', 'rev-parse', 'HEAD', cwd=outer).stdout.strip()
+        r = sh('bash', inner / 'scripts' / 'build-appimage.sh', cwd=inner, env=dict(self.env, SNAP_BUILD_DIR=str(inner / 'build'), SNAP_DIST_DIR=str(inner / 'dist')))
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn('inside another git repository', r.stderr)
+        self.assertFalse((inner / 'build' / 'appimage' / 'New-Pokemon-Snap-Recomp.AppDir' / 'snap-source-commit').exists())
+        self.assertNotEqual(outer_head, '')
+
+    def test_a_nested_dev_build_is_allowed_but_never_records_the_outer_commit(self):
+        outer, inner = self.nest()
+        r = sh('bash', inner / 'scripts' / 'build-appimage.sh', cwd=inner,
+               env=dict(self.env, SNAP_DEV_BUILD='1', SNAP_BUILD_DIR=str(inner / 'build'), SNAP_DIST_DIR=str(inner / 'dist')))
+        self.assertIn('could not locate libSDL3', r.stderr)
+        self.assertFalse((inner / 'build' / 'appimage' / 'New-Pokemon-Snap-Recomp.AppDir' / 'snap-source-commit').exists())
+
+    def test_a_symlinked_project_path_is_still_the_project(self):
+        link = Path(tempfile.mkdtemp()) / 'link'
+        self.addCleanup(shutil.rmtree, link.parent, True)
+        link.symlink_to(self.td)
+        r = sh('bash', link / 'scripts' / 'build-appimage.sh', cwd=link, env=dict(self.env, SNAP_BUILD_DIR=str(self.td / 'build')))
+        self.assertIn('could not locate libSDL3', r.stderr)
+        self.assertEqual(self.recorded().read_text(), self.head + '\n')
+
+    def test_a_dirty_tracked_file_is_still_refused_with_a_matching_root(self):
+        (self.td / 'scripts' / 'build-appimage.sh').write_text((self.td / 'scripts' / 'build-appimage.sh').read_text() + '\n# x\n')
+        r = sh('bash', self.td / 'scripts' / 'build-appimage.sh', cwd=self.td, env=self.env)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn('no modified tracked files', r.stderr)
+
     def test_no_git_checkout_is_refused(self):
         shutil.rmtree(self.td / '.git')
         r = self.build()

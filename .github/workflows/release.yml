@@ -91,7 +91,6 @@ jobs:
           echo "release_id=$id" >> "$GITHUB_OUTPUT"
       - name: Download and check the draft's assets
         env:
-          SOURCE: ${{ inputs.source_commit }}
           TAG: ${{ inputs.tag }}
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -116,7 +115,14 @@ jobs:
           h = open(p, 'rb').read(16)
           assert h[:4] == b'\x7fELF' and h[8:11] == b'AI\x02', 'not an AppImage (ELF with the type 2 marker)'
           PY
-          # the AppImage's own declaration of the commit it was built from, read out of its squashfs (it is never run)
+      # The uploaded AppImage is data from outside this repository's review, so the step that opens its squashfs gets NO token and no secret: only the tag and the
+      # requested commit. (The github.token is therefore not in this step's environment, and the checkout did not persist credentials.) The file is never run.
+      - name: Read the source commit the AppImage declares (no token, no secrets)
+        env:
+          SOURCE: ${{ inputs.source_commit }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
           sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends squashfs-tools
           declared=$(python3 scripts/release_sign.py appimage-commit --file "assets/New-Pokemon-Snap-Linux-$TAG-x86_64.AppImage")
           [[ "$declared" == "$SOURCE" ]] || { echo "::error::the AppImage declares source commit $declared, not the requested $SOURCE"; exit 1; }
