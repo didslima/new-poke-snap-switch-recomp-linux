@@ -160,10 +160,16 @@ def appimage_offset(path):
 def cmd_appimage_commit(a):
     """Prints the source commit recorded inside the AppImage (file snap-source-commit at the root of its squashfs), read without running it."""
     off = appimage_offset(a.file)
-    r = subprocess.run(['unsquashfs', '-o', str(off), '-cat', a.file, 'snap-source-commit'], capture_output=True, timeout=120)
-    if r.returncode != 0 or len(r.stdout) > 64:
-        die('the AppImage has no readable snap-source-commit file')
-    text = r.stdout.decode('ascii', 'replace')
+    # read at most 65 bytes of the file, then stop unsquashfs: a huge or sparse entry is never buffered
+    proc = subprocess.Popen(['unsquashfs', '-o', str(off), '-cat', a.file, 'snap-source-commit'], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    try:
+        data = proc.stdout.read(65)
+    finally:
+        proc.kill()
+        proc.wait(timeout=30)
+    if not data or len(data) > 64:
+        die('the AppImage has no readable snap-source-commit file, or it is too large')
+    text = data.decode('ascii', 'replace')
     if not re.fullmatch(r'[0-9a-f]{40}\n', text):
         die('snap-source-commit is not one full lowercase 40-hex commit SHA and a newline')
     print(text.strip())

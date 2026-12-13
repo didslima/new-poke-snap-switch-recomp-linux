@@ -52,34 +52,31 @@ Three environments, all in the repository that will publish releases (do the sam
 ```sh
 REPO=OWNER/REPO; UID_=<your numeric id>
 
-# signing: a required approval, only branches release/* and tags v*
+# signing: a required approval, and only runs of the default branch (main): the workflow can only be dispatched from main (see below)
 gh api -X PUT repos/$REPO/environments/release-signing --input - <<JSON
 {"reviewers":[{"type":"User","id":$UID_}],"prevent_self_review":false,
  "deployment_branch_policy":{"protected_branches":false,"custom_branch_policies":true}}
 JSON
-gh api -X POST repos/$REPO/environments/release-signing/deployment-branch-policies -f name='release/*' -f type=branch
-gh api -X POST repos/$REPO/environments/release-signing/deployment-branch-policies -f name='v*' -f type=tag
+gh api -X POST repos/$REPO/environments/release-signing/deployment-branch-policies -f name='main' -f type=branch
 
 # publishing a STABLE release: a second, separate approval
 gh api -X PUT repos/$REPO/environments/release-publish-stable --input - <<JSON
 {"reviewers":[{"type":"User","id":$UID_}],"prevent_self_review":false,
  "deployment_branch_policy":{"protected_branches":false,"custom_branch_policies":true}}
 JSON
-gh api -X POST repos/$REPO/environments/release-publish-stable/deployment-branch-policies -f name='release/*' -f type=branch
-gh api -X POST repos/$REPO/environments/release-publish-stable/deployment-branch-policies -f name='v*' -f type=tag
+gh api -X POST repos/$REPO/environments/release-publish-stable/deployment-branch-policies -f name='main' -f type=branch
 
 # publishing a RELEASE CANDIDATE: no extra approval (the signing approval still applies to every run)
 gh api -X PUT repos/$REPO/environments/release-publish-rc --input - <<JSON
 {"deployment_branch_policy":{"protected_branches":false,"custom_branch_policies":true}}
 JSON
-gh api -X POST repos/$REPO/environments/release-publish-rc/deployment-branch-policies -f name='release/*' -f type=branch
-gh api -X POST repos/$REPO/environments/release-publish-rc/deployment-branch-policies -f name='v*' -f type=tag
+gh api -X POST repos/$REPO/environments/release-publish-rc/deployment-branch-policies -f name='main' -f type=branch
 ```
 
 What each setting means:
 
 - **Required reviewers.** The job waits until a listed person approves it in the Actions UI. With one maintainer that is you (GitHub allows it while `prevent_self_review` is false). If a second trusted person exists, add them and set `prevent_self_review` to `true`; then you cannot approve your own run.
-- **Deployment branches and tags.** A job that names the environment is only allowed to run for a ref that matches: `release/*` branches or `v*` tags. A run dispatched from `main`, from a pull-request branch or from any other branch is refused before the secret is available. **This rule, with branch protection, is what stops someone from signing arbitrary code**: the signing job runs `scripts/release_sign.py` from the commit it was dispatched on.
+- **Deployment branches.** A job that names the environment is only allowed to run for a ref that matches: here only `main`. A run dispatched from any other branch (a pull-request branch, a branch with an edited copy of the workflow) or from a tag is refused by GitHub before the secret is available. `release.yml` also refuses to start anywhere but the default branch, but that check is inside the file, so a modified copy on another branch could delete it: the **environment rule and branch protection on `main` (reviewed merges only) are the real guard**, because they decide what code can ever reach the signing key. The AppImage's source commit is a different thing and may come from `release/*` (see "Source commit policy").
 - **Stable needs two approvals.** `release-signing` approves the signature; `release-publish-stable` separately approves making it public. A release candidate needs only the signing approval, and an RC can never become the Latest release.
 - Names are fixed in the workflow: `release-signing`, `release-publish-stable`, `release-publish-rc`. Do not rename them.
 
@@ -168,7 +165,7 @@ Only continue when every step behaved as described. If something differs, stop a
 
 Only after Part 3, and only on the real repository.
 
-1. `release.yml` (and the scripts, updater sources and `third_party/monocypher` it builds the verifier from) must be on the **default branch `main`** before a real release can be dispatched: GitHub only starts a `workflow_dispatch` workflow from the default branch. Merging a PR into `release/*` (for example PR #3) does not do this. Bring them to `main` with their own reviewed PR. Because the run is on `main`, the draft release's target commit must be the current tip of `main` (the workflow checks `target_commitish == github.sha`).
+1. `release.yml` (and the scripts, updater sources and `third_party/monocypher` it builds the verifier from) must be on the **default branch `main`** before a real release can be dispatched: GitHub only starts a `workflow_dispatch` workflow from the default branch. Merging a PR into `release/*` (for example PR #3) does not do this. Bring them to `main` with their own reviewed PR. The draft release needs no target: the publish job creates the tag at `source_commit` (Source commit policy).
 2. Put the two **public** hex strings in `runtime/updater/release_keys.h` and commit through a normal reviewed change:
 
    ```cpp
@@ -233,16 +230,22 @@ Every release names the commit it was built from, `source_commit`, and the workf
 
 1. The commit exists in this repository and is a full 40-character lowercase SHA.
 2. It is the tip of, or an ancestor of the tip of, a branch **listed in `.github/release-source-branches`** (exact names, one per line, no patterns). Today that is `release/v1.4.0`, because that is where this project's release tags already live: `v1.3.0-linux.1-rc1`, `v1.3.0-linux.31` and `v1.4.0-linux.1` are all on it (and none on `main`, which has diverged from it). The 1.5.0 work reaches that branch through PR #3. The list lives on `main`, so adding a branch is a reviewed pull request, not a workflow input.
-3. The tag does not exist yet. Re-checked after the last approval, immediately before it is made.
-4. The AppImage itself declares the same commit: `scripts/build-appimage.sh` writes it to `snap-source-commit` in the AppDir, and the `collect` job reads it back out of the squashfs with `unsquashfs` (the file is never run). A dirty tracked tree cannot be built as a release, so the recorded commit describes the files that were built.
+3. The tag does not exist yet. Checked in `collect`, and again in `publish` after the last approval (a window of seconds before the tag is created).
+4. The AppImage itself declares the same commit: `scripts/build-appimage.sh` writes it to `snap-source-commit` in the AppDir, and the `collect` job reads it back out of the squashfs with `unsquashfs` (the file is never run). The build script refuses to package when tracked files are modified, so the recorded commit is the checkout's `HEAD` when the AppImage was packaged. It does not prove the prebuilt binary, generated code or libraries it packages were compiled from that commit (they are not rebuilt by the script).
 5. The commit is in the signed header of `SHA256SUMS` (`source=`), and the verifier the workflow builds from `main` checks it against the input after signing and again before publishing.
 6. The publish job (after the `release-publish-stable` or `release-publish-rc` approval) creates `refs/tags/<tag>` at exactly `source_commit`, publishes the draft, and checks the tag points there.
 
-The workflow only runs from the default branch (`main`), because GitHub requires that; its own code is therefore always the reviewed code of `main`, whatever branch the AppImage was built from.
+The workflow runs only from `main`: GitHub starts a dispatch workflow from the default branch's file, `collect` refuses any other ref, and the three environments admit only `main` (Part 2). Its own code is therefore the reviewed code of `main`, whatever branch the AppImage was built from. (Anyone with write access can dispatch a modified copy from another branch; only the environment rule and branch protection stop that from reaching the key.)
 
 ### What the source commit does and does not prove
 
 The signature authenticates **the maintainer's declaration** of the source commit, and the checks above make that declaration consistent (the file, the signed record, the tag and the input all name the same commit, which is on a permitted branch). It does **not** independently prove a reproducible compilation: the AppImage contains code generated from the maintainer's own game dump, which must never be on a CI runner, so nobody else, including this workflow, can rebuild it and compare. Someone with the signing key and the approvals can still declare a commit that is not what they compiled. Treat the tag as "the source the maintainer says this was built from", reviewable in the repository, not as a build attestation.
+
+### If a publish run fails half way
+
+`publish` uploads `SHA256SUMS` and `SHA256SUMS.sig` to the draft, then creates the tag at `source_commit`, then publishes the draft. After a failure, check the state before re-running: delete `SHA256SUMS` and `SHA256SUMS.sig` from the draft (collect refuses a draft that holds anything but the AppImage), and delete the tag if it was created but the release is still a draft (`gh api -X DELETE repos/OWNER/REPO/git/refs/tags/TAG`; the source check refuses an existing tag). If the release is already public, do not re-run: the tag-target check at the end only reports.
+
+Releases made with this workflow carry `SHA256SUMS` format 2. An updater that only knows format 1 reports "missing or unsupported header" for them; the Linux updater has not shipped in a release yet (v1.4.0-linux.1 has none), so no installed build is affected.
 
 ## What this does not cover
 
