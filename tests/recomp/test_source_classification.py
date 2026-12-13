@@ -114,6 +114,17 @@ class Scanner(unittest.TestCase):
         self.assertEqual(self.scan_text('int MY_WIN32_FLAG; int HANDLER;\n'), {})
 
 
+class ReviewedSwitches(unittest.TestCase):
+    """The two reviewed exemptions are exactly that: the listed token in the listed file, nothing wider."""
+
+    def test_the_exemptions_hide_only_the_reviewed_token(self):
+        for rel, token in (('runtime/audio/audio_null.cpp', '_WIN32'), ('runtime/hle/input_core.cpp', 'pragma comment')):
+            with self.subTest(rel):
+                self.assertEqual(set(sc._direct(ROOT / rel)), {token})          # the file mentions that one Windows-only thing and no other
+                self.assertEqual(sc._REVIEWED_SWITCHES[rel], {token})
+                self.assertEqual(sc.scan(rel), {})                              # so it is not reported ...
+
+
 class RealTree(unittest.TestCase):
     def test_manifest_matches_the_tree(self):
         msgs = sc.problems(sc.load_manifest(), sc.game_sources(), sc.windows_build_set())
