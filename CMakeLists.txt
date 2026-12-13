@@ -315,6 +315,26 @@ if(UNIX AND NOT APPLE)
   target_link_libraries(snap_init_linux_test PRIVATE snap_nvn_renderer_linux)
   add_test(NAME init_linux COMMAND snap_init_linux_test)
 
+  # The session marker over the runner's whole lifecycle (docs/crash-resume.md): the runner is compiled here WITH the AOT code path (SNAP_LINUX_HAS_AOT) against
+  # synthetic ELFs, so `run --stop-after-init`, a refused `run`, a loader::load() failure and the signal cases are the real code. The two archives only have to
+  # pass the preflight archive check (tests/platform/session_abi_*.c); they are never linked.
+  add_library(snap_session_abi_main STATIC tests/platform/session_abi_main.c)
+  add_library(snap_session_abi_sdk STATIC tests/platform/session_abi_sdk.c)
+  snap_os_test(snap_session_lifecycle_linux_test tests/platform/session_lifecycle_linux_test.cpp
+               host/linux/runner_linux.cpp host/linux/preflight_linux.cpp host/elf_check.cpp host/linux/prepare_inputs_linux.cpp runtime/util/sha256.cpp ${SNAP_LINUX_UPDATER_SOURCES}
+               host/linux/init_linux.cpp host/linux/crash_linux.cpp host/linux/hooks_mods_stub.cpp host/linux/window_sdl3.cpp
+               host/loader.cpp host/hooks.cpp host/guest_tls_hooks.cpp host/mods/drpfast.cpp host/mods/uipace.cpp
+               host/mods/photoexport.cpp host/linux/photoexport_posix.cpp
+               ${SNAP_LINUX_SAVE_SOURCES}
+               host/abi_audio.cpp generated/unimplemented.cpp generated/boot/nvn_bridge.cpp)
+  target_compile_definitions(snap_session_lifecycle_linux_test PRIVATE SNAP_LINUX_HAS_AOT=1)
+  target_include_directories(snap_session_lifecycle_linux_test PRIVATE host)
+  target_compile_options(snap_session_lifecycle_linux_test PRIVATE -w)
+  target_link_libraries(snap_session_lifecycle_linux_test PRIVATE snap_nvn_renderer_linux)
+  add_dependencies(snap_session_lifecycle_linux_test snap_session_abi_main snap_session_abi_sdk)
+  add_test(NAME session_lifecycle_linux
+    COMMAND snap_session_lifecycle_linux_test $<TARGET_FILE:snap_session_abi_main> $<TARGET_FILE:snap_session_abi_sdk>)
+
   # Mod pack order and conflicts (runtime/mods/mods_core.cpp): upstream's own test bodies, plus the Linux `--mods` command.
   add_executable(snap_mods_linux_test tests/mods/mods_tests.cpp runtime/mods/mods_core.cpp runtime/hle/zip_read.cpp)
   target_include_directories(snap_mods_linux_test PRIVATE runtime)
