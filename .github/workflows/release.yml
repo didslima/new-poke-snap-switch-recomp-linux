@@ -3,9 +3,10 @@
 # The AppImage is built on the maintainer's machine, not here: it needs the game's generated code and AOT libraries, which are made from a game dump and
 # must never be on a CI runner. The maintainer uploads the AppImage to a DRAFT release with the tag, then starts this workflow by hand. Three jobs:
 #
-#   collect  no secrets, no environment. Checks the source commit (exists, on a permitted branch, the tag is new), the draft's assets, that the AppImage
-#            itself declares that source commit, builds the verifier from this commit, writes SHA256SUMS (its signed header names the source commit).
-#   sign     environment `release-signing`: runs only after a required reviewer approves, on an allowed branch/tag. The ONLY job that can read
+#   collect  no secrets, no environment. Checks the source commit (exists, on a permitted branch, the tag is new) and the draft's assets, writes SHA256SUMS
+#            (its signed header names the source commit).
+#   inspect  no secrets, no environment, read-only token. The only job that opens the AppImage's squashfs, to read the commit the file declares.
+#   sign     needs inspect's answer to equal the requested commit; builds its own verifier. Environment `release-signing`: runs only after a required reviewer approves, on an allowed branch/tag. The ONLY job that can read
 #            SNAP_RELEASE_SIGNING_KEY, and only in its signing step. Signs SHA256SUMS, then verifies the signature with the app's own embedded keys.
 #   publish  environment `release-publish-stable` (required reviewers: a second, separate approval) or `release-publish-rc`. Re-verifies everything, then
 #            creates the tag AT THE SOURCE COMMIT (never at main), uploads SHA256SUMS and SHA256SUMS.sig and publishes the draft. Skipped when dry_run is true.
@@ -115,25 +116,6 @@ jobs:
           h = open(p, 'rb').read(16)
           assert h[:4] == b'\x7fELF' and h[8:11] == b'AI\x02', 'not an AppImage (ELF with the type 2 marker)'
           PY
-      # The uploaded AppImage is data from outside this repository's review, so the step that opens its squashfs gets NO token and no secret: only the tag and the
-      # requested commit. (The github.token is therefore not in this step's environment, and the checkout did not persist credentials.) The file is never run.
-      - name: Read the source commit the AppImage declares (no token, no secrets)
-        env:
-          SOURCE: ${{ inputs.source_commit }}
-          TAG: ${{ inputs.tag }}
-        run: |
-          set -euo pipefail
-          sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends squashfs-tools
-          declared=$(python3 scripts/release_sign.py appimage-commit --file "assets/New-Pokemon-Snap-Linux-$TAG-x86_64.AppImage")
-          [[ "$declared" == "$SOURCE" ]] || { echo "::error::the AppImage declares source commit $declared, not the requested $SOURCE"; exit 1; }
-          echo "the AppImage declares source commit $declared"
-      - name: Build the verifier from this commit
-        run: |
-          set -euo pipefail
-          gcc -O2 -c third_party/monocypher/monocypher.c -o monocypher.o
-          gcc -O2 -c third_party/monocypher/monocypher-ed25519.c -o monocypher-ed25519.o
-          g++ -std=c++20 -O2 scripts/release_verify.cpp runtime/updater/verify.cpp runtime/updater/sums.cpp runtime/updater/version.cpp \
-              monocypher.o monocypher-ed25519.o -o snap_release_verify
       - name: Write SHA256SUMS
         env:
           TAG: ${{ inputs.tag }}
@@ -142,19 +124,59 @@ jobs:
           set -euo pipefail
           python3 scripts/release_sign.py sums --tag "$TAG" --source "$SOURCE" --out SHA256SUMS assets/*
           cat SHA256SUMS
+      # Two artifacts. The inspect job gets only the AppImage; sign and publish get the checksums and the same files (and re-check every hash).
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: release-appimage
+          path: assets/*
+          if-no-files-found: error
+          retention-days: 7
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         with:
           name: release-collected
           path: |
             SHA256SUMS
-            snap_release_verify
             assets/*
           if-no-files-found: error
           retention-days: 7
 
+  # The only job that opens the uploaded AppImage's squashfs (unsquashfs). The file comes from outside this repository's review, so this job holds nothing worth
+  # stealing: a read-only repository token (no contents: write), no secret, no environment, and it uploads no artifact. Its one result is a job output, a string
+  # that sign and publish validate themselves (40 lowercase hex, equal to the requested commit) before trusting it. The AppImage is never run. Even a fully
+  # compromised unsquashfs here cannot reach the signing key, the verifier (built later, in the jobs that use it, from their own checkout) or SHA256SUMS
+  # (sign and publish re-hash the files they sign and publish).
+  inspect:
+    name: Inspect the AppImage (no secrets, no write token)
+    needs: collect
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      declared: ${{ steps.read.outputs.declared }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          name: release-appimage
+          path: appimage
+      - name: Install squashfs-tools
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends squashfs-tools
+      - name: Read the source commit the AppImage declares
+        id: read
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          declared=$(python3 scripts/release_sign.py appimage-commit --file "appimage/New-Pokemon-Snap-Linux-$TAG-x86_64.AppImage")
+          echo "the AppImage declares source commit $declared"
+          echo "declared=$declared" >> "$GITHUB_OUTPUT"
+
   sign:
     name: Sign (needs approval)
-    needs: collect
+    needs: [collect, inspect]
     runs-on: ubuntu-22.04
     timeout-minutes: 10
     environment: release-signing
@@ -168,6 +190,14 @@ jobs:
         with:
           name: release-collected
           path: collected
+      - name: Check what the inspect job reported against the requested commit
+        env:
+          DECLARED: ${{ needs.inspect.outputs.declared }}
+          SOURCE: ${{ inputs.source_commit }}
+        run: |
+          set -euo pipefail
+          [[ "$DECLARED" =~ ^[0-9a-f]{40}$ && "$SOURCE" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::the inspect job did not report a full commit SHA"; exit 1; }
+          [[ "$DECLARED" == "$SOURCE" ]] || { echo "::error::the AppImage declares source commit $DECLARED, not the requested $SOURCE"; exit 1; }
       - name: Check that the checksums still match the files
         run: |
           set -euo pipefail
@@ -175,6 +205,13 @@ jobs:
           # SHA256SUMS lists the assets by name; check them as they are now (and that nothing else is in the folder)
           tail -n +2 SHA256SUMS | (cd assets && sha256sum --check --strict -)
           test "$(tail -n +2 SHA256SUMS | wc -l)" = "$(ls assets | wc -l)"
+      - name: Build the verifier from this job's own checkout
+        run: |
+          set -euo pipefail
+          gcc -O2 -c third_party/monocypher/monocypher.c -o monocypher.o
+          gcc -O2 -c third_party/monocypher/monocypher-ed25519.c -o monocypher-ed25519.o
+          g++ -std=c++20 -O2 scripts/release_verify.cpp runtime/updater/verify.cpp runtime/updater/sums.cpp runtime/updater/version.cpp \
+              monocypher.o monocypher-ed25519.o -o snap_release_verify
       - name: Sign SHA256SUMS
         env:
           SNAP_RELEASE_SIGNING_KEY: ${{ secrets.SNAP_RELEASE_SIGNING_KEY }}
@@ -191,9 +228,8 @@ jobs:
           PRE: ${{ needs.collect.outputs.prerelease }}
         run: |
           set -euo pipefail
-          chmod +x collected/snap_release_verify
           flag=0; [[ "$PRE" == true ]] && flag=1
-          collected/snap_release_verify collected/SHA256SUMS collected/SHA256SUMS.sig "$TAG" "$flag" "$SOURCE"
+          ./snap_release_verify collected/SHA256SUMS collected/SHA256SUMS.sig "$TAG" "$flag" "$SOURCE"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         with:
           name: release-signed
@@ -205,7 +241,7 @@ jobs:
 
   publish:
     name: Publish (needs approval for stable)
-    needs: [collect, sign]
+    needs: [collect, inspect, sign]
     if: ${{ !inputs.dry_run }}
     runs-on: ubuntu-22.04
     timeout-minutes: 20
@@ -224,8 +260,16 @@ jobs:
         with:
           name: release-signed
           path: signed
+      - name: Build the verifier from this job's own checkout
+        run: |
+          set -euo pipefail
+          gcc -O2 -c third_party/monocypher/monocypher.c -o monocypher.o
+          gcc -O2 -c third_party/monocypher/monocypher-ed25519.c -o monocypher-ed25519.o
+          g++ -std=c++20 -O2 scripts/release_verify.cpp runtime/updater/verify.cpp runtime/updater/sums.cpp runtime/updater/version.cpp \
+              monocypher.o monocypher-ed25519.o -o snap_release_verify
       - name: Verify again, against the draft as it is now
         env:
+          DECLARED: ${{ needs.inspect.outputs.declared }}
           TAG: ${{ inputs.tag }}
           PRE: ${{ needs.collect.outputs.prerelease }}
           GH_TOKEN: ${{ github.token }}
@@ -234,10 +278,10 @@ jobs:
           SOURCE: ${{ inputs.source_commit }}
         run: |
           set -euo pipefail
-          chmod +x collected/snap_release_verify
+          [[ "$DECLARED" =~ ^[0-9a-f]{40}$ && "$DECLARED" == "$SOURCE" ]] || { echo "::error::the inspect job's result does not match the requested commit"; exit 1; }
           flag=0; [[ "$PRE" == true ]] && flag=1
           cmp collected/SHA256SUMS signed/SHA256SUMS
-          collected/snap_release_verify signed/SHA256SUMS signed/SHA256SUMS.sig "$TAG" "$flag" "$SOURCE"
+          ./snap_release_verify signed/SHA256SUMS signed/SHA256SUMS.sig "$TAG" "$flag" "$SOURCE"
           gh api "repos/$REPO/releases/$ID" > rel.json
           jq -e '.draft == true' rel.json > /dev/null || { echo "::error::the draft changed"; exit 1; }
           # still true at publish time: the commit is on a permitted branch and nobody has made the tag in the meantime
