@@ -1,4 +1,4 @@
-# Release: checksum, sign and publish a release of the Linux port. PREPARED, NOT YET RUN ON GITHUB (docs/release-signing-setup.md, docs/updates.md).
+# Release: checksum, sign and publish a release of the Linux port. Rehearsed end to end on a throw-away repository with disposable keys (docs/release-signing-setup.md, docs/updates.md); never yet run with the production key.
 #
 # The AppImage is built on the maintainer's machine, not here: it needs the game's generated code and AOT libraries, which are made from a game dump and
 # must never be on a CI runner. The maintainer uploads the AppImage to a DRAFT release with the tag, then starts this workflow by hand. Three jobs:
