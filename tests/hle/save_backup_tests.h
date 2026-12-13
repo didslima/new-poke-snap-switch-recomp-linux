@@ -60,11 +60,12 @@ inline void test_prune_and_off() {
   CHECK(!made.empty());
   // distinct names need distinct seconds: write the launch backups by hand-made folders with older stamps
   const stdfs::path br = sb::backup_root(u8(root));
+  // (valid copies of the import backup: a folder that holds no loadable save is not counted as a backup any more, see test_prune_policy in
+  // save_backup_policy_tests.h)
   for (int i = 0; i < 4; ++i) {
     char nm[40];
     snprintf(nm, sizeof nm, "2026010%d-120000-launch", i + 1);
-    stdfs::create_directories(br / nm / kUid);
-    put(br / nm / kUid / "CURRENT", "x");
+    stdfs::copy(br / made, br / nm, stdfs::copy_options::recursive);
   }
   put_version(root, 41);
   CHECK(sb::make(u8(root), "launch", &made, &err, 2));   // keeps the 2 newest launch backups

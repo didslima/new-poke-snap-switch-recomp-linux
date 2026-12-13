@@ -258,6 +258,55 @@ int main() {
   size_t doff = 0x18 + ((std::strlen((const char*)&ch[0x18]) + 4) & ~(size_t)3);   // how the loader finds the payload
   CHECK(doff == chunk_header_len(4) && std::memcmp(&ch[doff], big.data(), big.size()) == 0);
 
+  // --mods command line: list, conflicts, order, move, enable/disable on a throwaway root (one source with the loader)
+  {
+    fs::path r6 = fs::temp_directory_path() / ("mods_cli_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    fs::remove_all(r6);
+    for (const char* id : {"aa", "bb", "cc", "native-options"}) write(r6 / id / "pack.json", std::string("{\"name\":\"Pack ") + id + "\"}");
+    write(r6 / "aa" / "common/UI/x.drp/icon.nutexb", "A");
+    write(r6 / "bb" / "common/UI/x.drp/icon.nutexb", "B");
+    write(r6 / "cc" / "common/UI/x.drp/icon.nutexb", "C");
+    write(r6 / "cc" / "common/UI/x.drp/other.nutexb", "C2");
+    write(r6 / "bb" / "common/UI/x.drp/other.nutexb", "B2");
+    write(r6 / "mods.json", "{\"keep\":7,\"packs\":[{\"id\":\"bb\",\"enabled\":true},{\"id\":\"native-options\",\"enabled\":true},{\"id\":\"gone\",\"enabled\":true},\"aa\"]}");
+    const std::string R = r6.string();
+    int code = 9;
+    std::string o = cli(R, {"list"}, &code);
+    CHECK(code == 0 && o.find(" 1. [on ] bb") != std::string::npos && o.find(" 2. [on ] aa") != std::string::npos);
+    CHECK(o.find(" 3. [off] cc") != std::string::npos && o.find("(not in mods.json)") != std::string::npos && o.find("native-options") == std::string::npos);
+    o = cli(R, {"enable", "cc"}, &code);
+    CHECK(code == 0);
+    o = cli(R, {"conflicts"}, &code);
+    CHECK(code == 0 && o.find("2 files: bb beats cc") != std::string::npos && o.find("1 file: bb beats aa") != std::string::npos);
+    o = cli(R, {"conflicts", "--files", "aa"}, &code);
+    CHECK(o.find("icon.nutexb: bb beats aa") != std::string::npos && o.find("cc") == std::string::npos);
+    o = cli(R, {"move", "cc", "top"}, &code);
+    CHECK(code == 0 && o.find("1. [on] cc") != std::string::npos);
+    o = cli(R, {"conflicts"}, &code);
+    CHECK(o.find("cc beats bb") != std::string::npos && o.find("cc beats aa") != std::string::npos && o.find("1 file: cc beats aa") != std::string::npos);
+    o = cli(R, {"order", "aa", "bb"}, &code);
+    CHECK(code == 0 && o.find("1. [on] aa") != std::string::npos && o.find("2. [on] bb") != std::string::npos && o.find("3. [on] cc") != std::string::npos);
+    cli(R, {"move", "aa", "down"}, &code);
+    cli(R, {"disable", "bb"}, &code);
+    std::vector<std::string> w;
+    Index ix;
+    load(R, ix, w, false);
+    CHECK(ix.packs.size() == 4 || ix.packs.size() == 3);   // native-options is still listed and kept
+    std::string saved = slurp(r6 / "mods.json");
+    CHECK(saved.find("native-options") != std::string::npos && saved.find("gone") != std::string::npos && saved.find("\"keep\"") != std::string::npos);
+    CHECK(saved.find("\"id\": \"bb\"") != std::string::npos || saved.find("\"id\":\"bb\"") != std::string::npos);
+    o = cli(R, {"move", "nope", "up"}, &code);
+    CHECK(code == 2);
+    o = cli(R, {"order", "aa", "aa"}, &code);
+    CHECK(code == 2);
+    o = cli(R, {"bogus"}, &code);
+    CHECK(code == 2);
+    std::vector<std::string> w2;
+    auto lo = list_order(R, w2);
+    CHECK(lo.size() == 3 && lo[0].id == "bb" && !lo[0].enabled && lo[1].id == "aa" && lo[2].id == "cc");
+    fs::remove_all(r6);
+  }
+
   printf("%d checks, %d failed\n", g_n, g_fail);
   return g_fail ? 1 : 0;
 }

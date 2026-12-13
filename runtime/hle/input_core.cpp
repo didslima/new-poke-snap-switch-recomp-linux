@@ -1058,12 +1058,25 @@ bool g_script_mpos_on = false; float g_script_mx = 0, g_script_my = 0;   // `mou
 // ---- route signals: game state that inline hooks report (host/mods/routes.cpp, neofilm.cpp, skips.cpp); "wait" lines read it.
 // Off (every report returns at once) unless the script has a "wait" line or SNAP_ROUTE_LOG=1 (which also logs scenes and states).
 struct UiScene { uint64_t player; char name[40]; char state[64]; char focus[40]; int f_event, f_state; bool open; };
-struct RailSig { uint64_t obj; float prog; int f_adv, f_start; };
+// One rail (NEO-ONE ride) object the rail update hook has reported. f_adv = present of the last progress increase (route scripts, g_rail_cur).
+// The mouse-look state uses the other fields: f_seen = present of the last report (advancing or not), curve_len = path length (<= 0: unknown),
+// has_advanced = progress rose since the slot was created or the rail last restarted (the wait before the first movement is not a ride).
+struct RailSig { uint64_t obj; float prog; int f_adv, f_start; int f_seen; float curve_len; bool has_advanced; };
 std::mutex g_rs_mu;
 UiScene g_ui[64];
 int g_nui;
 RailSig g_rail[8];
-int g_nrail, g_rail_cur = -1;
+int g_nrail, g_rail_cur = -1;   // g_rail_cur: the rail that last advanced (route scripts, snap_route_ride_progress)
+int g_rail_live = -1;           // the rail reported most recently, advancing or not (mouse-look in_ride); both are guarded by g_rs_mu
+// Mouse-look "in a ride": the live rail has moved, still reports, and has not reached the end of its curve. Reports go on for ~10 s after
+// the course ends (progress pinned 0.007 past the curve length, SNAP_MOUSE_DIAG run 3), so reports alone do not end the ride, and a rail
+// whose curve length is unknown is never treated as a ride (fail safe: no mouse-look rather than ~10 s too many). Blocked rides keep reporting.
+// kRailEndEps: observed progress is <= 0.0137 per present, so 0.05 is ~4 presents of travel; the pin was +0.007 past the length.
+constexpr float kRailEndEps = 0.05f;
+constexpr int kRailLiveWindow = 20;
+bool rail_ride_live(const RailSig& r, int present) {
+  return r.has_advanced && r.curve_len > 0.0f && r.prog < r.curve_len - kRailEndEps && present - r.f_seen <= kRailLiveWindow;
+}
 std::atomic<bool> g_route_on{false};
 bool g_route_log;
 std::atomic<int> g_dialog_f{-1000000}, g_film{-1}, g_film_f{-1000000};
@@ -1200,25 +1213,31 @@ void route_ui(uint64_t player, const char* scene, const char* state, int event, 
   if (g_route_log && event >= 0 && event != 22) log("route: ui %s event %d state '%s' element '%s' present %d", s->name, event, state, elem, f);
 }
 
-void route_rail(uint64_t obj, float prog) {
+void route_rail(uint64_t obj, float prog, float curve_len) {
   if (!route_on()) return;
+  if (!std::isfinite(prog)) return;
+  if (!std::isfinite(curve_len) || curve_len <= 0.0f) curve_len = -1.0f;
   const int f = nvn::g_presentCount;
   std::lock_guard<std::mutex> lk(g_rs_mu);
   int k = -1;
   for (int i = 0; i < g_nrail; ++i) if (g_rail[i].obj == obj) { k = i; break; }
   if (k < 0) {
     k = g_nrail < 8 ? g_nrail++ : 7;
-    g_rail[k] = RailSig{obj, prog, -1000000, f};
+    g_rail[k] = RailSig{obj, prog, -1000000, f, f, curve_len, false};
     if (g_route_log) log("route: rail object %#llx progress %.2f present %d", (unsigned long long)obj, prog, f);
   }
   RailSig& r = g_rail[k];
-  if (prog < r.prog - 0.5f) { r.f_start = f; if (g_route_log) log("route: rail %#llx restarts (%.2f -> %.2f) present %d", (unsigned long long)obj, r.prog, prog, f); }
+  if (prog < r.prog - 0.5f) { r.has_advanced = false; r.f_start = f; if (g_route_log) log("route: rail %#llx restarts (%.2f -> %.2f) present %d", (unsigned long long)obj, r.prog, prog, f); }
   if (prog > r.prog) {
     if (g_route_log && f - r.f_adv > 20) log("route: rail %#llx moving at %.2f present %d", (unsigned long long)obj, prog, f);
     r.f_adv = f;
+    r.has_advanced = true;
     g_rail_cur = k;
   }
   r.prog = prog;
+  r.curve_len = curve_len;
+  r.f_seen = f;
+  g_rail_live = k;
 }
 
 void route_dialog() {
@@ -1686,7 +1705,7 @@ void Hub::poll(int min_interval_ms) {
   {   // ride & UI scene flags (rail reports and UI scene open/close from rt_gm_neo_speed / rt_gm_route_ui_*)
     route_enable();
     std::lock_guard<std::mutex> rl(g_rs_mu);
-    r.in_ride = g_rail_cur >= 0 && (int)nvn::g_presentCount - g_rail[g_rail_cur].f_adv <= 20;
+    r.in_ride = g_rail_live >= 0 && rail_ride_live(g_rail[g_rail_live], (int)nvn::g_presentCount);
   }
   // injected sources (tests) and wheel pulses
   r.keys |= inject_.keys | g_script_keys;

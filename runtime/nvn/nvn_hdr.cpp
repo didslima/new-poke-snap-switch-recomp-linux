@@ -225,6 +225,8 @@ bool LiveChanged() {
   return true;
 }
 bool IsScrgb() { return g_active == M_SCRGB; }
+bool Active() { return g_active != M_OFF; }
+float ExpandAmount() { return Expand(); }
 float Peak() { return g_peak; }
 float Paper() { return g_paper; }
 const char* ModeName() { return g_active == M_SCRGB ? "scrgb (inverse tone map)" : "hdr10 (inverse tone map)"; }

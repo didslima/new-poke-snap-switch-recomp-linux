@@ -285,6 +285,38 @@ int main() {
             }
         }
 
+        // 7c. Out of memory must skip only that photo (upstream v1.5.0 "HD photos: a worker job that runs out of memory is skipped"). Each photo uses a
+        // different fake JPEG (the exporter deduplicates by CRC32). "copy" throws on the game thread, "write" in the worker; the next photo must still export.
+        auto count_pngs = [&] {
+            int n = 0;
+            std::error_code e2;
+            if (fs::exists(photo_dir, e2)) for (const auto &en : fs::directory_iterator(photo_dir)) if (en.path().extension() == ".png") n++;
+            return n;
+        };
+        auto take_photo = [&](uint64_t enc, uint8_t salt) {
+            uint8_t jpg[16] = {0xFF, 0xD8, 0xFF, 0xE0, salt, salt, 3, 4, 5, 6, 7, 8, 9, 10, 0xFF, 0xD9};
+            uint64_t sz = sizeof jpg;
+            Cpu c{};
+            c.x[0] = enc; c.x[1] = (uint64_t)(uintptr_t)full_rgba.data(); c.x[2] = 14; c.x[3] = (uint64_t)(uintptr_t)dim_full; c.x[4] = 1;
+            t_setpix->fn1(&c);
+            c.x[0] = enc; c.x[1] = (uint64_t)(uintptr_t)&sz; c.x[2] = (uint64_t)(uintptr_t)jpg;
+            t_encode->fn1(&c);
+            return c.x[0];   // the guest's own encode result must come back untouched
+        };
+        const int before_oom = count_pngs();
+        setenv("SNAP_PHOTO_TEST_OOM", "copy", 1);
+        take_photo(0x3000, 0x31);                  // would terminate the process before the fix
+        snap_photoexport_drain_for_exit(1000);
+        CHECK(count_pngs() == before_oom);
+        setenv("SNAP_PHOTO_TEST_OOM", "write", 1);
+        take_photo(0x3100, 0x32);
+        snap_photoexport_drain_for_exit(2000);     // returns early only if the worker cleared its busy flag after the exception
+        CHECK(count_pngs() == before_oom);
+        unsetenv("SNAP_PHOTO_TEST_OOM");
+        take_photo(0x3200, 0x33);                  // the worker thread is still alive and exports again
+        snap_photoexport_drain_for_exit(2000);
+        CHECK(count_pngs() == before_oom + 1);
+
         fs::remove_all(photo_dir, ec);
         unsetenv("SNAP_PHOTO_EXPORT");
         unsetenv("SNAP_PHOTO_DIR");

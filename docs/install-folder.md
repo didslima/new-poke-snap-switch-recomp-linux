@@ -1,5 +1,7 @@
 # The install folder
 
+> **Upstream (Windows).** This page describes upstream's Windows `SnapRecomp.exe` install folder and does not apply to this Linux fork. Where the Linux AppImage keeps saves, settings and caches: [README, "Where saves, settings, and caches are stored"](../README.md#where-saves-settings-and-caches-are-stored).
+
 A release is one file, `SnapRecomp.exe`. Put it in a folder of its own, on a drive with about 30 GB free, and start it. Everything it makes stays in that folder. Deleting the folder removes the game, your saves included.
 
 ## What the exe does

@@ -11,7 +11,7 @@
 </p>
 
 <p align="center">
-  <img alt="Platform: Linux x86_64 & Windows x64" src="https://img.shields.io/badge/platform-Linux%20x86__64%20%7C%20Windows%20x64-0078D6">
+  <img alt="Platform: Linux x86_64" src="https://img.shields.io/badge/platform-Linux%20x86__64-0078D6">
   <img alt="Graphics: Vulkan" src="https://img.shields.io/badge/graphics-Vulkan-AC162C">
   <img alt="Game version: 2.0.1" src="https://img.shields.io/badge/game%20version-2.0.1-informational">
   <img alt="Status: early playable" src="https://img.shields.io/badge/status-early%20playable-yellow">
@@ -24,11 +24,11 @@
 > The original project is created and maintained by **[`finalpantasy`](https://github.com/finalpantasy)** at **[https://github.com/finalpantasy/new-pokemon-snap-recomp](https://github.com/finalpantasy/new-pokemon-snap-recomp)**, and the original codebase is licensed under **GPL-3.0** (with the section 7 additional permission; see [LICENSE](LICENSE)).
 
 <p align="center">
-  <a href="#linux-appimage-v120">Linux AppImage</a> ·
+  <a href="#linux-appimage">Linux AppImage</a> ·
   <a href="#status">Status</a> ·
   <a href="#features">Features</a> ·
   <a href="#screenshots">Screenshots</a> ·
-  <a href="#build-it-yourself">Download</a> ·
+  <a href="#build-it-yourself">Upstream setup</a> ·
   <a href="#building">Building</a> ·
   <a href="#running-and-settings">Running</a> ·
   <a href="#testing">Testing</a> ·
@@ -41,6 +41,9 @@
 <p align="center">
   <img src="docs/screenshots/title.webp" alt="Title screen of the game running in the PC build" width="720">
 </p>
+
+> [!NOTE]
+> **Platform support: Linux x86_64 only.** This fork does not build, test or support Windows. Parts of this README and of `docs/` were written for the upstream Windows project and are kept because they explain the code this port is based on; they are marked "Upstream (Windows)". What was checked, and how, is in [docs/validation-status.md](docs/validation-status.md).
 
 > [!IMPORTANT]
 > This repository holds source code only: no game files, keys, extracted assets or generated game code. You must supply your own legally dumped copy of version 2.0.1 (version 262144).
@@ -110,6 +113,7 @@ Early playable. The game boots to the title screen and the lab hub, all 14 cours
 - Save profiles with a picker, duplicate, import and restore from trash. Each commit is an immutable generation, and the current and 5 earlier generations are kept as backups.
 - One running copy per save folder, so two instances cannot corrupt a save.
 - A mod loader for loose-file packs that replace single game archive entries, including HD texture packs. See [docs/mods.md](docs/mods.md). The repo holds only the loader, never pack contents made from game data.
+- Linux AppImage only: [RecompLauncher support](docs/recomplauncher.md) (five prebuilt inputs, set up and started by the launcher) and an opt-in self-updater that verifies an Ed25519 signature and a SHA-256 checksum before replacing the AppImage and keeps the previous version ([docs/updates.md](docs/updates.md); needs `curl`; nothing runs unless you ask).
 - Options that go beyond the original game: draw distance, detail distance, full-rate distant animation, photos per expedition (72 original, up to 500), NEO-ONE speed and dialogue skipping.
 - Shiny Pokémon mod (experimental, off by default, cosmetic only): a small share of spawned Pokémon get a recolored texture. A row in the Effects settings tab picks Off, 1 in 4096, 1 in 512 or Test. The recolored textures are built on your PC from your own files. See [docs/shiny-mod-plan.md](docs/shiny-mod-plan.md).
 
@@ -212,9 +216,11 @@ Each pair is captured at the same point on the ride, so the camera matches; the 
 <img src="docs/screenshots/compare/upscalers.webp" alt="Florio at 4K output with DLSS, FSR and XeSS Quality" width="100%">
 <img src="docs/screenshots/compare/upscalers-zoom.webp" alt="Grass at 2x with DLSS, FSR and XeSS Quality" width="100%">
 
-## Linux AppImage (v1.2.0)
+## Linux AppImage
 
-This fork distributes **Linux x86_64 AppImage** releases only (`New-Pokemon-Snap-Linux-v1.2.0-x86_64.AppImage`). Windows builds remain maintained by `finalpantasy` in the [original repository](https://github.com/finalpantasy/new-pokemon-snap-recomp).
+This fork distributes **Linux x86_64 AppImage** releases only (`New-Pokemon-Snap-Linux-v<version>-x86_64.AppImage`). It has no Windows build; the upstream project, maintained by `finalpantasy`, is in the [original repository](https://github.com/finalpantasy/new-pokemon-snap-recomp).
+
+The v1.5.0 port (`integration/upstream-v1.5.0`) has no release yet; its release candidates will be named `v1.5.0-linux.1-rc.N`. See [docs/linux-v1.5.0-integration.md](docs/linux-v1.5.0-integration.md) for what it contains and [docs/validation-status.md](docs/validation-status.md) for how much of it has been checked.
 
 > [!IMPORTANT]
 > **You must supply your own legally dumped copy of New Pokémon Snap (version 2.0.1 / 262144).** The AppImage contains no ROMs, keys, extracted assets, or proprietary game code.
@@ -234,10 +240,10 @@ This fork distributes **Linux x86_64 AppImage** releases only (`New-Pokemon-Snap
 2. Convert/lift `main` and `sdk` to Linux AOT ELF/archive artifacts (`main.elf`, `sdk.elf`, `libsnap_main.a`, `libsnap_sdk.a`) following the build pipeline in `docs/linux-port.md` / `recomp/`.
 
 ### Running the AppImage (Graphical Launcher)
-1. Download the `.AppImage` and `.sha256` from the [Releases](https://github.com/didslima/new-poke-snap-switch-recomp-linux/releases) page.
-2. Verify the checksum and make the AppImage executable:
+1. Download the `.AppImage`, `SHA256SUMS` and `SHA256SUMS.sig` from the [Releases](https://github.com/didslima/new-poke-snap-switch-recomp-linux/releases) page.
+2. Verify the checksum and make the AppImage executable (how to check the signature by hand is in [docs/updates.md](docs/updates.md)):
    ```bash
-   sha256sum -c New-Pokemon-Snap-Linux-v*.AppImage.sha256
+   sha256sum -c SHA256SUMS --ignore-missing
    chmod +x New-Pokemon-Snap-Linux-v*.AppImage
    ```
 3. **Double-click the AppImage** in your file manager (or run it with no arguments) to open the **Graphical Launcher**:
@@ -263,7 +269,7 @@ Passing any command-line arguments bypasses the GUI and runs the CLI directly:
 - You can also use [dist/Run-New-Pokemon-Snap.sh](dist/Run-New-Pokemon-Snap.sh), which respects `SNAP_APPIMAGE`, `SNAP_ROMFS`, and `SNAP_REPO_BUILD`.
 
 ### Updating to future versions
-Replace the `.AppImage` file with the newer release and run `chmod +x`. Your launcher config, saves, settings, and shader caches are stored outside the AppImage and are preserved across updates.
+The AppImage can update itself when you ask it to: `update-check`, `update-apply` and `update-rollback` verify an Ed25519 signature and a SHA-256 checksum before touching anything, keep the previous version, and never touch your saves or settings ([docs/updates.md](docs/updates.md)). No release is signed yet, so no update can verify until the maintainer's public key is in a release build. Under RecompLauncher the launcher manages updates and these commands refuse ([docs/recomplauncher.md](docs/recomplauncher.md)). Replacing the `.AppImage` by hand also works; your launcher config, saves, settings, and shader caches are stored outside the AppImage and are preserved.
 
 ### Where saves, settings, and caches are stored
 - **Launcher config:** `$XDG_CONFIG_HOME/new-pokemon-snap-recomp/config` (default `~/.config/new-pokemon-snap-recomp/config`)
@@ -279,10 +285,13 @@ Replace the `.AppImage` file with the newer release and run `chmod +x`. Your lau
 
 ### Known Linux limitations
 - Vendor upscalers (DLSS, FSR, XeSS) and frame generation are currently stubbed out on Linux (`nvn_upscale_stub.cpp`).
-- The Windows NSP/XCI extraction wizard (`SnapRecomp.exe`) is Windows-only; on Linux, provide your pre-extracted AOT ELF/archive artifacts and `romfs` folder via the built-in graphical launcher or CLI.
+- This fork has no NSP/XCI extraction wizard (upstream's `SnapRecomp.exe` is a Windows program). Provide your pre-extracted AOT ELF/archive artifacts and `romfs` folder via the built-in graphical launcher, the CLI, or RecompLauncher ([docs/recomplauncher.md](docs/recomplauncher.md)).
 - Binaries are built against an Ubuntu 22.04 baseline (`glibc >= 2.35`, `libstdc++` `GLIBCXX_3.4.30` / GCC 11+). Distributions older than Ubuntu 22.04 LTS are not supported.
 
 ## Build it yourself
+
+> [!NOTE]
+> **Upstream (Windows).** This section and "Building" describe upstream's Windows setup (`SnapRecomp.exe`, `builder\`, Visual Studio tools, PowerShell scripts). They do not apply to this fork. For Linux see [docs/linux-port.md](docs/linux-port.md) and [docs/release-process.md](docs/release-process.md).
 
 The [latest release](https://github.com/finalpantasy/new-pokemon-snap-recomp/releases/latest) is one file, `SnapRecomp.exe`. Put it in a folder of its own and double-click it. The first time it is the setup: pick your game folder and press Build, and it turns your own copy of New Pokémon Snap 2.0.1 into the game. After that the same exe starts the game. The build, your saves, settings and logs all stay in that folder, so deleting the folder removes everything ([docs/install-folder.md](docs/install-folder.md)). Setup takes a folder of extracted files (`main`, `sdk`, RomFS) or a folder with your dumped base game (XCI or NSP), the 2.0.1 update NSP and your `prod.keys`. It reads them in place and extracts only what it needs. The exe holds only our code and prebuilt runtime objects, no game data. The command-line builder is inside it: setup unpacks it to `setup\app\<version>` next to the exe. See the license and release-history notes below.
 
@@ -319,6 +328,9 @@ The updater checks once a day and installs only when you click. Turn the check o
 
 ## Building
 
+> [!NOTE]
+> **Upstream (Windows).** The prerequisites and steps below are upstream's Windows build. The Linux build is CMake and clang: [docs/linux-port.md](docs/linux-port.md), checked in CI by [docs/ci.md](docs/ci.md).
+
 You need your own dump of the game. Nothing here downloads it, and no script reads from anywhere except your own files.
 
 <details>
@@ -337,7 +349,7 @@ Windows 10 or 11 x64. Local tools go under `tools/`, which is git-ignored, and t
 | Rust | none | Building the XOR helper: `rustc -O --crate-type cdylib -o tools/oodle_build/drp_xor.dll scripts/drp_xor/drp_xor.rs` |
 | NSTool | `tools/nstool` | NCA and RomFS extraction |
 | Ghidra 12.1.2 with the Switch loader extension, JDK 21 | `tools/ghidra_*`, `tools/jdk-*` | Function discovery |
-| .NET 10 SDK | none | `scripts/shader_harness`, which the host build needs. It references a manually cloned checkout of the Ryubing Ryujinx shader translator at `tools/ref/ryubing-ryujinx` |
+| .NET 10 SDK | none | `scripts/shader_harness`, which the host build needs. It references the Ryubing Ryujinx shader translator at `tools/ref/ryubing-ryujinx`, pinned to commit `4d5a19d3311b0980fe91ba17dcce9033f57fd280` (`scripts/build-shader-harness.sh` fetches and verifies it) |
 
 `scripts/audit_revisions.py` is the only script that reads `SNAP_DUMPS_DIR` (default `./dumps`): set it to the folder holding your XCI/NSP files and `prod.keys`. NSTool needs `prod.keys` in one of its documented key locations.
 
@@ -382,6 +394,9 @@ Run from the repo root.
 `AGENTS.md` and `host/README.md` hold the detailed flags and the current state of each step.
 
 ## Running and settings
+
+> [!NOTE]
+> **Upstream (Windows).** The PowerShell scripts below are upstream's. On Linux, run the AppImage or `snap_boot_linux --play` ([Advanced CLI Usage](#advanced-cli-usage), [docs/command-line.md](docs/command-line.md)).
 
 ```powershell
 powershell -File host\play.ps1                 # normal play, no timeout
@@ -431,6 +446,8 @@ Bring a save in, or take yours out, with the launcher buttons "Import save..." a
 
 ## Testing
 
+On Linux: configure with CMake and clang and run `ctest`. CI does the same on Ubuntu 24.04 (see [docs/ci.md](docs/ci.md)); which checks are automated, which were run only by hand, and which have never run on GitHub is in [docs/validation-status.md](docs/validation-status.md). The list below is upstream's (Windows).
+
 <details>
 <summary><b>Test suites and scripted routes</b></summary>
 
@@ -449,7 +466,7 @@ Game-level checks use scripted routes: `powershell -File host\run_boot.ps1 -Rout
 | Path | Contents |
 | --- | --- |
 | `recomp/` | Python lifter and C emitter. Reads the game's `main` and `sdk` modules as ELF files and writes C, one function per guest function |
-| `runtime/` | Guest CPU model and SIMD helpers, Horizon OS layer (`os/`), HLE services (`hle/`), audio (`audio/`, WASAPI), NVN-to-Vulkan graphics (`nvn/`), mod loader (`mods/`) |
+| `runtime/` | Guest CPU model and SIMD helpers, Horizon OS layer (`os/`), HLE services (`hle/`), audio (`audio/`; WASAPI upstream, SDL3 on Linux), NVN-to-Vulkan graphics (`nvn/`), mod loader (`mods/`) |
 | `host/` | Loader, boot driver, `build_snap.py`, `play.ps1`, `run_boot.ps1`, scripted routes and in-game mods |
 | `scripts/` | Extraction, unpacking and analysis tools: NSO to ELF, PFS0, DRP archives, shader and format parsers, Ghidra scripts, an offline Maxwell-to-SPIR-V harness |
 | `tests/` | Instruction differential, HLE, mods, audio, NVN and OS tests |
@@ -472,7 +489,7 @@ Planned:
 ## FAQ
 
 **Is this an emulator?**
-No. The game's code is translated ahead of time into C and compiled into a Windows executable. The Switch OS and GPU interfaces are re-implemented natively (Horizon OS services, and NVN on top of Vulkan). There is no CPU emulation loop at run time.
+No. The game's code is translated ahead of time into C and compiled into a native executable (a Linux ELF in this fork; upstream builds a Windows executable). The Switch OS and GPU interfaces are re-implemented natively (Horizon OS services, and NVN on top of Vulkan). There is no CPU emulation loop at run time.
 
 **Where are the game files?**
 Dump your own copy of version 2.0.1 and run the pipeline above. Generated code, extracted assets, keys and vendor SDK binaries are git-ignored and must never be committed or shared.

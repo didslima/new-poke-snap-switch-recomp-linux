@@ -110,6 +110,7 @@ struct Svc {
   std::condition_variable qcv;
   std::deque<Job> hot, cold;
   std::vector<std::thread> workers;
+  std::vector<std::thread> hotWorkers;   // hot lane: only S->hot jobs
   std::atomic<int> activeLimit{2};
   int running = 0;
   bool stop = false;
@@ -479,7 +480,9 @@ void RunJob(const Job& j) {
   if (pipe) S->dirty = true;
 }
 
-void Worker() {
+// hotOnly: a dedicated hot lane thread. It takes only S->hot (a pipeline a draw is waiting on), never a precompile job, does not count against activeLimit,
+// and runs at BELOW_NORMAL so the game thread keeps its cores.
+void Worker(bool hotOnly) {
   for (;;) {
     Job j;
     bool isHot;
@@ -487,6 +490,7 @@ void Worker() {
       std::unique_lock<std::mutex> lk(S->qm);
       for (;;) {
         if (S->stop) return;
+        if (hotOnly) { if (!S->hot.empty()) break; S->qcv.wait_for(lk, std::chrono::milliseconds(200)); continue; }
         const bool canRun = S->running < S->activeLimit.load() || !S->hot.empty();
         if (canRun && (!S->hot.empty() || (!S->cold.empty() && !S->cancel.load()))) break;
         if (S->cancel.load() && !S->cold.empty()) { S->cold.clear(); }
@@ -495,10 +499,10 @@ void Worker() {
       isHot = !S->hot.empty();
       if (isHot) { j = S->hot.front(); S->hot.pop_front(); }
       else { j = S->cold.front(); S->cold.pop_front(); }
-      S->running++;
+      if (!hotOnly) S->running++;
     }
-    if (isHot || S->mode.load() == SHADERPRECOMPILE_MODE_NOW) nvn::os_host::set_current_thread_normal();
-    else nvn::os_host::set_current_thread_below_normal();
+    if (!hotOnly && (isHot || S->mode.load() == SHADERPRECOMPILE_MODE_NOW)) nvn::os_host::set_current_thread_normal();
+    else nvn::os_host::set_current_thread_below_normal();   // the hot lane always runs below normal so the game thread keeps its cores
     const uint64_t t0 = snap_perf::now_ns();
     RunJob(j);
     const uint64_t dt = snap_perf::now_ns() - t0;
@@ -518,9 +522,16 @@ void Worker() {
         st << S->avgMs << "\n";
       }
     }
-    { std::lock_guard<std::mutex> lk(S->qm); S->running--; }
+    if (!hotOnly) { std::lock_guard<std::mutex> lk(S->qm); S->running--; }
     S->qcv.notify_all();
   }
+}
+
+// Threads of the hot lane: hw/4 clamped to 2..6. SNAP_PIPELINE_THREADS=n sets the general pool and the hot lane to n.
+int HotWorkerCount() {
+  if (const char* e = getenv("SNAP_PIPELINE_THREADS")) { int n = atoi(e); if (n > 0) return std::min(n, 32); }
+  const int hw = (int)std::max(2u, std::thread::hardware_concurrency());
+  return std::clamp(hw / 4, 2, 6);
 }
 
 int WorkerCountFor(int mode) {
@@ -532,7 +543,9 @@ int WorkerCountFor(int mode) {
 void EnsureWorkers(int want) {
   std::lock_guard<std::mutex> lk(S->qm);
   S->activeLimit = want;
-  while ((int)S->workers.size() < want) S->workers.emplace_back(Worker);
+  while ((int)S->workers.size() < want) S->workers.emplace_back(Worker, false);
+  const int hot = HotWorkerCount();
+  while ((int)S->hotWorkers.size() < hot) S->hotWorkers.emplace_back(Worker, true);
 }
 
 void Housekeeping() {
@@ -646,6 +659,7 @@ void PipelineServiceShutdown(Host* h) {
   { std::lock_guard<std::mutex> lk(S->qm); S->stop = true; S->cancel = true; }
   S->qcv.notify_all();
   for (auto& t : S->workers) if (t.joinable()) t.join();
+  for (auto& t : S->hotWorkers) if (t.joinable()) t.join();
   if (S->housekeeper.joinable()) S->housekeeper.join();
   SaveCache(true);
   for (auto& kv : S->map)

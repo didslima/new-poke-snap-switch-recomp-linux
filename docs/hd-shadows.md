@@ -126,3 +126,15 @@ Fitted by `calib` (azimuth, elevation in degrees, balanced accuracy against the 
 
 Output only goes under the player's local data folder (`%APPDATA%\SnapRecomp\mods\hd-shadows` for the pack, a work folder
 for progress); none of it is committed.
+
+## Shadow resolution and distance rows on Linux (upstream v1.5.0 integration)
+
+Both rows exist in the Linux build and are live: `gfx_shadow_res` (`SNAP_SHADOW_RES`, applied by `nvn_retarget.cpp` when the render targets are made again at a present) and
+`gfx_shadow_dist` (`SNAP_SHADOW_DISTANCE`, applied per bind by `ShadowDistK`, `ShadowDistanceOnBind` and `ShadowFadeOnBind` in `runtime/nvn/nvn_draw.cpp`, with `SNAP_LIVE`).
+
+**Difference from upstream v1.5.0, on purpose:** upstream trimmed the rows to 1024 / 2048 / 4096 and 1x / 2x / 4x. The Linux build keeps its wider sets (resolution 512 to 8192, distance 1x to 16x) because the
+Quality presets use 8192 and 8x, and old settings files may name any of them. A saved value outside the upstream set keeps working. The help texts follow upstream's corrected wording: a wider
+distance makes close-up edges rougher (not softer), and baked shadows are unchanged.
+
+Upstream's per-course measurements (all 15 courses at 1024 / 2048 / 4096, and 2x / 4x distance: no acne, no missing shadow, under 0.2% of pixels changed, shadow pass under 0.1 ms) were made on Windows with
+tools that are not part of this port, and were **not repeated on Linux**. Photo scores were not measured for the distance row, by upstream either.

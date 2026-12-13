@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Stage 6C-B1: isolated unit tests for portable HID/Input core (hid.cpp + input_core.cpp).
 // Uses a synthetic Backend and synthetic Cpu structs; never initializes SDL3 or executes guest code.
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -367,7 +368,7 @@ static void test_aim_feel() {
 }
 
 namespace hle::input {
-void route_rail(uint64_t obj, float prog);
+void route_rail(uint64_t obj, float prog, float curve_len);
 void route_ui(uint64_t player, const char* scene, const char* state, int event, const char* elem, uint64_t lr);
 }
 namespace nvn { extern int g_presentCount; }
@@ -575,8 +576,8 @@ static void test_mouse_and_keyboard_support() {
     CHECK(!h.cursor_hidden());
 
     // Simulate rail advancing (as rt_gm_neo_speed does): in_ride becomes true, cursor captured & hidden on next poll.
-    hle::input::route_rail(0xdeadbeefULL, 1.0f);
-    hle::input::route_rail(0xdeadbeefULL, 2.0f);
+    hle::input::route_rail(0xdeadbeefULL, 1.0f, 100.0f);
+    hle::input::route_rail(0xdeadbeefULL, 2.0f, 100.0f);
     st.next.mouse_buttons = (1u << kMouseRight);
     h.poll(0);
     CHECK(h.raw().in_ride);
@@ -1038,7 +1039,7 @@ static void test_mouse_and_keyboard_support() {
     h.set_menu_open(false);
 
     // During ride, ui_pointer_1080 stays off.
-    route_rail(0xdeadbeefULL, 3.0f);
+    route_rail(0xdeadbeefULL, 3.0f, 100.0f);
     post_mouse_pos(0.52f, 0.48f, true);
     h.poll(0);
     CHECK(!ui_pointer_1080(&ptr_x, &ptr_y));
@@ -1164,12 +1165,134 @@ static void test_aot_camera_bridge() {
     unsetenv("SNAP_MOUSE_AOT_CAMERA");
 }
 
+extern "C" int snap_route_cond(const char* c, char* why, int n);
+
+// Mouse-look "in a ride" from the rail reports (SNAP_MOUSE_DIAG runs 1-3: the real course has curve length 169.969; a blocked ride keeps
+// reporting the same progress for 1000+ presents; after the course ends reports go on ~650 presents with progress pinned at 169.976).
+static void test_rail_ride_detection() {
+    using namespace hle::input;
+    setenv("SNAP_MOUSE_AOT_CAMERA", "1", 1);
+    FakeInputState st;
+    st.next.focused = true;
+    Hub& h = hub();
+    h.set_backend(std::make_unique<FakeBackend>(&st));
+    h.set_mapping(Mapping::defaults());
+    h.set_window_focus(true);
+    h.set_menu_open(false);
+    h.poll(0);   // enables the route signals (route_rail ignores reports until a poll has)
+    auto in_ride = [&]() { h.poll(0); return h.raw().in_ride; };
+    auto cond = [](const char* c) { char w[160]; return snap_route_cond(c, w, sizeof w) != 0; };
+    constexpr float kLen = 169.969f;
+    int f = 100000;   // present counter: far from anything an earlier test used
+    nvn::g_presentCount = f;
+
+    // 1. Rail created and reported for 500 presents without moving (the wait before the first movement): never a ride.
+    const uint64_t A = 0xa0000001ULL;
+    for (int i = 0; i < 500; ++i) { nvn::g_presentCount = ++f; route_rail(A, 0.0f, kLen); CHECK(!in_ride()); }
+    CHECK(!cond("ride"));
+
+    // 2. First movement: a ride from the first advancing report.
+    nvn::g_presentCount = ++f; route_rail(A, 0.011f, kLen);
+    CHECK(in_ride());
+    CHECK(cond("ride"));
+    float prog = 0.011f;
+    for (int i = 0; i < 100; ++i) { nvn::g_presentCount = ++f; prog += 0.01f; route_rail(A, prog, kLen); CHECK(in_ride()); }
+
+    // 3. Blocked: same progress reported for 3000 presents. Still a ride for the mouse; f_adv keeps its meaning ("ride" lapses after 20
+    //    presents, "ride_end" after 90), so the scripts behave as before.
+    for (int i = 0; i < 3000; ++i) {
+        nvn::g_presentCount = ++f; route_rail(A, prog, kLen);
+        CHECK(in_ride());
+        if (i == 10) { CHECK(cond("ride")); CHECK(!cond("ride_end")); }
+        if (i == 50) { CHECK(!cond("ride")); CHECK(!cond("ride_end")); }
+        if (i == 120) { CHECK(!cond("ride")); CHECK(cond("ride_end")); }
+    }
+    // Unblocked: advancing again.
+    nvn::g_presentCount = ++f; prog += 0.01f; route_rail(A, prog, kLen);
+    CHECK(in_ride()); CHECK(cond("ride"));
+
+    // 4. Pause: reports stop. A ride for 20 presents, then not.
+    for (int i = 0; i < 20; ++i) { nvn::g_presentCount = ++f; CHECK(in_ride()); }
+    nvn::g_presentCount = ++f; CHECK(!in_ride());
+    nvn::g_presentCount = ++f; prog += 0.01f; route_rail(A, prog, kLen);   // and back on the first report after the pause
+    CHECK(in_ride());
+
+    // 5. End of the course: progress pinned past the curve length while reports go on. Not a ride once it is within 0.05 of the end.
+    nvn::g_presentCount = ++f; route_rail(A, kLen - 0.06f, kLen); CHECK(in_ride());
+    nvn::g_presentCount = ++f; route_rail(A, kLen - 0.04f, kLen); CHECK(!in_ride());
+    for (int i = 0; i < 700; ++i) { nvn::g_presentCount = ++f; route_rail(A, 169.976f, kLen); CHECK(!in_ride()); }
+
+    // 6. Old-rail revival (observed: the finished rail reported again for ~20 presents, gap 11201 presents): not a ride.
+    f += 11201;
+    for (int i = 0; i < 25; ++i) { nvn::g_presentCount = ++f; route_rail(A, 169.976f, kLen); CHECK(!in_ride()); }
+
+    // 7. New rail object for the next ride (plus the 1.941 long preview rail that never moves): the live rail is the one reported last,
+    //    while g_rail_cur still points at the old rail until the new one advances. No stale state: not a ride until it moves.
+    const uint64_t P = 0xa0000002ULL, B = 0xa0000003ULL;
+    f += 1230;
+    for (int i = 0; i < 24; ++i) { nvn::g_presentCount = ++f; route_rail(P, 0.0f, 1.941f); CHECK(!in_ride()); }
+    for (int i = 0; i < 400; ++i) {
+        nvn::g_presentCount = ++f; route_rail(B, 0.0f, kLen);
+        route_rail(A, 169.976f, kLen);   // the old rail is reported at the same time: still not a ride (finished, and B is the live rail)
+        route_rail(B, 0.0f, kLen);
+        CHECK(!in_ride());
+    }
+    nvn::g_presentCount = ++f; route_rail(B, 0.012f, kLen);
+    CHECK(in_ride());
+
+    // 8. Restart of a rail object (progress falls back by > 0.5): has_advanced is cleared, so the wait before the next first movement is
+    //    not a ride, and a finished rail is no longer finished.
+    for (int i = 0; i < 5; ++i) { nvn::g_presentCount = ++f; route_rail(B, 10.0f + i, kLen); }
+    CHECK(in_ride());
+    nvn::g_presentCount = ++f; route_rail(B, 0.0f, kLen); CHECK(!in_ride());
+    for (int i = 0; i < 300; ++i) { nvn::g_presentCount = ++f; route_rail(B, 0.0f, kLen); CHECK(!in_ride()); }
+    nvn::g_presentCount = ++f; route_rail(B, 0.01f, kLen); CHECK(in_ride());
+    // Finished, then restarted at the same object.
+    nvn::g_presentCount = ++f; route_rail(B, 169.976f, kLen); CHECK(!in_ride());
+    nvn::g_presentCount = ++f; route_rail(B, 0.0f, kLen); CHECK(!in_ride());
+    nvn::g_presentCount = ++f; route_rail(B, 0.02f, kLen); CHECK(in_ride());
+
+    // 9. Curve length unknown or invalid: never a ride (fail safe), however it moves; f_adv still follows the progress (scripts).
+    const uint64_t U = 0xa0000004ULL;
+    const float bad[] = {-1.0f, 0.0f, NAN, INFINITY, -5.0f};
+    for (float len : bad) {
+        for (int i = 0; i < 60; ++i) { nvn::g_presentCount = ++f; route_rail(U, 1.0f + 0.01f * i, len); CHECK(!in_ride()); }
+        CHECK(cond("ride"));
+        nvn::g_presentCount = ++f; route_rail(U, 0.0f, len);   // restart, so the next pass moves forward again
+    }
+    // A valid length arriving later enables it for the next report once the rail has moved.
+    nvn::g_presentCount = ++f; route_rail(U, 0.5f, kLen); CHECK(in_ride());
+    // And a length that becomes unreadable turns it off again.
+    nvn::g_presentCount = ++f; route_rail(U, 0.6f, -1.0f); CHECK(!in_ride());
+    nvn::g_presentCount = ++f; route_rail(U, 0.7f, kLen); CHECK(in_ride());
+    nvn::g_presentCount = ++f; route_rail(U, NAN, kLen); CHECK(in_ride());   // NaN progress is ignored: nothing stored, nothing reset
+
+    // 10. Table overflow: 9 more distinct objects (the table holds 8; the last slot is recycled). A recycled slot starts from scratch.
+    nvn::g_presentCount = ++f; route_rail(0xb0000000ULL, 1.0f, kLen);
+    for (int n = 1; n <= 9; ++n) {
+        const uint64_t o = 0xb0000000ULL + (uint64_t)n;
+        nvn::g_presentCount = ++f; route_rail(o, 1.0f, kLen); CHECK(!in_ride());   // first report: has not advanced
+        nvn::g_presentCount = ++f; route_rail(o, 1.5f, kLen); CHECK(in_ride());
+    }
+    const uint64_t R = 0xb00000ffULL;
+    nvn::g_presentCount = ++f; route_rail(R, 50.0f, kLen); CHECK(!in_ride());   // a recycled slot did not inherit has_advanced
+    for (int i = 0; i < 200; ++i) { nvn::g_presentCount = ++f; route_rail(R, 50.0f, kLen); CHECK(!in_ride()); }
+    nvn::g_presentCount = ++f; route_rail(R, 50.5f, kLen); CHECK(in_ride());
+
+    // The reads and writes above went through the cursor policy too: lock follows in_ride.
+    h.poll(0);
+    CHECK(st.last_lock);
+    h.set_backend(nullptr);
+    unsetenv("SNAP_MOUSE_AOT_CAMERA");
+}
+
 int main() {
     test_hid_registry();
     test_input_core_and_hid_shims();
     test_aim_feel();
     test_mouse_and_keyboard_support();
     test_aot_camera_bridge();
+    test_rail_ride_detection();
     std::printf("hid_linux_test: %d checks, %d failures\n", g_checks.load(), g_fail.load());
     return g_fail.load() ? 1 : 0;
 }

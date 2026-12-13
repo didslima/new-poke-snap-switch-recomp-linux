@@ -1,0 +1,127 @@
+# Continuous integration for the Linux x86_64 port (docs/ci.md). Linux only: this project does not target Windows.
+#
+# Needs no game file: the game's generated code and AOT libraries cannot be on a runner, so the build uses the generated files CMake lists as made by
+# scripts/ci-prepare-generated.sh (an empty stub table). The complete AppImage is built locally and never here (docs/release-process.md).
+# Runs on pull requests and pushes; has read-only access and no secrets.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main, "release/**", "integration/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  # The RecompLauncher schema the manifest is validated against, pinned by commit and checked by hash.
+  RECOMPLAUNCHER_SCHEMA_URL: https://raw.githubusercontent.com/elripalda/RecompLauncher/7d8bc7a59d472402ada20e2fff2fbbf806e10797/docs/recomplauncher.schema.json
+  RECOMPLAUNCHER_SCHEMA_SHA256: 934a222fad604a6bd3e76929a72e62f40e58290a735c4ffda1b94c26b9fd5dbd
+
+jobs:
+  linux:
+    name: Linux build and tests (Ubuntu 24.04, clang)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Install packages
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          # clang-20/ninja/cmake: the build (clang 20 is what the whole recipe was validated with; tls_host_fibers_* pass on clang 14 to 21 since 8461e63, history in docs/ci.md). libvulkan-dev: the Vulkan loader the CMake find step wants (the headers come from the pinned build below).
+          # openssl/curl: the updater tests. python3-yaml/python3-jsonschema: the release-workflow and RecompLauncher manifest tests (required, not optional).
+          sudo apt-get install -y -qq --no-install-recommends clang-20 cmake ninja-build ccache libvulkan-dev openssl curl python3-yaml python3-jsonschema git squashfs-tools jq
+
+      - name: Cache pinned dependencies (SDL3, Vulkan headers)
+        id: deps-cache
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684  # v4.2.3
+        with:
+          path: ${{ runner.temp }}/deps
+          key: deps-${{ runner.os }}-${{ hashFiles('scripts/ci-build-deps.sh') }}
+
+      - name: Build pinned dependencies
+        if: steps.deps-cache.outputs.cache-hit != 'true'
+        run: scripts/ci-build-deps.sh "$RUNNER_TEMP/deps"
+
+      - name: Cache compiler output
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684  # v4.2.3
+        with:
+          path: ~/.cache/ccache
+          key: ccache-${{ runner.os }}-${{ github.sha }}
+          restore-keys: ccache-${{ runner.os }}-
+
+      - name: Generated files a fresh checkout lacks
+        run: scripts/ci-prepare-generated.sh
+
+      - name: Fetch the pinned RecompLauncher schema
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --location --proto '=https' --max-time 60 -o "$RUNNER_TEMP/recomplauncher.schema.json" "$RECOMPLAUNCHER_SCHEMA_URL"
+          echo "$RECOMPLAUNCHER_SCHEMA_SHA256  $RUNNER_TEMP/recomplauncher.schema.json" | sha256sum --check --strict -
+
+      - name: Configure
+        run: |
+          set -euo pipefail
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=clang-20 -DCMAKE_CXX_COMPILER=clang++-20 \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/deps/sdl3" \
+            -DVulkan_INCLUDE_DIR="$RUNNER_TEMP/deps/vulkan-headers/include" \
+            -DCMAKE_C_FLAGS="-isystem $RUNNER_TEMP/deps/vulkan-headers/include" \
+            -DCMAKE_CXX_FLAGS="-isystem $RUNNER_TEMP/deps/vulkan-headers/include"
+
+      - name: Build
+        run: cmake --build build --parallel
+
+      - name: Test (full ctest, judged against tests/ci/known_failures.txt)
+        env:
+          # Make a missing dependency a failure instead of a silent skip.
+          REQUIRE_RECOMPLAUNCHER_SCHEMA: "1"
+          SNAP_REQUIRE_OPENSSL: "1"
+          SNAP_REQUIRE_SQUASHFS: "1"
+          REQUIRE_PYYAML: "1"
+          SDL_AUDIO_DRIVER: dummy
+        run: |
+          set -euo pipefail
+          export RECOMPLAUNCHER_SCHEMA="$RUNNER_TEMP/recomplauncher.schema.json"
+          # tests must not touch a real profile: an empty HOME and XDG folders
+          export HOME="$RUNNER_TEMP/home" XDG_CONFIG_HOME="$RUNNER_TEMP/home/config" XDG_DATA_HOME="$RUNNER_TEMP/home/data" XDG_CACHE_HOME="$RUNNER_TEMP/home/cache"
+          mkdir -p "$HOME"
+          python3 scripts/ci_ctest.py build -j 4 --min-tests 60
+
+      - name: Upload test logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: linux-test-logs
+          path: |
+            build/Testing/Temporary/LastTest.log
+            build/ctest-junit.xml
+          if-no-files-found: warn
+          retention-days: 14
+
+  scripts:
+    name: Scripts and packaging inputs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Shell syntax and Python compile
+        run: |
+          set -euo pipefail
+          for f in scripts/*.sh; do bash -n "$f"; done
+          bash -n scripts/AppRun
+          python3 -m py_compile scripts/ci_ctest.py scripts/release_sign.py scripts/make_dummy_appimage.py
+      - name: The ShaderHarness translator pin still exists upstream and matches
+        run: SNAP_VERIFY_PIN_ONLY=1 RYUJINX_DIR="$RUNNER_TEMP/ryujinx-pin" scripts/build-shader-harness.sh

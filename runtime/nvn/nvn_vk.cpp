@@ -12,6 +12,7 @@
 
 #include "nvn_shiny.h"
 #include "nvn_internal.h"
+#include "nvn_pipe_policy.h"
 #include "nvn_aa.h"   // AaForgetTexture
 #include "nvn_dev.h"   // dev loop (SNAP_DEV=1)
 #include "nvn_btnicon.h"   // BtnIconForget
@@ -1599,6 +1600,7 @@ static SyncWaitResult WaitSyncRaw(const SyncImpl* s, uint64_t timeoutNs) {
 // Only the present mode changes; Pace() and the guest nn::vi vsync clock run the same in every mode.
 static std::atomic<int> g_vsyncMode{-1};   // 0 on, 1 adaptive, 2 fast, 3 off; -1 = not read yet
 static std::atomic<int> g_vsyncGen{0};
+static std::atomic<int> g_vsyncActual{-1};   // present mode the swapchain really uses (0 FIFO, 1 FIFO_RELAXED, 2 MAILBOX, 3 IMMEDIATE); -1 = none yet, or the game asked for an uncapped present
 static int ParseVsync(const char* e) {
   if (!e || !*e) return 0;
   if (nvn::os_host::ascii_ieq(e, "adaptive") || nvn::os_host::ascii_ieq(e, "relaxed")) return 1;
@@ -1616,6 +1618,12 @@ static int VsyncMode() {
 extern "C" void snap_vsync_set(const char* mode) {
   const int m = nvn::ParseVsync(mode);
   if (nvn::g_vsyncMode.exchange(m) != m) nvn::g_vsyncGen.fetch_add(1);
+}
+// "" when the swapchain uses the requested mode (or none exists yet); else the mode name used instead ("FIFO", "MAILBOX", ...), for the options rows.
+extern "C" const char* snap_vsync_fallback() {
+  static const char* const k[] = {"FIFO", "FIFO_RELAXED", "MAILBOX", "IMMEDIATE"};
+  const int a = nvn::g_vsyncActual.load();
+  return a < 0 || a == nvn::VsyncMode() ? "" : k[a];
 }
 extern "C" const char* snap_vsync_get() { static const char* const k[] = {"on", "adaptive", "fast", "off"}; return k[nvn::VsyncMode()]; }
 namespace nvn {
@@ -1676,14 +1684,17 @@ bool WindowImpl::Recreate() {
   }
   auto has = [&](VkPresentModeKHR m) { return std::find(pm.begin(), pm.end(), m) != pm.end(); };
   VkPresentModeKHR mode = VK_PRESENT_MODE_FIFO_KHR;
-  if (presentInterval <= 0) mode = has(VK_PRESENT_MODE_IMMEDIATE_KHR) ? VK_PRESENT_MODE_IMMEDIATE_KHR
+  if (presentInterval <= 0) {
+    mode = has(VK_PRESENT_MODE_IMMEDIATE_KHR) ? VK_PRESENT_MODE_IMMEDIATE_KHR
                                    : has(VK_PRESENT_MODE_MAILBOX_KHR) ? VK_PRESENT_MODE_MAILBOX_KHR : VK_PRESENT_MODE_FIFO_KHR;
-  else {   // [vsync] SNAP_VSYNC / snap_vsync_set: present mode only; the frame limiter and the guest vsync clock are unchanged
+    g_vsyncActual.store(-1);   // not the Vsync row's choice: nothing to compare against
+  } else {   // [vsync] SNAP_VSYNC / snap_vsync_set: present mode only; the frame limiter and the guest vsync clock are unchanged
     const int vm = VsyncMode();
     VkPresentModeKHR want = vm == 1 ? VK_PRESENT_MODE_FIFO_RELAXED_KHR : vm == 2 ? VK_PRESENT_MODE_MAILBOX_KHR : vm == 3 ? VK_PRESENT_MODE_IMMEDIATE_KHR : VK_PRESENT_MODE_FIFO_KHR;
     if (!has(want) && want == VK_PRESENT_MODE_IMMEDIATE_KHR) want = VK_PRESENT_MODE_MAILBOX_KHR;   // off: uncapped without tearing is next best
     if (!has(want)) want = VK_PRESENT_MODE_FIFO_KHR;   // FIFO is always offered
     mode = want;
+    g_vsyncActual.store(mode == VK_PRESENT_MODE_FIFO_RELAXED_KHR ? 1 : mode == VK_PRESENT_MODE_MAILBOX_KHR ? 2 : mode == VK_PRESENT_MODE_IMMEDIATE_KHR ? 3 : 0);
     static int logged = -2; static VkPresentModeKHR loggedMode = VK_PRESENT_MODE_MAX_ENUM_KHR;
     if (logged != vm || loggedMode != mode) {
       static const char* const kName[] = {"on", "adaptive", "fast", "off"};
@@ -1796,6 +1807,7 @@ static void Pace(WindowImpl* w) {
 }
 
 int g_fdBurst = 0;
+bool PipelineShutterWindow();   // nvn_pipeline.cpp
 static bool PresentWindowOnce(QueueImpl* q, WindowImpl* w, int slot) {
   Host* h = q->host;
   if (slot < 0 || slot >= (int)w->tex.size()) { LogError("present of invalid slot %d", slot); return false; }
@@ -1833,6 +1845,20 @@ static bool PresentWindowOnce(QueueImpl* q, WindowImpl* w, int slot) {
   snap_rt::OnPresent();   // [rt]
   if (snap_hdr::LiveChanged()) w->needRecreate = true;   // HDR output / peak / paper white rows, no restart
   if (g_hooks.on_present) g_hooks.on_present(g_hooks.user, slot, src->b.width, src->b.height);
+
+  // [hold] Draws into per-frame targets skip while their pipeline compiles (GetPipeline), so a frame can be missing opaque geometry while the transparents
+  // that have pipelines still draw. Such a frame is not shown: nothing is acquired, blitted or presented (no frame generation, smoothcam, screenshot, dump or
+  // overlay work on it), so the display keeps the previous good image. At most 12 holds in a row, then the frame goes out as it is, so a stuck compile can
+  // never freeze the picture. Never while a photo is taken (those draws are must-have and nothing is skipped). A warm cache skips nothing: no hold, same output.
+  // SNAP_PIPELINE_HOLD=0 turns it off. The present was already paced (Pace above), so a held frame keeps the game's frame time.
+  {
+    static PipelineHold hold = [] { PipelineHold ph; const char* e = getenv("SNAP_PIPELINE_HOLD"); ph.enabled = !(e && e[0] == '0'); return ph; }();
+    const uint32_t skipped = g_pipeSkipFrame.exchange(0, std::memory_order_relaxed);
+    if (hold.Decide(skipped, w->needRecreate, PipelineShutterWindow())) {
+      LifeCount(LS_PIPE_HOLD);
+      return true;
+    }
+  }
 
   // [framegen] With frame generation a game frame presents twice: pass 0 the interpolated frame (previous real frame -> this one,
   // nvn_framegen.cpp), pass 1 (half a base frame later) the real frame. Without it, or when nothing is to be shown, only pass 1 runs.

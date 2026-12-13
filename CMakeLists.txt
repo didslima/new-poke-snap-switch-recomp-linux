@@ -24,7 +24,7 @@ if(UNIX AND NOT APPLE)
   option(SNAP_ENABLE_SDL3 "Enable SDL3 input backend on Linux when SDL3 is available" ON)
   option(SNAP_RELEASE_BUILD "Build portable Linux release binary (XDG cache dir, no baked repo harness path)" OFF)
   set(SNAP_VERSION "" CACHE STRING "Upstream version string baked into Linux runner (--version)")
-  set(SNAP_LINUX_PORT_VERSION "1.3.0-linux.1-rc1" CACHE STRING "Linux port/AppImage package version shown in GUI launcher")
+  set(SNAP_LINUX_PORT_VERSION "1.5.0-linux.1" CACHE STRING "Linux port/AppImage package version shown in GUI launcher")
   set(SNAP_HAVE_SDL3 FALSE)
   if(SNAP_ENABLE_SDL3)
     find_package(SDL3 CONFIG QUIET)
@@ -61,6 +61,17 @@ if(UNIX AND NOT APPLE)
   target_include_directories(snap_json_lite_test PRIVATE runtime/hle)
   target_compile_features(snap_json_lite_test PRIVATE cxx_std_20)
   add_test(NAME json_lite COMMAND snap_json_lite_test)
+
+  add_executable(snap_pipe_policy_test tests/nvn/pipe_policy_test.cpp)
+  target_include_directories(snap_pipe_policy_test PRIVATE runtime/nvn runtime/hle)
+  target_compile_features(snap_pipe_policy_test PRIVATE cxx_std_20)
+  add_test(NAME pipe_policy COMMAND snap_pipe_policy_test)
+
+  # HDR photo copies: the pure conversion (runtime/nvn/hdrphoto_core.h) and the Linux writer that puts <name>.hdr.png beside the SDR PNG.
+  add_executable(snap_hdrphoto_linux_test tests/platform/hdrphoto_linux_test.cpp host/linux/photoexport_posix.cpp)
+  target_include_directories(snap_hdrphoto_linux_test PRIVATE host)
+  target_compile_features(snap_hdrphoto_linux_test PRIVATE cxx_std_20)
+  add_test(NAME hdrphoto_linux COMMAND snap_hdrphoto_linux_test)
 
   # The neutral OS interface with the POSIX headers included first (the R_OK macro collision of stage 2) and the HostCtx layout contract.
   add_executable(snap_os_posix_header_test tests/platform/os_posix_header_test.cpp)
@@ -208,9 +219,18 @@ if(UNIX AND NOT APPLE)
   # Stage 5b/5c/5d-b1/5d-b2: Linux runner, signal handling, preflight, and optional AOT loader integration.
   set(SNAP_AOT_MAIN_LIB "${PROJECT_SOURCE_DIR}/build/linux-aot-abi3/main/lib/libsnap_main.a" CACHE FILEPATH "Linux AOT libsnap_main.a")
   set(SNAP_AOT_SDK_LIB "${PROJECT_SOURCE_DIR}/build/linux-aot-abi3/sdk/lib/libsnap_sdk.a" CACHE FILEPATH "Linux AOT libsnap_sdk.a")
+  # The self-updater (docs/updates.md): release metadata, signature and checksum verification (vendored Monocypher, third_party/monocypher), curl download,
+  # atomic AppImage replacement. Nothing in it runs unless the user asks (update-check, update-apply, update-rollback).
+  set(SNAP_LINUX_UPDATER_SOURCES
+    host/linux/update_cli_linux.cpp
+    runtime/updater/version.cpp runtime/updater/sums.cpp runtime/updater/verify.cpp runtime/updater/release.cpp
+    runtime/updater/fetch.cpp runtime/updater/install.cpp runtime/updater/updater.cpp
+    third_party/monocypher/monocypher.c third_party/monocypher/monocypher-ed25519.c)
   set(SNAP_LINUX_RUNNER_SOURCES
     host/linux/boot_linux.cpp host/linux/runner_linux.cpp host/linux/crash_linux.cpp
-    host/linux/preflight_linux.cpp host/elf_check.cpp)
+    host/linux/preflight_linux.cpp host/elf_check.cpp
+    host/linux/prepare_inputs_linux.cpp runtime/util/sha256.cpp
+    ${SNAP_LINUX_UPDATER_SOURCES})
   set(SNAP_LINUX_HLE_CORE_SOURCES
     runtime/hle/overrides.cpp runtime/hle/hle_config.cpp runtime/hle/settings.cpp
     runtime/hle/fs.cpp runtime/hle/fs_core.cpp
@@ -220,6 +240,12 @@ if(UNIX AND NOT APPLE)
     runtime/hle/access.cpp runtime/hle/btn_icons.cpp
     runtime/hle/linux/hle_host_posix.cpp runtime/hle/linux/input_backend_sdl3.cpp
     generated/unimplemented.cpp)
+
+  # Whole-save backups, save import/export and the zip reader. These files carry the Windows branch too (#ifdef _WIN32, which is why the
+  # manifest classes them "windows"); the POSIX branches use the same flock as the game (hle_host_posix.cpp try_acquire_save_lock) and fsync.
+  # The `--mods` command: pack order and conflicts (the pack loader itself, runtime/mods/mods.cpp, is Windows-only; this reads and writes mods.json only).
+  set(SNAP_LINUX_MODS_SOURCES host/linux/mods_cli_linux.cpp runtime/mods/mods_core.cpp)
+  set(SNAP_LINUX_SAVE_SOURCES host/linux/backups_linux.cpp host/linux/session_linux.cpp runtime/hle/save_backup.cpp runtime/hle/save_port.cpp runtime/hle/sync_backup.cpp runtime/hle/zip_read.cpp)
 
   set(SNAP_LINUX_AUDIO_SOURCES
     host/abi_audio.cpp
@@ -233,6 +259,7 @@ if(UNIX AND NOT APPLE)
                  host/linux/init_linux.cpp host/linux/hooks_mods_stub.cpp host/linux/window_sdl3.cpp
                  host/loader.cpp host/hooks.cpp host/guest_tls_hooks.cpp host/mods/drpfast.cpp host/mods/uipace.cpp host/mods/ride_mouse_cam.cpp
                  host/mods/photoexport.cpp host/linux/photoexport_posix.cpp
+                 ${SNAP_LINUX_SAVE_SOURCES} ${SNAP_LINUX_MODS_SOURCES}
                  host/abi_audio.cpp runtime/audio/linux/audio_sdl3.cpp runtime/hle/linux/input_backend_sdl3.cpp
                  generated/unimplemented.cpp generated/boot/nvn_bridge.cpp)
     target_compile_definitions(snap_boot_linux PRIVATE SNAP_LINUX_HAS_AOT=1)
@@ -269,7 +296,8 @@ if(UNIX AND NOT APPLE)
   target_include_directories(snap_boot_linux PRIVATE host)
 
   snap_os_test(snap_boot_linux_test tests/platform/boot_linux_test.cpp host/linux/runner_linux.cpp host/linux/crash_linux.cpp
-               host/linux/preflight_linux.cpp host/elf_check.cpp runtime/os/linux/os_host_posix.cpp)
+               host/linux/preflight_linux.cpp host/elf_check.cpp runtime/os/linux/os_host_posix.cpp
+               host/linux/prepare_inputs_linux.cpp runtime/util/sha256.cpp ${SNAP_LINUX_UPDATER_SOURCES})
   target_include_directories(snap_boot_linux_test PRIVATE host)
   add_test(NAME boot_linux COMMAND snap_boot_linux_test)
   add_test(NAME boot_linux_help COMMAND snap_boot_linux --help)
@@ -280,11 +308,59 @@ if(UNIX AND NOT APPLE)
                host/loader.cpp host/elf_check.cpp host/hooks.cpp
                host/guest_tls_hooks.cpp host/mods/drpfast.cpp host/mods/uipace.cpp
                host/mods/photoexport.cpp host/linux/photoexport_posix.cpp
+               ${SNAP_LINUX_SAVE_SOURCES}
                host/abi_audio.cpp generated/unimplemented.cpp generated/boot/nvn_bridge.cpp)
   target_include_directories(snap_init_linux_test PRIVATE host)
   target_compile_options(snap_init_linux_test PRIVATE -w)
   target_link_libraries(snap_init_linux_test PRIVATE snap_nvn_renderer_linux)
   add_test(NAME init_linux COMMAND snap_init_linux_test)
+
+  # The session marker over the runner's whole lifecycle (docs/crash-resume.md): the runner is compiled here WITH the AOT code path (SNAP_LINUX_HAS_AOT) against
+  # synthetic ELFs, so `run --stop-after-init`, a refused `run`, a loader::load() failure and the signal cases are the real code. The two archives only have to
+  # pass the preflight archive check (tests/platform/session_abi_*.c); they are never linked.
+  add_library(snap_session_abi_main STATIC tests/platform/session_abi_main.c)
+  add_library(snap_session_abi_sdk STATIC tests/platform/session_abi_sdk.c)
+  snap_os_test(snap_session_lifecycle_linux_test tests/platform/session_lifecycle_linux_test.cpp
+               host/linux/runner_linux.cpp host/linux/preflight_linux.cpp host/elf_check.cpp host/linux/prepare_inputs_linux.cpp runtime/util/sha256.cpp ${SNAP_LINUX_UPDATER_SOURCES}
+               host/linux/init_linux.cpp host/linux/crash_linux.cpp host/linux/hooks_mods_stub.cpp host/linux/window_sdl3.cpp
+               host/loader.cpp host/hooks.cpp host/guest_tls_hooks.cpp host/mods/drpfast.cpp host/mods/uipace.cpp
+               host/mods/photoexport.cpp host/linux/photoexport_posix.cpp
+               ${SNAP_LINUX_SAVE_SOURCES}
+               host/abi_audio.cpp generated/unimplemented.cpp generated/boot/nvn_bridge.cpp)
+  target_compile_definitions(snap_session_lifecycle_linux_test PRIVATE SNAP_LINUX_HAS_AOT=1)
+  target_include_directories(snap_session_lifecycle_linux_test PRIVATE host)
+  target_compile_options(snap_session_lifecycle_linux_test PRIVATE -w)
+  target_link_libraries(snap_session_lifecycle_linux_test PRIVATE snap_nvn_renderer_linux)
+  add_dependencies(snap_session_lifecycle_linux_test snap_session_abi_main snap_session_abi_sdk)
+  add_test(NAME session_lifecycle_linux
+    COMMAND snap_session_lifecycle_linux_test $<TARGET_FILE:snap_session_abi_main> $<TARGET_FILE:snap_session_abi_sdk>)
+
+  # Mod pack order and conflicts (runtime/mods/mods_core.cpp): upstream's own test bodies, plus the Linux `--mods` command.
+  add_executable(snap_mods_linux_test tests/mods/mods_tests.cpp runtime/mods/mods_core.cpp runtime/hle/zip_read.cpp)
+  target_include_directories(snap_mods_linux_test PRIVATE runtime)
+  target_compile_features(snap_mods_linux_test PRIVATE cxx_std_20)   # clang 14 (Ubuntu 22.04) defaults to C++14
+  target_compile_options(snap_mods_linux_test PRIVATE -w)
+  add_test(NAME mods_linux COMMAND snap_mods_linux_test)
+  snap_os_test(snap_mods_cli_linux_test tests/platform/mods_cli_linux_test.cpp ${SNAP_LINUX_MODS_SOURCES} runtime/hle/zip_read.cpp ${SNAP_LINUX_HLE_CORE_SOURCES} runtime/os/perf.cpp runtime/os/linux/os_host_posix.cpp)
+  target_include_directories(snap_mods_cli_linux_test PRIVATE host runtime)
+  target_compile_options(snap_mods_cli_linux_test PRIVATE -w)
+  add_test(NAME mods_cli_linux COMMAND snap_mods_cli_linux_test)
+
+  # Player command-line flags (host/cli_flags.h), shared with the Windows launcher; header-only.
+  add_executable(snap_cli_flags_linux_test tests/hle/cli_flags_test.cpp)
+  target_include_directories(snap_cli_flags_linux_test PRIVATE host)
+  add_test(NAME cli_flags_linux COMMAND snap_cli_flags_linux_test)
+
+  # A command-line flag beats the saved setting, for one run, and is never written back.
+  snap_os_test(snap_cli_precedence_linux_test tests/platform/cli_precedence_linux_test.cpp ${SNAP_LINUX_HLE_CORE_SOURCES} runtime/os/perf.cpp runtime/os/linux/os_host_posix.cpp)
+  target_include_directories(snap_cli_precedence_linux_test PRIVATE host)
+  target_compile_options(snap_cli_precedence_linux_test PRIVATE -w)
+  add_test(NAME cli_precedence_linux COMMAND snap_cli_precedence_linux_test)
+
+  # Settings files written by older builds or by upstream v1.5.0 (which retired 61 keys this build keeps) must load without loss.
+  snap_os_test(snap_config_compat_linux_test tests/platform/config_compat_linux_test.cpp ${SNAP_LINUX_HLE_CORE_SOURCES} runtime/os/perf.cpp runtime/os/linux/os_host_posix.cpp)
+  target_compile_options(snap_config_compat_linux_test PRIVATE -w)
+  add_test(NAME config_compat_linux COMMAND snap_config_compat_linux_test)
 
   snap_os_test(snap_uipace_linux_test tests/mods/uipace_test.cpp)
   target_include_directories(snap_uipace_linux_test PRIVATE host)
@@ -306,6 +382,12 @@ if(UNIX AND NOT APPLE)
   snap_os_test(snap_hid_linux_test tests/platform/hid_linux_test.cpp host/mods/ride_mouse_cam.cpp ${SNAP_LINUX_HLE_CORE_SOURCES} runtime/os/perf.cpp runtime/os/linux/os_host_posix.cpp)
   target_compile_options(snap_hid_linux_test PRIVATE -w)
   add_test(NAME hid_linux COMMAND snap_hid_linux_test)
+
+  # Whole-save backups, save import/export, zip profile backups: upstream's test bodies plus the "game holds the save" cases Windows-only there.
+  snap_os_test(snap_save_backup_linux_test tests/platform/save_backup_linux_test.cpp ${SNAP_LINUX_HLE_CORE_SOURCES} ${SNAP_LINUX_SAVE_SOURCES} host/linux/crash_linux.cpp runtime/os/perf.cpp runtime/os/linux/os_host_posix.cpp)
+  target_include_directories(snap_save_backup_linux_test PRIVATE host)
+  target_compile_options(snap_save_backup_linux_test PRIVATE -w)
+  add_test(NAME save_backup_linux COMMAND snap_save_backup_linux_test)
 
   snap_os_test(snap_sdl3_backend_linux_test tests/platform/sdl3_backend_linux_test.cpp ${SNAP_LINUX_HLE_CORE_SOURCES} runtime/os/perf.cpp runtime/os/linux/os_host_posix.cpp)
   target_compile_options(snap_sdl3_backend_linux_test PRIVATE -w)
@@ -344,7 +426,8 @@ if(UNIX AND NOT APPLE)
     snap_os_test(snap_audio_runtime_linux_test
                  tests/audio/audio_runtime_linux_test.cpp
                  host/linux/hooks_mods_stub.cpp host/loader.cpp host/elf_check.cpp host/hooks.cpp
-                 host/guest_tls_hooks.cpp host/mods/drpfast.cpp runtime/os/abi.cpp ${SNAP_OS_LAYER_SOURCES}
+                 host/guest_tls_hooks.cpp host/mods/drpfast.cpp host/mods/photoexport.cpp host/linux/photoexport_posix.cpp
+                 runtime/os/abi.cpp ${SNAP_OS_LAYER_SOURCES}
                  ${SNAP_LINUX_HLE_CORE_SOURCES} ${SNAP_LINUX_AUDIO_SOURCES})
     target_include_directories(snap_audio_runtime_linux_test PRIVATE host)
     target_compile_definitions(snap_audio_runtime_linux_test PRIVATE HLE_WITH_SDL3)
@@ -396,6 +479,9 @@ if(UNIX AND NOT APPLE)
 
   set(SNAP_LINUX_NVN_RENDERER_SOURCES ${SNAP_LINUX_SOURCES})
   list(FILTER SNAP_LINUX_NVN_RENDERER_SOURCES INCLUDE REGEX "^runtime/(nvn|fx/ocean_fft|os|hle|audio|ui|mods)/")
+  # runtime/hle/fs.cpp is classed `windows` in cmake/source_manifest.txt (it has an #ifdef _WIN32 branch), so the selection above leaves it out; this library needs its Linux (#else) branch
+  # (hle::register_fs, snap_fs_state_save), as the save sources are listed explicitly where they are used.
+  list(APPEND SNAP_LINUX_NVN_RENDERER_SOURCES runtime/hle/fs.cpp)
   add_library(snap_nvn_renderer_linux STATIC
     ${SNAP_LINUX_NVN_RENDERER_SOURCES}
     host/linux/window_opts_linux.cpp)
@@ -435,6 +521,13 @@ if(UNIX AND NOT APPLE)
   target_compile_options(snap_window_sdl3_linux_test PRIVATE -Wall -Wextra)
   target_link_libraries(snap_window_sdl3_linux_test PRIVATE snap_nvn_renderer_linux)
   add_test(NAME window_sdl3_linux COMMAND snap_window_sdl3_linux_test)
+
+  # These two run a real Host::Init, which reads and writes the default data and cache folders (settings.cfg, the pipeline/shader cache). Point them at
+  # a folder inside the build tree so running the suite never changes a developer's real settings or caches (it used to rewrite
+  # ~/.local/share/SnapRecomp/settings.cfg and ~/.cache/SnapRecomp/shadercache). The Vulkan loader still finds the system ICDs.
+  set(SNAP_TEST_HOME "${CMAKE_BINARY_DIR}/test_home_nvn")
+  set_tests_properties(nvn_renderer_linux window_sdl3_linux PROPERTIES ENVIRONMENT
+    "XDG_DATA_HOME=${SNAP_TEST_HOME}/data;XDG_CONFIG_HOME=${SNAP_TEST_HOME}/config;XDG_CACHE_HOME=${SNAP_TEST_HOME}/cache;NVN_CACHE_DIR=${SNAP_TEST_HOME}/cache/nvn")
 
   add_executable(snap_window_opts_linux_test
     tests/platform/window_opts_linux_test.cpp)
@@ -498,6 +591,45 @@ if(UNIX AND NOT APPLE)
   add_test(NAME preflight_linux
     COMMAND ${CMAKE_COMMAND} -E env SNAP_BOOT_LINUX_BIN=$<TARGET_FILE:snap_boot_linux>
             ${Python3_EXECUTABLE} -I ${PROJECT_SOURCE_DIR}/tests/platform/preflight_linux_test.py)
+
+  # RecompLauncher setup step: `snap_boot_linux prepare-inputs` checks and stages the five prebuilt inputs (docs/recomplauncher.md).
+  add_test(NAME prepare_inputs_linux
+    COMMAND ${CMAKE_COMMAND} -E env SNAP_BOOT_LINUX_BIN=$<TARGET_FILE:snap_boot_linux>
+            ${Python3_EXECUTABLE} -I ${PROJECT_SOURCE_DIR}/tests/platform/prepare_inputs_linux_test.py)
+  add_test(NAME recomplauncher_linux
+    COMMAND ${CMAKE_COMMAND} -E env SNAP_BOOT_LINUX_BIN=$<TARGET_FILE:snap_boot_linux>
+            ${Python3_EXECUTABLE} -I ${PROJECT_SOURCE_DIR}/tests/platform/recomplauncher_linux_test.py)
+  # Updater: version ordering, SHA256SUMS parser, Ed25519 (RFC 8032 vectors), release selection, curl fetch, install and rollback, with disposable keys.
+  snap_os_test(snap_updater_test tests/platform/updater_test.cpp runtime/util/sha256.cpp
+               runtime/updater/version.cpp runtime/updater/sums.cpp runtime/updater/verify.cpp runtime/updater/release.cpp
+               runtime/updater/fetch.cpp runtime/updater/install.cpp runtime/updater/updater.cpp
+               third_party/monocypher/monocypher.c third_party/monocypher/monocypher-ed25519.c)
+  add_test(NAME updater COMMAND snap_updater_test)
+  add_test(NAME release_workflow
+    COMMAND ${Python3_EXECUTABLE} -I ${PROJECT_SOURCE_DIR}/tests/platform/release_workflow_test.py)
+  add_test(NAME appimage_version
+    COMMAND ${Python3_EXECUTABLE} -I ${PROJECT_SOURCE_DIR}/tests/platform/appimage_version_test.py)
+  add_test(NAME source_commit
+    COMMAND ${Python3_EXECUTABLE} -I ${PROJECT_SOURCE_DIR}/tests/platform/source_commit_test.py)
+  add_test(NAME release_source_check
+    COMMAND ${Python3_EXECUTABLE} -I ${PROJECT_SOURCE_DIR}/tests/platform/release_source_check_test.py)
+  add_test(NAME release_assets_check
+    COMMAND ${Python3_EXECUTABLE} -I ${PROJECT_SOURCE_DIR}/tests/platform/release_assets_check_test.py)
+  add_test(NAME release_verify_cli
+    COMMAND ${Python3_EXECUTABLE} -I ${PROJECT_SOURCE_DIR}/tests/platform/release_verify_cli_test.py)
+  add_test(NAME ci_workflow
+    COMMAND ${Python3_EXECUTABLE} -I ${PROJECT_SOURCE_DIR}/tests/platform/ci_workflow_test.py)
+  add_test(NAME ci_ctest_judge
+    COMMAND ${Python3_EXECUTABLE} -I ${PROJECT_SOURCE_DIR}/tests/platform/ci_ctest_test.py)
+  # The release workflow runs this on the signature it just made, with the keys the app embeds, before anything is published.
+  snap_os_test(snap_release_verify scripts/release_verify.cpp runtime/updater/verify.cpp runtime/updater/sums.cpp runtime/updater/version.cpp
+               third_party/monocypher/monocypher.c third_party/monocypher/monocypher-ed25519.c)
+  add_test(NAME updater_e2e
+    COMMAND ${CMAKE_COMMAND} -E env SNAP_UPDATER_TEST_BIN=$<TARGET_FILE:snap_updater_test> SNAP_BOOT_LINUX_BIN=$<TARGET_FILE:snap_boot_linux>
+            ${Python3_EXECUTABLE} -I ${PROJECT_SOURCE_DIR}/tests/platform/updater_e2e_test.py)
+  add_executable(snap_sha256_test tests/platform/sha256_test.cpp runtime/util/sha256.cpp)
+  target_compile_features(snap_sha256_test PRIVATE cxx_std_20)
+  add_test(NAME sha256 COMMAND snap_sha256_test)
 
   snap_os_test(snap_crash_linux_test tests/platform/crash_linux_test.cpp host/linux/crash_linux.cpp)
   target_include_directories(snap_crash_linux_test PRIVATE host)

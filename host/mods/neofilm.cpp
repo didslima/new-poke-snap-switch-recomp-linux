@@ -196,14 +196,22 @@ void neo_init() {
 
 }  // namespace
 
-namespace hle::input { bool route_on(); void route_rail(uint64_t obj, float prog); void route_film(int count); }   // runtime/hle/input_core.cpp (route "wait" signals)
+// Rail object R: curve pointer at R+0x30, curve length at curve+0x3c. -1 (unknown: no mouse-look for this rail) unless every read is valid, finite and > 0.
+static float rail_curve_len(uint64_t R) {
+  if (IsBadReadPtr((void *)(R + 0x30), 8)) return -1.0f;
+  const uint64_t curve = *(const uint64_t *)(R + 0x30);
+  if (curve < 0x10000 || IsBadReadPtr((void *)(curve + 0x3c), 4)) return -1.0f;
+  const float len = *(const float *)(curve + 0x3c);
+  return std::isfinite(len) && len > 0.0f ? len : -1.0f;
+}
+namespace hle::input { bool route_on(); void route_rail(uint64_t obj, float prog, float curve_len); void route_film(int count); }   // runtime/hle/input_core.cpp (route "wait" signals)
 
 extern "C" void snap_intro_rail(uint64_t R);   // host/mods/introskip.cpp (skip course intro)
 extern "C" void snap_intro_film(int film);   // host/mods/introskip.cpp (end of course, once no photo can be taken)
 
 static void neo_speed_impl(Cpu *c) {
     snap_intro_rail(c->x[19]);
-    if (hle::input::route_on() && c->x[19] && !IsBadReadPtr((void *)(c->x[19] + 0x70), 4)) hle::input::route_rail(c->x[19], *(float *)(c->x[19] + 0x70));
+    if (hle::input::route_on() && c->x[19] && !IsBadReadPtr((void *)(c->x[19] + 0x70), 4)) hle::input::route_rail(c->x[19], *(float *)(c->x[19] + 0x70), rail_curve_len(c->x[19]));
     if (!g_neo_inited) neo_init();
     if (g_neo == 1.0 && !g_neo_log) return;
     uint64_t obj = c->x[19];

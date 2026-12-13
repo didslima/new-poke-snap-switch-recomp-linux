@@ -20,6 +20,7 @@ struct BootOpts {
     std::string main_lib = "build/aot/main/lib/libsnap_main.a";
     std::string sdk_lib = "build/aot/sdk/lib/libsnap_sdk.a";
     std::string cmd;
+    std::vector<std::string> backups_args;   // what followed --backups (or --mods)
     std::string arg;
     std::string trace_file;
     std::vector<std::string> stubs;
@@ -36,6 +37,7 @@ struct BootOpts {
     std::string profile;
     std::string romfs;
     std::string data_dir;
+    std::string stage_dir;   // --stage-dir, for the prepare-inputs command
     std::vector<std::pair<std::string, std::string>> cli_env;
     std::vector<std::pair<std::string, std::string>> cli_sets;
 };

@@ -260,7 +260,9 @@ int spawn_and_wait_game(const std::string &self_exe, const LauncherConfig &cfg, 
         return code;
     }
     if (WIFSIGNALED(status)) {
-        err_out = "Game stopped unexpectedly (signal " + std::to_string(WTERMSIG(status)) + ").";
+        err_out = "Game stopped unexpectedly (signal " + std::to_string(WTERMSIG(status)) +
+                  "). Your save is written in generations, so at most the last commit is lost; if the game cannot load it, run with --restore-backup to list "
+                  "and put back a backup. The next start says more (docs/crash-resume.md).";
         return 128 + WTERMSIG(status);
     }
     return 1;

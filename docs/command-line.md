@@ -1,5 +1,7 @@
 # Command line
 
+> **Linux fork:** the program is `snap_boot_linux` (or the AppImage); the examples below that say `SnapRecomp.exe` and use `D:\` paths are upstream's Windows ones, kept as the reference for the flags. The Linux-only commands (`prepare-inputs`, `update-*`) are at the end.
+
 Every option the launcher offers for starting the game also has a flag, so another launcher, a shortcut or a script can start Snap Recomp without our window. `SnapRecomp.exe --help` prints the same list.
 
 ```
@@ -20,7 +22,13 @@ SnapRecomp.exe --play [options]     start the game without the launcher window
 | `--width <px>`, `--height <px>` | Window size. |
 | `--profile <name>` | The profile to play, or the one `--import-save` and `--export-save` use. |
 | `--set <key>=<value>` | One setting for this start only. Repeat it for more settings. The settings file is not changed. |
-| `--data-dir <folder>` | Keeps saves, settings, mods, caches and logs in this folder. The folder is created when it is missing. |
+| `--data-dir <folder>` | Windows: keeps saves, settings, mods, caches and logs in this folder. **Linux:** moves only the config (`<folder>/config`, `SNAP_CONFIG_DIR`) and the saves (`<folder>/save`, `SNAP_SAVE_ROOT`), so their whole-save backups go to `<folder>/backup`. The mods folder (`SNAP_MODS_DIR`, else `$XDG_DATA_HOME/SnapRecomp/mods`), caches, logs and the crash marker (`<data root>/logs`) stay where they were; set `SNAP_MODS_DIR` yourself to move the mods. The folder is created when it is missing. |
+| `--vsync on\|adaptive\|fast\|off` | The present mode (`SNAP_VSYNC`). `fast` is MAILBOX (`mailbox` is accepted too). A mode the driver does not offer falls back to FIFO and says so in the log and under the Vsync row. |
+| `--aniso off\|2\|4\|8\|16` | Anisotropic filtering (`SNAP_ANISO`); `off` leaves the game's own filtering. |
+| `--hdr-photos on\|off` | An HDR PNG copy next to each exported photo (`SNAP_HDR_PHOTOS`, [hdr-photos.md](hdr-photos.md)); needs HDR output. |
+| `--shiny off\|on\|<n>` | Rare shiny Pokemon (`SNAP_SHINY`, `SNAP_SHINY_ODDS`): `on` is the default odds, `<n>` is 1 in n. |
+| `--crash-prompt on\|off` | The note at the next start when the last session did not close (`SNAP_CRASH_PROMPT`, [crash-resume.md](crash-resume.md)). |
+| `--backup on\|off`, `--backup-folder <folder>`, `--backup-keep <n>`, `--backup-include <list>` | The profile backups to a sync folder ([sync-backups.md](sync-backups.md)). |
 | `--help`, `-h`, `/?` | Prints the flag list and exits with code 0. |
 | `--version` | Prints the version and exits with code 0. |
 
@@ -76,10 +84,13 @@ Each of these does one launcher job without the launcher window. The game does n
 | `--check-install` | Checks the game files and prints the result. Exit code 0 when everything is in order, 1 when something is wrong. |
 | `--report` | Makes the problem report zip and prints its path. Nothing is uploaded. |
 | `--restore-backup` | Prints the save backups, newest first. `--restore-backup latest` or `--restore-backup <number>` puts that one back; the current save is backed up first. Exit code 0 done, 1 not restored, 2 wrong argument. |
+| `--restore-backup` (Linux) | Same as above on Linux: lists the whole-save backups (a damaged one is marked with the reason), or puts one back. `latest` is the newest backup that passes a full check, not just the newest folder. Refused while the game runs. `--restore-backup pending` shows the restore queued from the game's menu; `pending confirm` / `pending cancel` apply or drop one that is older than 24 hours (the game does not apply those by itself). |
+| `--backups` | The profile backups to a sync folder: `--backups list`, `now`, `config`, `verify [<n>]`, `restore <n\|latest> [--into-current --yes]` ([sync-backups.md](sync-backups.md)). The `--backup`, `--backup-folder`, `--backup-keep` and `--backup-include` flags go before it. On Linux this is the only launcher action that runs; the others print "unsupported Windows launcher option". |
+| `--mods` | Mod pack order and conflicts: `--mods list`, `conflicts [--files] [<id>]`, `order <id>...`, `move <id> up\|down\|top\|bottom\|<n>`, `enable <id>...`, `disable <id>...` ([mods.md](mods.md)). Linux: edits and checks `mods.json` only (the order and on/off flags) and never applies packs, because this build does not load them yet; it refuses to change a `mods.json` it cannot parse and exits with a nonzero status ([mods.md](mods.md#linux)). |
 | `--upscalers` | Prints DLSS, FSR and XeSS, whether each is installed, and where its license is. `--upscalers <name> --accept-license <name>` downloads that one from the vendor. Without `--accept-license` nothing is downloaded: the license is yours to accept. |
 | `--hdtex` | Prints the HD texture state. With options it runs the HD texture tool with them, for example `--hdtex --level hd --dry-run`; `builder\HD-TEXTURES.md` lists the options. The exit code is the tool's. |
 
-None of these opens a window. `--restore-backup`, `--upscalers` and `--hdtex` take everything after them as their own arguments, so put `--data-dir` and the other player flags before them.
+None of these opens a window. `--restore-backup`, `--backups`, `--mods`, `--upscalers` and `--hdtex` take everything after them as their own arguments, so put `--data-dir` and the other player flags before them.
 
 ## Setup flags
 
@@ -113,7 +124,9 @@ These do one job and exit. None opens the launcher.
 | `--import-save <folder or zip>` | Copies a save into the profile. Exit code 0 for success, 1 for a failure, 2 when the game is running. |
 | `--export-save <folder or zip>` | Writes the profile's save out, with the same exit codes. |
 | `--benchmark` | Plays the benchmark ride and writes a report. `--benchmark-capped` and `--benchmark-uncapped` pick the frame-rate mode, and `--benchmark-view <file>` shows an earlier report. |
+| `update-check`, `update-apply`, `update-rollback`, `update-status` | Linux AppImage only. Checks for a newer release of the Linux port, installs it after verifying its signature and checksum, or puts the previous version back. Nothing runs by itself. `--update-channel stable\|testing`. See [updates.md](updates.md). Exit code 0 done, 10 update available (`update-check`), 1 failed, 3 not available here. |
 | `--prepare-shaders` | Builds the shader cache ahead of play. Takes `--force`, `--visible`, `--list`, `--stop` and `--courses <list>`. |
+| `prepare-inputs --stage-dir <folder>` | Linux AppImage only. Checks the four game files (`--main`, `--sdk`, `--main-lib`, `--sdk-lib`) and the RomFS folder (`--romfs`) and stages them in `<folder>`. This is RecompLauncher's setup step: [recomplauncher.md](recomplauncher.md). Exit code 0 staged, 2 a bad input, 3 staging failed. |
 
 ## Exit codes
 

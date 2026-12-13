@@ -15,6 +15,9 @@
 #include "hle/hle.h"
 #include "hle/hle_config.h"
 #include "hle/live.h"
+#include "hle/save_backup.h"
+#include "backups_linux.h"
+#include "session_linux.h"
 #include "loader.h"
 #include "nvn/nvn_host.h"
 #include "os/os.h"
@@ -141,6 +144,7 @@ void hook_present(void *, int slot, int w, int h) {
         snap_audio_log_checks();
         snap_fs_drain_for_exit(5000);
         std::fflush(nullptr);
+        if (exit_code == 0) snap_linux::spawn_backup_after_exit();   // profile backups to the sync folder (docs/sync-backups.md): a separate process, after this one is gone; a signal exit never starts one
         std::_Exit(exit_code);
     }
     window_opts_wait_if_paused(
@@ -208,7 +212,18 @@ const char *init_stage_name(InitStage s) {
     return "unknown";
 }
 
+static bool init_guest_runtime_steps(const BootOpts &opts, bool validate_archives, InitResult &out);
+
 bool init_guest_runtime(const BootOpts &opts, bool validate_archives, InitResult &out) {
+    const bool ok = init_guest_runtime_steps(opts, validate_archives, out);
+    // A start that fails after the session marker was written (loader::load(), a shutdown request during init, a later stage) is a refused start, not a
+    // crash: take the marker back so the next launch does not say the game closed unexpectedly. Only the owner removes it, so this is safe when the
+    // marker was never written or belongs to another running game, and it is harmless if the caller's shutdown path removes it again.
+    if (!ok) snap_session_end();
+    return ok;
+}
+
+static bool init_guest_runtime_steps(const BootOpts &opts, bool validate_archives, InitResult &out) {
     out = InitResult{};
 
     // 1. Static preflight before mapping any guest address space.
@@ -271,6 +286,15 @@ bool init_guest_runtime(const BootOpts &opts, bool validate_archives, InitResult
     hle::init_trace_from_env();
     hle::load_config("");
     hle::activate_profiles();
+    hle::savebackup::startup_backup_and_restore();   // hold the queued restore's source, launch backup (save_backup_keep, default 3 on Linux; 0 = off), then the restore picked in the F1 menu of the last run (docs/save-backups.md)
+    {   // crash resume (docs/crash-resume.md): say so when the last session did not close, then keep a marker for this one until a clean exit
+        const snap_linux::PreviousSession prev = snap_linux::session_previous(hle::config().save_root);
+        if (prev.unclean) {
+            std::fprintf(stderr, "init_linux: %s\n", snap_linux::session_notice(prev).c_str());
+            snap_linux::session_acknowledge();
+        }
+        if (!snap_linux::session_begin() && snap_linux::session_enabled()) std::fprintf(stderr, "init_linux: note: the session marker could not be written (%s)\n", snap_linux::session_marker_path().c_str());
+    }
     // Apply the profile's frame-rate target before the first NVN present. The present hook also
     // calls this helper so changes made in the live options menu take effect without restarting.
     apply_frame_rate_target();
@@ -304,7 +328,13 @@ bool init_guest_runtime(const BootOpts &opts, bool validate_archives, InitResult
 
     // 3. Map and relocate guest modules (executes zero guest instructions).
     out.stage = InitStage::LoaderLoad;
-    if (!loader::load(opts.main_elf.c_str(), opts.sdk_elf.c_str())) {
+    // loader::load() reports most failures (a damaged or unmappable game file) by printing the reason and calling exit(2), not by returning false. That
+    // is a refused start, already shown to the player, so it must not leave a marker for the next start to call a crash. The hook runs only for the
+    // duration of the load; a fatal loader error later, while the game runs, keeps the marker.
+    loader::g_fatal_hook = [](const char *) { snap_session_end(); };
+    const bool loaded = loader::load(opts.main_elf.c_str(), opts.sdk_elf.c_str());
+    loader::g_fatal_hook = nullptr;
+    if (!loaded) {
         out.error = "loader::load() returned false";
         return false;
     }
@@ -400,6 +430,11 @@ void shutdown_guest_runtime() {
     snap_audio_log_checks();
     snap_audio_shutdown();
     g_host_win.destroy();
+    // Last, so a failure while shutting down still leaves the marker (that is not a clean close). Every orderly exit that reaches here after
+    // init_guest_runtime() - init, a run that does not execute the guest, --stop-after-init, an error return - closes the session; the present loop's
+    // exit (snap_fs_drain_for_exit) and a graceful signal already did. It only removes a marker this process owns, so calling it twice is harmless.
+    // A second shutdown signal or a crash leave through _exit and never get here, so their marker stays for the next start to report.
+    snap_session_end();
 }
 
 bool prepare_run_pipeline(const BootOpts &opts, const InitResult &init, RunPlan &out, std::string &err) {

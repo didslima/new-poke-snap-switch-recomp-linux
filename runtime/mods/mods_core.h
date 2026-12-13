@@ -31,6 +31,7 @@ struct Override {
 struct Conflict {
   std::string path;
   int winner = 0, loser = 0;
+  std::string winner_file, loser_file;   // the two files on disk; empty for a whole-file (romfs) conflict or a zip that is only listed
 };
 
 uint32_t crc32(const void* data, size_t n);
@@ -66,6 +67,41 @@ std::string default_root();
 // unpack = false (the launcher's conflict list): enabled zips are read from their file list and not unpacked, so the
 // index has the same keys and conflicts but no servable files or romfs layers for them.
 void load(const std::string& root, Index& out, std::vector<std::string>& warnings, bool unpack = true);
+
+// ---- Order and conflicts for the command line and the launcher (one source: the same mods.json and loader as the game).
+struct OrderEntry {
+  std::string id;
+  bool enabled = false;
+  bool listed = true;        // in mods.json (false: a pack on disk that mods.json does not list; off until switched on)
+  std::string name;          // pack.json name (the id when there is none)
+};
+// The packs a player can order, in priority order: the packs mods.json lists that exist on disk, then packs on disk that it
+// does not list (off). "native-options" (the game's own settings tab) is never in it.
+std::vector<OrderEntry> list_order(const std::string& root, std::vector<std::string>& warnings);
+// Writes the "packs" list of mods.json from `visible` (as list_order returned it, reordered or with flags changed), then the entries the list
+// does not show (native-options, packs whose folder is missing) as they were. Only the bytes of that one value are replaced: every other key, comment,
+// number, escape and space of the file stays exactly as it was. When that is not possible without losing something (the file is not valid JSON or not an
+// object, is a link, has "packs" twice, a comment or an unknown key inside "packs", or two pack ids differ only in capitals) nothing is written, the file
+// keeps its bytes, and false + err says why. The new file is written next to it under a unique name, flushed, and renamed over it only if the file is
+// still the one that was read. docs/mods.md "Linux".
+//
+// The same function is what the in-game Mods tab uses (nothing else writes mods.json): it takes mods.json.lock before it looks at the file and holds it until the
+// rename is done. `loaded_stamp` (from file_stamp() when the list was read) makes the write refuse, with the file untouched, when mods.json is no longer the file the
+// list was read from (a --mods command or an editor changed it since), so a list on screen cannot silently undo a newer change.
+// `committed_stamp` (optional) receives file_stamp() of the file this call wrote, read while the lock is still held, so a caller that keeps a stamp for its next save
+// never adopts somebody else's later write by reading the stamp afterwards.
+bool save_order(const std::string& root, const std::vector<OrderEntry>& visible, std::string* err, const std::string* loaded_stamp = nullptr, std::string* committed_stamp = nullptr);
+// A short text that changes when mods.json is replaced or edited (size, time, inode); "absent" when there is no file; "unreadable" when it is a link or not a plain file.
+std::string file_stamp(const std::string& root);
+// Tests only: called with the path of the finished temporary file just before it replaces mods.json (nullptr: none).
+void set_test_hook_before_replace(void (*hook)(const std::string& tmp_path));
+void set_test_lock_wait_ms(int ms);   // tests: how long an edit waits for another edit's lock (default 30000)
+// Command line: `--mods list|conflicts|order|move|enable|disable ...` (docs/mods.md). Returns the text to print and sets
+// *code (0 ok, 1 failed, 2 bad arguments). Changes mods.json only for order, move, enable and disable.
+std::string cli(const std::string& root, const std::vector<std::string>& args, int* code);
+// How many files each (winner, loser) pair of enabled packs shares, most first; ids, not indexes.
+struct PairCount { std::string winner, loser; int count = 0; };
+std::vector<PairCount> conflict_pairs(const Index& ix);
 
 // ---- Zipped packs. A pack may be a folder or <root>/<id>.zip with the same layout inside (at the top of the zip, or in
 // one folder at its top). The zip is never changed: an enabled zip is unpacked once into <root>/.unpacked/<id>/ and read

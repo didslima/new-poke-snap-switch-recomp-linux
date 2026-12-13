@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+# AppRun of the New Pokemon Snap Recomp AppImage (scripts/build-appimage.sh copies this file). Also what RecompLauncher starts: it unpacks the
+# AppImage into a folder and runs this file with APPDIR set and APPIMAGE unset (docs/recomplauncher.md).
+set -euo pipefail
+HERE="$(cd "$(dirname "$0")" && pwd)"
+export LD_LIBRARY_PATH="${HERE}/usr/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+
+# RecompLauncher gives every game one data folder (RECOMPLAUNCHER_DATA) and expects saves, settings, caches and logs to stay in it. The game finds
+# its folders through the XDG variables, so they are pointed into it. A standalone start (variable not set) keeps the usual places. Set
+# SNAP_IGNORE_LAUNCHER_DATA=1 to keep the usual places even under the launcher. --data-dir on the command line still wins for saves and config.
+if [[ -n "${RECOMPLAUNCHER_DATA:-}" && -z "${SNAP_IGNORE_LAUNCHER_DATA:-}" ]]; then
+  export XDG_DATA_HOME="${RECOMPLAUNCHER_DATA}/xdg-data"
+  export XDG_CONFIG_HOME="${RECOMPLAUNCHER_DATA}/xdg-config"
+  export XDG_CACHE_HOME="${RECOMPLAUNCHER_DATA}/cache"
+  mkdir -p "${XDG_DATA_HOME}" "${XDG_CONFIG_HOME}" "${XDG_CACHE_HOME}"
+fi
+
+export NVN_CACHE_DIR="${NVN_CACHE_DIR:-${XDG_CACHE_HOME:-${HOME}/.cache}/SnapRecomp/nvn_cache}"
+export SNAP_CUTSCENE_ULTRAWIDE="${SNAP_CUTSCENE_ULTRAWIDE:-1}"
+exec "${HERE}/usr/bin/snap_boot_linux" "$@"

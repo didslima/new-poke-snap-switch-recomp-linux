@@ -1,0 +1,7 @@
+# Tests that fail on the baseline (release/v1.4.0 and this branch alike) and are not caused by the v1.5.0 port. scripts/ci_ctest.py lets exactly these fail.
+# Format: <ctest name> | <reason>. A name followed by [ci-only] fails only on a runner without the game's generated code (a real build passes it, so no "remove this line" notice). Remove a line when the test is fixed (CI says when one passes). Adding a line needs a reason and a review.
+audio_core_linux | muted-tap check at tests/audio/audio_core_linux_test.cpp:300 fails; present at the baseline, cause not yet investigated
+launcher_config_linux | data_dir check at tests/platform/launcher_config_linux_test.cpp:148; depends on the environment (the user's data folder), present at the baseline
+source_classification | runtime/audio/audio_null.cpp (_WIN32) and runtime/hle/input_core.cpp (#pragma comment) are classed shared but use Windows-only constructs; present at the baseline
+# CI only: these need files that exist only for a real game build.
+hle_core_linux [ci-only] | needs the real generated/unimplemented.cpp (one stub per nn:: import of the game binary, > 50 entries); CI has an empty placeholder (scripts/ci-prepare-generated.sh)

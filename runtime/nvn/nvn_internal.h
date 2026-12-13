@@ -699,11 +699,12 @@ void PersistScrub(QueueImpl* q, const std::unordered_set<const void*>& dead);   
 enum LifeStat {
   LS_RESUBMIT, LS_STALE_HANDLE, LS_LISTS_MADE, LS_RETIRED, LS_DESTROYED, LS_SLOTS_CLEARED, LS_PERSIST_SCRUB, LS_RB_WAIT_POOL_GONE,
   LS_PIPE_SKIP, LS_BC_RECREATE, LS_AA_RESIZE, LS_CUBE_COPY, LS_FLUSH_GPU_OVERLAP, LS_CLEAR_SCISSORED, LS_X_ALPHA_VIEWS, LS_BACKING_RACE,
-  LS_LIST_CTL_RETIRE, LS_LIST_NO_CTL,
+  LS_LIST_CTL_RETIRE, LS_LIST_NO_CTL, LS_PIPE_HOLD, LS_PIPE_FAIL,
   LS_COUNT
 };
 extern std::atomic<uint64_t> g_lifeStat[LS_COUNT];
 inline void LifeCount(LifeStat s, uint64_t n = 1) { g_lifeStat[s].fetch_add(n, std::memory_order_relaxed); }
+extern std::atomic<uint32_t> g_pipeSkipFrame;   // draws skipped for a pending pipeline since the last present (nvn_draw.cpp); the present holds the last good frame
 void LifeStatsTick();                  // at present: SNAP_NVN_STATS=1 prints the counters every 300 presents
 
 // ---- save states, NVN side (nvn_state.cpp; docs/save-states.md 1.4, 2.6) --------------------------------------------------------------
