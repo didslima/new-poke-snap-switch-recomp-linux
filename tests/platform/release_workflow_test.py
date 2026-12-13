@@ -39,6 +39,7 @@ class ReleaseWorkflow(unittest.TestCase):
         for name, j in self.jobs.items():
             self.assertIn('permissions', j, name)
         self.assertEqual(self.jobs['sign']['permissions'], {'contents': 'read'})
+        self.assertEqual(self.jobs['inspect']['permissions'], {'contents': 'read'})     # the job that opens the uploaded file: read only, never write
         self.assertEqual(self.jobs['collect']['permissions'], {'contents': 'write'})   # to read the draft; it has no secret and no environment
         self.assertEqual(self.jobs['publish']['permissions'], {'contents': 'write'})
 
@@ -65,6 +66,7 @@ class ReleaseWorkflow(unittest.TestCase):
 
     def test_environments(self):
         self.assertNotIn('environment', self.jobs['collect'])
+        self.assertNotIn('environment', self.jobs['inspect'])
         self.assertEqual(self.jobs['sign']['environment'], 'release-signing')
         pub = self.jobs['publish']['environment']
         self.assertIn('release-publish-stable', pub)
@@ -72,8 +74,9 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertIn("== 'stable'", pub)   # stable gets the stable environment, anything else the RC one
 
     def test_job_chain_and_dry_run(self):
-        self.assertEqual(self.jobs['sign']['needs'], 'collect')
-        self.assertEqual(sorted(self.jobs['publish']['needs']), ['collect', 'sign'])
+        self.assertEqual(self.jobs['inspect']['needs'], 'collect')
+        self.assertEqual(sorted(self.jobs['sign']['needs']), ['collect', 'inspect'])
+        self.assertEqual(sorted(self.jobs['publish']['needs']), ['collect', 'inspect', 'sign'])
         self.assertIn('inputs.dry_run', self.jobs['publish']['if'])
         self.assertTrue(self.on['workflow_dispatch']['inputs']['dry_run']['default'])
         self.assertFalse(self.on['workflow_dispatch']['inputs']['make_latest']['default'])
@@ -92,9 +95,9 @@ class ReleaseWorkflow(unittest.TestCase):
 
     def test_signature_is_verified_before_publishing(self):
         sign_runs = ' '.join(st.get('run', '') for st in self.steps('sign'))
-        self.assertLess(sign_runs.index('release_sign.py sign'), sign_runs.index('snap_release_verify'))
+        self.assertLess(sign_runs.index('release_sign.py sign'), sign_runs.index('./snap_release_verify'))
         pub_runs = ' '.join(st.get('run', '') for st in self.steps('publish'))
-        self.assertLess(pub_runs.index('snap_release_verify'), pub_runs.index('--method PATCH'))
+        self.assertLess(pub_runs.index('./snap_release_verify'), pub_runs.index('--method PATCH'))
         self.assertIn('sha256sum --check --strict', pub_runs)
         self.assertIn('make_latest', pub_runs)
 
@@ -109,10 +112,13 @@ class ReleaseWorkflow(unittest.TestCase):
         inp = self.on['workflow_dispatch']['inputs']['source_commit']
         self.assertTrue(inp['required'])
         self.assertEqual(inp['type'], 'string')
-        collect = self.text[self.text.index('  collect:'):self.text.index('  sign:')]
+        collect = self.text[self.text.index('  collect:'):self.text.index('  inspect:')]
+        inspect = self.text[self.text.index('  inspect:'):self.text.index('  sign:')]
+        sign = self.text[self.text.index('  sign:'):self.text.index('  publish:')]
         self.assertIn('release_source_check.sh "$TAG" "$SOURCE"', collect)          # exists, permitted branch, tag still free
-        self.assertIn('release_sign.py appimage-commit', collect)                   # what the AppImage itself declares
-        self.assertIn('[[ "$declared" == "$SOURCE" ]]', collect)               # the AppImage's declaration must equal the input
+        self.assertIn('release_sign.py appimage-commit', inspect)                   # what the AppImage itself declares
+        self.assertIn('[[ "$DECLARED" == "$SOURCE" ]]', sign)                       # sign compares it with the input itself, before the secret step
+        self.assertLess(sign.index('[[ "$DECLARED" == "$SOURCE" ]]'), sign.index('Sign SHA256SUMS'))
         self.assertIn('--source "$SOURCE"', collect)                                # and it goes into the signed header
         self.assertIn('refs/heads/$default', collect)                               # dispatched from the default branch only
         code = '\n'.join(l for l in self.text.splitlines() if not l.lstrip().startswith('#'))
@@ -137,27 +143,54 @@ class ReleaseWorkflow(unittest.TestCase):
         for n in names:
             self.assertNotRegex(n, r'[*?\[\]]')
 
-    def test_the_step_that_opens_the_appimage_has_no_token_and_no_secret(self):
-        steps = [s for s in self.steps('collect') if 'appimage-commit' in s.get('run', '')]
-        self.assertEqual(len(steps), 1)
-        st = steps[0]
-        self.assertEqual(sorted(st.get('env', {})), ['SOURCE', 'TAG'])             # nothing else, in particular no GH_TOKEN
-        self.assertNotIn('github.token', str(st))
-        self.assertNotIn('secrets.', str(st))
-        self.assertNotIn('gh api', st['run'])                                       # and it makes no API call
-        self.assertNotIn('GH_TOKEN', st['run'])
-        # the step that does hold the token never opens the squashfs
-        for other in self.steps('collect'):
-            if 'GH_TOKEN' in other.get('env', {}):
-                self.assertNotIn('unsquashfs', other.get('run', ''))
-                self.assertNotIn('appimage-commit', other.get('run', ''))
-        # and the validation is still there, in order: the header check before the squashfs read, the comparison with the input after it
-        names = [s.get('name', '') for s in self.steps('collect')]
-        self.assertLess(names.index("Download and check the draft's assets"), names.index(st['name']))
-        self.assertLess(names.index(st['name']), names.index('Write SHA256SUMS'))
-        self.assertIn('[[ "$declared" == "$SOURCE" ]]', st['run'])
-        # no job-wide token in env that every step would inherit
-        self.assertNotIn('env', self.jobs['collect'])
+    def test_the_job_that_opens_the_appimage_holds_nothing_worth_stealing(self):
+        j = self.jobs['inspect']
+        self.assertEqual(j['permissions'], {'contents': 'read'})
+        self.assertNotIn('environment', j)
+        self.assertNotIn('env', j)
+        self.assertEqual(list(j['outputs']), ['declared'])
+        blob = str(j)
+        self.assertNotIn('secrets.', blob)
+        self.assertNotIn('github.token', blob)
+        self.assertNotIn('GH_TOKEN', blob)
+        self.assertNotIn('upload-artifact', blob)                     # it publishes nothing that a later job could trust
+        self.assertNotIn('gh api', blob)
+        self.assertNotIn('GITHUB_ENV', blob)
+        self.assertNotIn('GITHUB_PATH', blob)
+        downloads = [s for s in j['steps'] if str(s.get('uses', '')).startswith('actions/download-artifact@')]
+        self.assertEqual([s['with']['name'] for s in downloads], ['release-appimage'])   # only the AppImage, not the checksums
+        reads = [s for s in j['steps'] if 'appimage-commit' in s.get('run', '')]
+        self.assertEqual(len(reads), 1)
+        self.assertEqual(sorted(reads[0]['env']), ['TAG'])
+        self.assertNotIn('sudo', reads[0]['run'])                    # installing the package is an earlier step of its own
+        installs = [s for s in j['steps'] if 'apt-get install' in s.get('run', '')]
+        self.assertEqual(len(installs), 1)
+        self.assertLess(j['steps'].index(installs[0]), j['steps'].index(reads[0]))
+        # nothing else in the workflow opens a squashfs
+        for job in ('collect', 'sign', 'publish'):
+            self.assertNotIn('unsquashfs', str(self.jobs[job]))
+            self.assertNotIn('appimage-commit', str(self.jobs[job]))
+            self.assertNotIn('squashfs', str(self.jobs[job]))
+
+    def test_sign_and_publish_do_not_trust_the_inspect_result_or_a_prebuilt_verifier(self):
+        for job in ('sign', 'publish'):
+            runs = ' '.join(s.get('run', '') for s in self.jobs[job]['steps'])
+            envs = str([s.get('env', {}) for s in self.jobs[job]['steps']])
+            self.assertIn("needs.inspect.outputs.declared", envs)
+            self.assertIn('[[ "$DECLARED" =~ ^[0-9a-f]{40}$', runs)       # format checked here
+            self.assertIn('"$DECLARED" == "$SOURCE"', runs)               # and equal to the requested commit
+            self.assertIn('-o snap_release_verify', runs)                 # the verifier is built in this job from its own checkout ...
+            self.assertNotIn('collected/snap_release_verify', runs)       # ... never taken from an artifact
+            self.assertIn('./snap_release_verify', runs)
+        # the artifact the other jobs download holds no binary
+        collect = str(self.jobs['collect'])
+        self.assertNotIn('snap_release_verify', collect)
+        # sign checks the answer before the secret step and the secret step stays the only one that sees the key
+        sign = [s.get('name') for s in self.jobs['sign']['steps']]
+        self.assertLess(sign.index('Check what the inspect job reported against the requested commit'), sign.index('Sign SHA256SUMS'))
+        # a tampered inspect answer cannot be what gets signed: the signed header and the verifier use the INPUT, not the answer
+        self.assertNotIn('DECLARED', ' '.join(s.get('run', '') for s in self.jobs['sign']['steps'] if 'release_sign.py sums' in s.get('run', '')))
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

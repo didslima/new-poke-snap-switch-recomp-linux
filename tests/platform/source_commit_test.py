@@ -105,7 +105,13 @@ class BuildScript(unittest.TestCase):
         self.assertEqual(r.returncode, 2, r.stderr)
         self.assertIn('inside another git repository', r.stderr)
         self.assertFalse((inner / 'build' / 'appimage' / 'New-Pokemon-Snap-Recomp.AppDir' / 'snap-source-commit').exists())
-        self.assertNotEqual(outer_head, '')
+        # the outer repository's commit is nowhere in what the script said or made, and the outer repository itself is untouched
+        self.assertNotIn(outer_head, r.stdout + r.stderr)
+        for f in (inner / 'build').rglob('*'):
+            if f.is_file():
+                self.assertNotIn(outer_head.encode(), f.read_bytes(), str(f))
+        self.assertEqual(sh('git', 'rev-parse', 'HEAD', cwd=outer).stdout.strip(), outer_head)
+        self.assertEqual(sh('git', 'status', '--porcelain', '--untracked-files=no', cwd=outer).stdout, '')
 
     def test_a_nested_dev_build_is_allowed_but_never_records_the_outer_commit(self):
         outer, inner = self.nest()
@@ -113,6 +119,26 @@ class BuildScript(unittest.TestCase):
                env=dict(self.env, SNAP_DEV_BUILD='1', SNAP_BUILD_DIR=str(inner / 'build'), SNAP_DIST_DIR=str(inner / 'dist')))
         self.assertIn('could not locate libSDL3', r.stderr)
         self.assertFalse((inner / 'build' / 'appimage' / 'New-Pokemon-Snap-Recomp.AppDir' / 'snap-source-commit').exists())
+
+    def test_a_linked_git_worktree_is_the_project(self):
+        """The maintainer builds from `git worktree` checkouts (.git is a file there): the worktree's own HEAD is what gets recorded."""
+        g = ['git', '-c', 'user.name=t', '-c', 'user.email=t@invalid']
+        wt = Path(tempfile.mkdtemp()) / 'wt'
+        self.addCleanup(shutil.rmtree, wt.parent, True)
+        self.assertEqual(sh(*g, 'worktree', 'add', '-q', '-b', 'side', wt, cwd=self.td).returncode, 0)
+        (wt / 'tracked.txt').write_text('on the worktree branch\n')
+        sh(*g, 'add', 'tracked.txt', cwd=wt)
+        sh(*g, 'commit', '-q', '-m', 'wt', cwd=wt)
+        wt_head = sh('git', 'rev-parse', 'HEAD', cwd=wt).stdout.strip()
+        self.assertNotEqual(wt_head, self.head)
+        self.assertTrue((wt / '.git').is_file())
+        (wt / 'build').mkdir()
+        shutil.copy(self.td / 'build' / 'snap_boot_linux', wt / 'build' / 'snap_boot_linux')
+        r = sh('bash', wt / 'scripts' / 'build-appimage.sh', cwd=wt, env=dict(self.env, SNAP_BUILD_DIR=str(wt / 'build'), SNAP_DIST_DIR=str(wt / 'dist')))
+        self.assertIn('could not locate libSDL3', r.stderr)
+        self.assertEqual((wt / 'build' / 'appimage' / 'New-Pokemon-Snap-Recomp.AppDir' / 'snap-source-commit').read_text(), wt_head + '\n')
+        (wt / 'tracked.txt').write_text('dirty\n')                   # and a worktree gets the same dirty-file protection
+        self.assertEqual(sh('bash', wt / 'scripts' / 'build-appimage.sh', cwd=wt, env=dict(self.env, SNAP_BUILD_DIR=str(wt / 'build'), SNAP_DIST_DIR=str(wt / 'dist'))).returncode, 2)
 
     def test_a_symlinked_project_path_is_still_the_project(self):
         link = Path(tempfile.mkdtemp()) / 'link'
