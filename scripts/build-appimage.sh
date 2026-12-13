@@ -4,6 +4,10 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+# An inherited GIT_DIR / GIT_WORK_TREE / GIT_INDEX_FILE ... would point every git call below at some other repository, past the checks that
+# decide which commit gets recorded. Drop all of git's repository-location variables; git then discovers the repository from ROOT_DIR alone.
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_NAMESPACE GIT_PREFIX GIT_CEILING_DIRECTORIES GIT_DISCOVERY_ACROSS_FILESYSTEM GIT_CONFIG GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT GIT_REPLACE_REF_BASE GIT_GRAFT_FILE GIT_SHALLOW_FILE GIT_IMPLICIT_WORK_TREE GIT_NO_REPLACE_OBJECTS GIT_QUARANTINE_PATH
 VERSION="${SNAP_LINUX_PORT_VERSION:-${SNAP_VERSION:-1.5.0-linux.1}}"
 BUILD_DIR="${SNAP_BUILD_DIR:-${ROOT_DIR}/build/cmake-partb}"
 OUT_DIR="${SNAP_DIST_DIR:-${ROOT_DIR}/dist}"
@@ -53,16 +57,34 @@ if [[ ! "${SOURCE_COMMIT}" =~ ^[0-9a-f]{40}$ ]]; then
   fi
 fi
 
-APPIMAGETOOL="${APPIMAGETOOL:-${HOME}/.cache/snap-appimage/appimagetool-x86_64.AppImage}"
-if [[ ! -x "${APPIMAGETOOL}" ]]; then
-  if command -v appimagetool >/dev/null 2>&1; then
-    APPIMAGETOOL="$(command -v appimagetool)"
+# appimagetool is run on the maintainer's machine and makes the file that gets signed, so it is a fixed, published release checked against a SHA-256
+# before it is ever executed (the old "continuous" download changed under us and was not checked). The digest is the one GitHub publishes for the
+# 1.9.1 asset; to move to another release, change both lines below together. APPIMAGETOOL=/path/to/tool is an explicit choice and is used as given.
+APPIMAGETOOL_VERSION="1.9.1"
+APPIMAGETOOL_SHA256="ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0"
+if [[ -n "${APPIMAGETOOL:-}" ]]; then
+  [[ -x "${APPIMAGETOOL}" ]] || { echo "error: APPIMAGETOOL=${APPIMAGETOOL} is not an executable file" >&2; exit 2; }
+  echo "Using appimagetool from APPIMAGETOOL (not checked against the pinned ${APPIMAGETOOL_VERSION} digest): ${APPIMAGETOOL}"
+else
+  APPIMAGETOOL="${HOME}/.cache/snap-appimage/appimagetool-${APPIMAGETOOL_VERSION}-x86_64.AppImage"
+  if [[ -e "${APPIMAGETOOL}" ]]; then
+    got="$(sha256sum "${APPIMAGETOOL}" | cut -d' ' -f1)"
+    [[ "${got}" == "${APPIMAGETOOL_SHA256}" ]] || { echo "error: ${APPIMAGETOOL} has SHA-256 ${got}, not the pinned ${APPIMAGETOOL_SHA256}. Delete it to download it again." >&2; exit 2; }
   else
-    echo "Downloading appimagetool-x86_64.AppImage to ${APPIMAGETOOL}..."
+    echo "Downloading appimagetool ${APPIMAGETOOL_VERSION} to ${APPIMAGETOOL}..."
     mkdir -p "$(dirname "${APPIMAGETOOL}")"
-    curl -fsSL -L "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage" -o "${APPIMAGETOOL}"
-    chmod +x "${APPIMAGETOOL}"
+    tmp="$(mktemp "${APPIMAGETOOL}.XXXXXX")"
+    curl -fsSL -L "https://github.com/AppImage/appimagetool/releases/download/${APPIMAGETOOL_VERSION}/appimagetool-x86_64.AppImage" -o "${tmp}"
+    got="$(sha256sum "${tmp}" | cut -d' ' -f1)"
+    if [[ "${got}" != "${APPIMAGETOOL_SHA256}" ]]; then
+      rm -f "${tmp}"
+      echo "error: the downloaded appimagetool has SHA-256 ${got}, not the pinned ${APPIMAGETOOL_SHA256}; not using it." >&2
+      exit 2
+    fi
+    chmod +x "${tmp}"
+    mv "${tmp}" "${APPIMAGETOOL}"
   fi
+  [[ -x "${APPIMAGETOOL}" ]] || chmod +x "${APPIMAGETOOL}"
 fi
 
 rm -rf "${APP_DIR}"

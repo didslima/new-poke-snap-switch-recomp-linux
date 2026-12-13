@@ -100,18 +100,15 @@ jobs:
         run: |
           set -euo pipefail
           mkdir assets
-          gh api "repos/$REPO/releases/$ID" --jq '.assets[] | "\(.id) \(.name)"' | while read -r aid name; do
-            [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}$ ]] || { echo "::error::unexpected asset name"; exit 1; }
-            gh api -H 'Accept: application/octet-stream' "repos/$REPO/releases/assets/$aid" > "assets/$name"
-          done
+          want="New-Pokemon-Snap-Linux-$TAG-x86_64.AppImage"
+          # the one place that decides which assets are acceptable (scripts/release_assets_check.py); the file name used below is built here, never taken from the draft
+          aid=$(gh api "repos/$REPO/releases/$ID" --jq '.assets[] | "\(.id) \(.name)"' | python3 scripts/release_assets_check.py select --tag "$TAG")
+          gh api -H 'Accept: application/octet-stream' "repos/$REPO/releases/assets/$aid" > "assets/$want"
+          python3 scripts/release_assets_check.py dir --tag "$TAG" --dir assets
           python3 - "$TAG" <<'PY'
           import os, sys
           tag = sys.argv[1]
           want = f'New-Pokemon-Snap-Linux-{tag}-x86_64.AppImage'
-          names = sorted(os.listdir('assets'))
-          assert want in names, f'the draft has no {want}'
-          for n in names:
-              assert n == want, f'unexpected asset {n}: the draft may hold only {want} (SHA256SUMS and its signature are made here)'
           p = os.path.join('assets', want)
           assert 0 < os.path.getsize(p) <= 1 << 30, 'unusable AppImage size'
           h = open(p, 'rb').read(16)
@@ -124,7 +121,7 @@ jobs:
           SOURCE: ${{ inputs.source_commit }}
         run: |
           set -euo pipefail
-          python3 scripts/release_sign.py sums --tag "$TAG" --source "$SOURCE" --out SHA256SUMS assets/*
+          python3 scripts/release_sign.py sums --tag "$TAG" --source "$SOURCE" --out SHA256SUMS "assets/New-Pokemon-Snap-Linux-$TAG-x86_64.AppImage"
           cat SHA256SUMS
           echo "sha256=$(sha256sum SHA256SUMS | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       # Two artifacts. The inspect job gets only the AppImage; sign and publish get the checksums and the same files (and re-check every hash).
@@ -217,12 +214,12 @@ jobs:
           [[ "$WANT" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::collect did not report a checksum for SHA256SUMS"; exit 1; }
           [[ "$(sha256sum collected/SHA256SUMS | cut -d' ' -f1)" == "$WANT" ]] || { echo "::error::collected/SHA256SUMS is not the file collect wrote (an artifact was replaced)"; exit 1; }
       - name: Check that the checksums still match the files
+        env:
+          TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          cd collected
-          # SHA256SUMS lists the assets by name; check them as they are now (and that nothing else is in the folder)
-          tail -n +2 SHA256SUMS | (cd assets && sha256sum --check --strict -)
-          test "$(tail -n +2 SHA256SUMS | wc -l)" = "$(ls assets | wc -l)"
+          # exactly the one expected asset in the folder (hidden entries counted), listed by SHA256SUMS under that name, with the hash it has now
+          python3 scripts/release_assets_check.py dir --tag "$TAG" --dir collected/assets --sums collected/SHA256SUMS
       - name: Build the verifier from this job's own checkout
         run: |
           set -euo pipefail
@@ -307,11 +304,13 @@ jobs:
           # still true at publish time: the commit is on a permitted branch and nobody has made the tag in the meantime
           bash scripts/release_source_check.sh "$TAG" "$SOURCE"
           mkdir now
-          jq -r '.assets[] | "\(.id) \(.name)"' rel.json | while read -r aid name; do
-            gh api -H 'Accept: application/octet-stream' "repos/$REPO/releases/assets/$aid" > "now/$name"
-          done
-          test "$(ls now)" = "$(ls collected/assets)"
-          tail -n +2 signed/SHA256SUMS | (cd now && sha256sum --check --strict -)
+          want="New-Pokemon-Snap-Linux-$TAG-x86_64.AppImage"
+          aid=$(jq -r '.assets[] | "\(.id) \(.name)"' rel.json | python3 scripts/release_assets_check.py select --tag "$TAG")
+          gh api -H 'Accept: application/octet-stream' "repos/$REPO/releases/assets/$aid" > "now/$want"
+          # the same checks as collect and sign: exactly one expected asset (hidden entries counted), the hash the signed SHA256SUMS lists, and the file collect saw
+          python3 scripts/release_assets_check.py dir --tag "$TAG" --dir now --sums signed/SHA256SUMS
+          python3 scripts/release_assets_check.py dir --tag "$TAG" --dir collected/assets --sums signed/SHA256SUMS
+          cmp "now/$want" "collected/assets/$want"
       - name: Publish
         env:
           TAG: ${{ inputs.tag }}

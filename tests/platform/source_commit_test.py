@@ -120,6 +120,66 @@ class BuildScript(unittest.TestCase):
         self.assertIn('could not locate libSDL3', r.stderr)
         self.assertFalse((inner / 'build' / 'appimage' / 'New-Pokemon-Snap-Recomp.AppDir' / 'snap-source-commit').exists())
 
+    def _other_repo(self):
+        """A second, clean repository with a different HEAD, as an attacker or a stray shell variable might point git at."""
+        other = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, other, True)
+        g = ['git', '-c', 'user.name=t', '-c', 'user.email=t@invalid']
+        sh('git', 'init', '-q', '-b', 'main', cwd=other)
+        (other / 'o.txt').write_text('other\n')
+        sh(*g, 'add', 'o.txt', cwd=other)
+        sh(*g, 'commit', '-q', '-m', 'other', cwd=other)
+        head = sh('git', 'rev-parse', 'HEAD', cwd=other).stdout.strip()
+        self.assertNotEqual(head, self.head)
+        return other, head
+
+    def test_inherited_git_location_variables_cannot_redirect_the_check(self):
+        other, other_head = self._other_repo()
+        redirects = {
+            'GIT_DIR+GIT_WORK_TREE': {'GIT_DIR': str(other / '.git'), 'GIT_WORK_TREE': str(other)},
+            'GIT_DIR': {'GIT_DIR': str(other / '.git')},
+            'GIT_COMMON_DIR': {'GIT_COMMON_DIR': str(other / '.git')},
+            'GIT_INDEX_FILE': {'GIT_INDEX_FILE': str(other / '.git' / 'index')},
+            'GIT_OBJECT_DIRECTORY': {'GIT_OBJECT_DIRECTORY': str(other / '.git' / 'objects')},
+            'GIT_ALTERNATE_OBJECT_DIRECTORIES': {'GIT_ALTERNATE_OBJECT_DIRECTORIES': str(other / '.git' / 'objects')},
+        }
+        for name, extra in redirects.items():
+            with self.subTest(name):
+                # clean project: the PROJECT's commit is recorded, never the other repository's
+                shutil.rmtree(self.td / 'build' / 'appimage', True)
+                r = self.build(**extra)
+                self.assertIn('could not locate libSDL3', r.stderr, r.stderr)
+                self.assertEqual(self.recorded().read_text(), self.head + '\n', name)
+                self.assertNotIn(other_head, r.stdout + r.stderr)
+                # dirty project: still refused, although the other repository (which git would have been looking at) is clean
+                (self.td / 'tracked.txt').write_text('dirty ' + name + '\n')
+                shutil.rmtree(self.td / 'build' / 'appimage', True)
+                r = self.build(**extra)
+                self.assertEqual(r.returncode, 2, r.stderr)
+                self.assertIn('modified tracked files', r.stderr)
+                self.assertFalse(self.recorded().exists())
+                sh('git', 'checkout', '--', 'tracked.txt', cwd=self.td)
+        self.assertEqual(sh('git', 'rev-parse', 'HEAD', cwd=other).stdout.strip(), other_head)   # and the other repository was not touched
+
+    def test_the_default_appimagetool_is_pinned_and_checked_before_it_runs(self):
+        """No APPIMAGETOOL given: a cached tool with the wrong hash is refused (never executed); an explicit APPIMAGETOOL is used as given."""
+        env = {k: v for k, v in self.env.items() if k != 'APPIMAGETOOL'}
+        cache = self.td / '.cache' / 'snap-appimage'
+        cache.mkdir(parents=True)
+        marker = self.td / 'ran'
+        bad = cache / 'appimagetool-1.9.1-x86_64.AppImage'
+        bad.write_text(f'#!/bin/sh\ntouch {marker}\n')
+        bad.chmod(0o755)
+        r = sh('bash', self.td / 'scripts' / 'build-appimage.sh', cwd=self.td, env=env)
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn('not the pinned', r.stderr)
+        self.assertFalse(marker.exists())
+        self.assertIn('1.9.1', (ROOT / 'scripts' / 'build-appimage.sh').read_text())
+        self.assertNotIn('/continuous/', (ROOT / 'scripts' / 'build-appimage.sh').read_text())
+        r = self.build(APPIMAGETOOL='/nonexistent/tool')                 # explicit but not usable
+        self.assertEqual(r.returncode, 2)
+        self.assertIn('not an executable file', r.stderr)
+
     def test_a_linked_git_worktree_is_the_project(self):
         """The maintainer builds from `git worktree` checkouts (.git is a file there): the worktree's own HEAD is what gets recorded."""
         g = ['git', '-c', 'user.name=t', '-c', 'user.email=t@invalid']
@@ -188,6 +248,56 @@ class ReadBack(unittest.TestCase):
     def test_a_huge_entry_is_refused_without_buffering_it(self):
         fake_appimage(self.f, {'snap-source-commit': (SHA + '\n').encode() + b'0' * (50 << 20)})
         self.assertNotEqual(self.read().returncode, 0)
+
+    def _patch_header(self, **fields):
+        import struct
+        fake_appimage(self.f, {'snap-source-commit': (SHA + '\n').encode()})
+        b = bytearray(self.f.read_bytes())
+        if 'shoff' in fields:
+            struct.pack_into('<Q', b, 0x28, fields['shoff'])
+        if 'shentsize' in fields:
+            struct.pack_into('<H', b, 0x3A, fields['shentsize'])
+        if 'shnum' in fields:
+            struct.pack_into('<H', b, 0x3C, fields['shnum'])
+        self.f.write_bytes(bytes(b))
+
+    def test_implausible_elf_offsets_are_refused_with_a_message_not_a_crash(self):
+        cases = {
+            'section table far beyond the file': dict(shoff=1 << 62),
+            'offset overflows a signed 64 bit seek': dict(shoff=(1 << 64) - 1),
+            'offset inside the ELF header': dict(shoff=0, shnum=1),
+            'entry size not 64': dict(shentsize=0),
+            'entry size 65535 x count 65535': dict(shentsize=65535, shnum=65535),
+            'no section headers': dict(shnum=0),
+            'ends exactly at the file end (no room for a superblock)': None,
+        }
+        for label, fields in cases.items():
+            with self.subTest(label):
+                if fields is None:
+                    self._patch_header()
+                    self.f.write_bytes(self.f.read_bytes()[:128 + 4])      # the magic fits, a 96 byte superblock does not
+                else:
+                    self._patch_header(**fields)
+                r = self.read()
+                self.assertEqual(r.returncode, 1, r.stderr)
+                self.assertNotIn('Traceback', r.stderr)
+                self.assertEqual(r.stdout, '')
+
+    def test_a_hung_unsquashfs_is_killed_after_the_timeout(self):
+        import time
+        fake_appimage(self.f, {'snap-source-commit': (SHA + '\n').encode()})
+        bindir = self.td / 'bin'
+        bindir.mkdir()
+        marker = self.td / 'started'
+        (bindir / 'unsquashfs').write_text(f'#!/bin/sh\ntouch {marker}\nexec sleep 300\n')
+        (bindir / 'unsquashfs').chmod(0o755)
+        t0 = time.monotonic()
+        r = sh('python3', '-I', SIGN, 'appimage-commit', '--file', self.f, '--timeout', '1.5', env={'PATH': f'{bindir}:{os.environ["PATH"]}'})
+        took = time.monotonic() - t0
+        self.assertTrue(marker.exists())
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn('longer than', r.stderr)
+        self.assertLess(took, 20)
 
     def test_refuses_a_file_that_is_not_an_appimage(self):
         for blob in (b'', b'\x7fELF' + b'\0' * 200, b'hello' * 100):

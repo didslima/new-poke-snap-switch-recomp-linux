@@ -98,7 +98,7 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertLess(sign_runs.index('release_sign.py sign'), sign_runs.index('./snap_release_verify'))
         pub_runs = ' '.join(st.get('run', '') for st in self.steps('publish'))
         self.assertLess(pub_runs.index('./snap_release_verify'), pub_runs.index('--method PATCH'))
-        self.assertIn('sha256sum --check --strict', pub_runs)
+        self.assertIn('release_assets_check.py dir --tag "$TAG" --dir now --sums signed/SHA256SUMS', pub_runs)   # re-hashed against the signed sums
         self.assertIn('make_latest', pub_runs)
 
     def test_rc_cannot_be_latest(self):
@@ -207,6 +207,27 @@ class ReleaseWorkflow(unittest.TestCase):
         # publish refuses a draft whose tag was changed after the approval
         pub = ' '.join(s.get('run', '') for s in self.jobs['publish']['steps'])
         self.assertIn('.tag_name == $t', pub)
+
+
+    def test_collect_sign_and_publish_use_the_same_strict_asset_validator(self):
+        for job in ('collect', 'sign', 'publish'):
+            runs = ' '.join(s.get('run', '') for s in self.jobs[job]['steps'])
+            self.assertIn('scripts/release_assets_check.py', runs, job)
+            self.assertNotRegex(runs, r'\bls\b', job)                    # `ls` hides dotfiles; the validator lists every entry
+            self.assertNotIn('while read -r aid name', runs, job)       # names from the draft are never used as paths
+        for job in ('collect', 'publish'):
+            runs = ' '.join(s.get('run', '') for s in self.jobs[job]['steps'])
+            self.assertIn('release_assets_check.py select --tag "$TAG"', runs, job)   # the draft's list is validated before any download
+            self.assertIn('-x86_64.AppImage"', runs)                    # and the local name is built from the tag, not copied from the draft
+        sign = ' '.join(s.get('run', '') for s in self.jobs['sign']['steps'])
+        self.assertIn('--dir collected/assets --sums collected/SHA256SUMS', sign)
+        pub = ' '.join(s.get('run', '') for s in self.jobs['publish']['steps'])
+        self.assertIn('--dir now --sums signed/SHA256SUMS', pub)         # what is on the draft now, against the signed sums
+        self.assertIn('--dir collected/assets --sums signed/SHA256SUMS', pub)
+        self.assertIn('cmp "now/$want" "collected/assets/$want"', pub)  # and it is the file collect saw
+        # the checksum file is still written from the named file only, never a glob that skips hidden files
+        collect = ' '.join(s.get('run', '') for s in self.jobs['collect']['steps'])
+        self.assertNotIn('assets/*', collect)
 
 
 if __name__ == '__main__':

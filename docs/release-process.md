@@ -53,4 +53,10 @@ Record what you ran and on which GPU/driver in the release notes. Anything not r
 
 If anything looks wrong at any step, delete the draft; nothing is public until the publish job runs.
 
-**If a run fails after it uploaded `SHA256SUMS` and `SHA256SUMS.sig`** (the publish step uploads them and then makes the draft public as a last call), the release is still a draft but now holds those two files, and `collect` refuses a draft with extra assets. Delete the two files from the draft (Releases, edit the draft) and run the workflow again; do not publish the draft by hand.
+**If the publish job fails part way** it has done, in this order: uploaded `SHA256SUMS` and `SHA256SUMS.sig` to the draft; created the tag at the source commit; turned the draft into a public release; checked the tag. Look at what exists before doing anything (`gh release view TAG --json isDraft,assets`; `gh api repos/OWNER/REPO/git/ref/tags/TAG`), then:
+
+- **Still a draft, no tag:** delete `SHA256SUMS` and `SHA256SUMS.sig` from the draft (`collect` refuses a draft holding anything but the AppImage) and run the workflow again.
+- **Still a draft, tag exists** (the failure came after the tag was created): do both of the above and also delete the tag, `gh api -X DELETE repos/OWNER/REPO/git/refs/tags/TAG`. `collect` and `publish` refuse a tag that already exists, so the re-run cannot start until it is gone. Check first that the tag really is the one this workflow made (it points at your `source_commit`).
+- **Already public:** do not re-run and do not delete the tag. If the tag-target check reported a wrong target, treat it as a bad release: take the release back to a draft and tell the maintainers, then repair it with a new tag number rather than moving a published tag.
+
+Never publish the draft by hand.
