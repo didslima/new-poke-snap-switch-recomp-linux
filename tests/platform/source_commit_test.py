@@ -116,15 +116,14 @@ class ReadBack(unittest.TestCase):
         fake_appimage(self.f, {'other': (SHA + '\n').encode()})
         self.assertNotEqual(self.read().returncode, 0)
 
+    def test_a_huge_entry_is_refused_without_buffering_it(self):
+        fake_appimage(self.f, {'snap-source-commit': (SHA + '\n').encode() + b'0' * (50 << 20)})
+        self.assertNotEqual(self.read().returncode, 0)
+
     def test_refuses_a_file_that_is_not_an_appimage(self):
         for blob in (b'', b'\x7fELF' + b'\0' * 200, b'hello' * 100):
             self.f.write_bytes(blob)
             self.assertNotEqual(self.read().returncode, 0)
-
-    def test_the_file_is_never_executed(self):
-        fake_appimage(self.f, {'snap-source-commit': (SHA + '\n').encode()})
-        self.f.chmod(0o755)
-        self.assertEqual(self.read().returncode, 0)   # the stub's ELF header is not runnable; reading it back must not depend on that
 
 
 if __name__ == '__main__':

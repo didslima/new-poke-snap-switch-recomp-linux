@@ -31,7 +31,7 @@ if [[ ! -x "${BIN_SRC}" ]]; then
 fi
 
 # The source commit this AppImage is built from, recorded inside it (snap-source-commit) so the release workflow can check that the commit it is told
-# about is the one the file declares. A release build must come from a clean TRACKED tree (untracked files such as test-environment/ are ignored): a
+# about is the one the file declares. It is the checkout's HEAD at packaging time; the script does not rebuild the binary it packages, so building from that commit is the maintainer's job. A release build must come from a clean TRACKED tree (untracked files such as test-environment/ are ignored): a
 # dirty tree has no commit that describes it. A dev build (SNAP_DEV_BUILD=1) may be dirty, and then records nothing, so it can never be released.
 SOURCE_COMMIT=""
 if git -C "${ROOT_DIR}" rev-parse --is-inside-work-tree >/dev/null 2>&1; then

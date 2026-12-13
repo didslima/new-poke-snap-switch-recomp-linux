@@ -12,24 +12,36 @@ SCRIPT = ROOT / 'scripts' / 'release_source_check.sh'
 SRC = 'a' * 40
 OTHER = 'b' * 40
 FAKE_GH = '''#!/usr/bin/env python3
-import json, os, sys
+# a fake `gh api`: returns the JSON GitHub would, and applies --jq with the real jq, so the script's own filters run
+import json, os, subprocess, sys
 st = json.load(open(os.environ['FAKE_GH_STATE']))
-a = sys.argv[2]
+args = sys.argv[1:]
+a = args[1]
+jq = args[args.index('--jq') + 1] if '--jq' in args else None
 if '/commits/' in a:
     c = a.rsplit('/', 1)[1]
-    if c in st['commits']: print(c); sys.exit(0)
-    sys.exit(1)
-if '/git/matching-refs/tags/' in a:
-    t = a.rsplit('/tags/', 1)[1]
-    print(1 if t in st['tags'] else 0); sys.exit(0)
-if '/compare/' in a:
+    if c not in st['commits']: sys.exit(1)
+    out = {'sha': c}
+elif '/git/matching-refs/tags/' in a:
+    prefix = a.rsplit('/tags/', 1)[1]
+    out = [{'ref': 'refs/tags/' + t} for t in st['tags'] if t.startswith(prefix)]   # GitHub matches by prefix
+elif '/compare/' in a:
     base, head = a.split('/compare/', 1)[1].split('...')
-    print(st['compare'].get(base + '...' + head, 'diverged') if base in st['branches'] else '', end='')
-    sys.exit(0 if base in st['branches'] else 1)
-sys.exit(3)
+    if base not in st['branches']: sys.exit(1)
+    out = {'status': st['compare'].get(base + '...' + head, 'diverged')}
+else:
+    sys.exit(3)
+if jq:
+    r = subprocess.run(['jq', '-r', jq], input=json.dumps(out), capture_output=True, text=True)
+    sys.stdout.write(r.stdout); sys.exit(r.returncode)
+print(json.dumps(out))
 '''
 
 
+import shutil as _sh
+
+
+@unittest.skipUnless(_sh.which('jq'), 'jq not installed')
 class SourceCheck(unittest.TestCase):
     def setUp(self):
         self.td = Path(tempfile.mkdtemp())
@@ -90,6 +102,10 @@ class SourceCheck(unittest.TestCase):
         r = self.run_check()
         self.assertNotEqual(r.returncode, 0)
         self.assertIn('already exists', r.stdout + r.stderr)
+
+    def test_a_tag_that_merely_starts_with_the_same_text_is_not_a_clash(self):
+        self.state['tags'] = ['v1.5.0-linux.10', 'v1.5.0-linux.1-rc.1']      # GitHub's matching-refs is a prefix match
+        self.assertEqual(self.run_check().returncode, 0)
 
     def test_bad_tags_are_refused(self):
         for bad in ('v1.5.0', 'v1.5.0-linux.1-rc1', '1.5.0-linux.1', 'main'):

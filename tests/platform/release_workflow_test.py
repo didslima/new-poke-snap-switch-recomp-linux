@@ -112,6 +112,7 @@ class ReleaseWorkflow(unittest.TestCase):
         collect = self.text[self.text.index('  collect:'):self.text.index('  sign:')]
         self.assertIn('release_source_check.sh "$TAG" "$SOURCE"', collect)          # exists, permitted branch, tag still free
         self.assertIn('release_sign.py appimage-commit', collect)                   # what the AppImage itself declares
+        self.assertIn('[[ "$declared" == "$SOURCE" ]]', collect)               # the AppImage's declaration must equal the input
         self.assertIn('--source "$SOURCE"', collect)                                # and it goes into the signed header
         self.assertIn('refs/heads/$default', collect)                               # dispatched from the default branch only
         code = '\n'.join(l for l in self.text.splitlines() if not l.lstrip().startswith('#'))
@@ -126,6 +127,7 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertLess(pub.index('git/refs'), pub.index('--method PATCH'))        # the tag exists before the draft is published
         self.assertIn('release_source_check.sh "$TAG" "$SOURCE"', pub)             # re-checked after the approval wait
         self.assertIn('[[ "$tagged" == "$SOURCE" ]]', pub)
+        self.assertEqual(pub.count('SOURCE: ${{ inputs.source_commit }}'), 2)      # re-verify and publish both get it from the input, not from the draft
         self.assertEqual(self.jobs['publish']['environment'], "${{ needs.collect.outputs.channel == 'stable' && 'release-publish-stable' || 'release-publish-rc' }}")
 
     def test_source_branch_policy_file(self):
