@@ -6,7 +6,7 @@
 #   collect  no secrets, no environment. Checks the source commit (exists, on a permitted branch, the tag is new) and the draft's assets, writes SHA256SUMS
 #            (its signed header names the source commit).
 #   inspect  no secrets, no environment, read-only token. The only job that opens the AppImage's squashfs, to read the commit the file declares.
-#   sign     needs inspect's answer to equal the requested commit; builds its own verifier. Environment `release-signing`: runs only after a required reviewer approves, on an allowed branch/tag. The ONLY job that can read
+#   sign     checks inspect's answer against the requested commit (a typo guard, not a trust boundary) and that SHA256SUMS is the file collect wrote (a job output); builds its own verifier. Environment `release-signing`: runs only after a required reviewer approves, on an allowed branch/tag. The ONLY job that can read
 #            SNAP_RELEASE_SIGNING_KEY, and only in its signing step. Signs SHA256SUMS, then verifies the signature with the app's own embedded keys.
 #   publish  environment `release-publish-stable` (required reviewers: a second, separate approval) or `release-publish-rc`. Re-verifies everything, then
 #            creates the tag AT THE SOURCE COMMIT (never at main), uploads SHA256SUMS and SHA256SUMS.sig and publishes the draft. Skipped when dry_run is true.
@@ -57,6 +57,7 @@ jobs:
       prerelease: ${{ steps.meta.outputs.prerelease }}
       channel: ${{ steps.meta.outputs.channel }}
       release_id: ${{ steps.meta.outputs.release_id }}
+      sums_sha256: ${{ steps.sums.outputs.sha256 }}   # a job output cannot be replaced by a later job, unlike an artifact
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
         with:
@@ -117,6 +118,7 @@ jobs:
           assert h[:4] == b'\x7fELF' and h[8:11] == b'AI\x02', 'not an AppImage (ELF with the type 2 marker)'
           PY
       - name: Write SHA256SUMS
+        id: sums
         env:
           TAG: ${{ inputs.tag }}
           SOURCE: ${{ inputs.source_commit }}
@@ -124,6 +126,7 @@ jobs:
           set -euo pipefail
           python3 scripts/release_sign.py sums --tag "$TAG" --source "$SOURCE" --out SHA256SUMS assets/*
           cat SHA256SUMS
+          echo "sha256=$(sha256sum SHA256SUMS | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       # Two artifacts. The inspect job gets only the AppImage; sign and publish get the checksums and the same files (and re-check every hash).
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         with:
@@ -206,6 +209,13 @@ jobs:
           set -euo pipefail
           [[ "$DECLARED" =~ ^[0-9a-f]{40}$ && "$SOURCE" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::the inspect job did not report a full commit SHA"; exit 1; }
           [[ "$DECLARED" == "$SOURCE" ]] || { echo "::error::the AppImage declares source commit $DECLARED, not the requested $SOURCE"; exit 1; }
+      - name: Check the downloaded checksum file against what collect produced
+        env:
+          WANT: ${{ needs.collect.outputs.sums_sha256 }}
+        run: |
+          set -euo pipefail
+          [[ "$WANT" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::collect did not report a checksum for SHA256SUMS"; exit 1; }
+          [[ "$(sha256sum collected/SHA256SUMS | cut -d' ' -f1)" == "$WANT" ]] || { echo "::error::collected/SHA256SUMS is not the file collect wrote (an artifact was replaced)"; exit 1; }
       - name: Check that the checksums still match the files
         run: |
           set -euo pipefail
@@ -278,6 +288,7 @@ jobs:
       - name: Verify again, against the draft as it is now
         env:
           DECLARED: ${{ needs.inspect.outputs.declared }}
+          WANT: ${{ needs.collect.outputs.sums_sha256 }}
           TAG: ${{ inputs.tag }}
           PRE: ${{ needs.collect.outputs.prerelease }}
           GH_TOKEN: ${{ github.token }}
@@ -287,11 +298,12 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$DECLARED" =~ ^[0-9a-f]{40}$ && "$DECLARED" == "$SOURCE" ]] || { echo "::error::the inspect job's result does not match the requested commit"; exit 1; }
+          [[ "$WANT" =~ ^[0-9a-f]{64}$ && "$(sha256sum collected/SHA256SUMS | cut -d' ' -f1)" == "$WANT" ]] || { echo "::error::collected/SHA256SUMS is not the file collect wrote"; exit 1; }
           flag=0; [[ "$PRE" == true ]] && flag=1
           cmp collected/SHA256SUMS signed/SHA256SUMS
           ./snap_release_verify signed/SHA256SUMS signed/SHA256SUMS.sig "$TAG" "$flag" "$SOURCE"
           gh api "repos/$REPO/releases/$ID" > rel.json
-          jq -e '.draft == true' rel.json > /dev/null || { echo "::error::the draft changed"; exit 1; }
+          jq -e --arg t "$TAG" '.draft == true and .tag_name == $t' rel.json > /dev/null || { echo "::error::the draft changed"; exit 1; }
           # still true at publish time: the commit is on a permitted branch and nobody has made the tag in the meantime
           bash scripts/release_source_check.sh "$TAG" "$SOURCE"
           mkdir now

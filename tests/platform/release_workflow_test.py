@@ -188,8 +188,25 @@ class ReleaseWorkflow(unittest.TestCase):
         # sign checks the answer before the secret step and the secret step stays the only one that sees the key
         sign = [s.get('name') for s in self.jobs['sign']['steps']]
         self.assertLess(sign.index('Check what the inspect job reported against the requested commit'), sign.index('Sign SHA256SUMS'))
-        # a tampered inspect answer cannot be what gets signed: the signed header and the verifier use the INPUT, not the answer
-        self.assertNotIn('DECLARED', ' '.join(s.get('run', '') for s in self.jobs['sign']['steps'] if 'release_sign.py sums' in s.get('run', '')))
+        # nothing signed or tagged is derived from the inspect answer: the signing, verifying and tagging commands use the INPUT and the tag only
+        for job in ('sign', 'publish'):
+            for s in self.jobs[job]['steps']:
+                for line in s.get('run', '').splitlines():
+                    if 'release_sign.py' in line or './snap_release_verify ' in line or 'git/refs' in line:
+                        self.assertNotIn('DECLARED', line, line)
+        # artifacts can be replaced by a compromised job (its runtime token), job outputs cannot: sign and publish check the checksum file against collect's output
+        self.assertIn('sums_sha256', self.jobs['collect']['outputs'])
+        for job in ('sign', 'publish'):
+            envs = str([s.get('env', {}) for s in self.jobs[job]['steps']])
+            self.assertIn('needs.collect.outputs.sums_sha256', envs)
+            runs = ' '.join(s.get('run', '') for s in self.jobs[job]['steps'])
+            self.assertIn('sha256sum collected/SHA256SUMS', runs)
+        names = [s.get('name') for s in self.jobs['sign']['steps']]
+        self.assertLess(names.index('Check the downloaded checksum file against what collect produced'), names.index('Sign SHA256SUMS'))
+        self.assertLess(names.index('Check the downloaded checksum file against what collect produced'), names.index('Check that the checksums still match the files'))
+        # publish refuses a draft whose tag was changed after the approval
+        pub = ' '.join(s.get('run', '') for s in self.jobs['publish']['steps'])
+        self.assertIn('.tag_name == $t', pub)
 
 
 if __name__ == '__main__':
