@@ -173,6 +173,14 @@ jobs:
           declared=$(python3 scripts/release_sign.py appimage-commit --file "appimage/New-Pokemon-Snap-Linux-$TAG-x86_64.AppImage")
           echo "the AppImage declares source commit $declared"
           echo "declared=$declared" >> "$GITHUB_OUTPUT"
+      # An early, friendly failure: a mismatch stops the run here instead of after the signing approval. sign and publish check again themselves.
+      - name: Stop early if it is not the requested commit
+        env:
+          DECLARED: ${{ steps.read.outputs.declared }}
+          SOURCE: ${{ inputs.source_commit }}
+        run: |
+          set -euo pipefail
+          [[ "$DECLARED" == "$SOURCE" ]] || { echo "::error::the AppImage declares source commit $DECLARED, not the requested $SOURCE"; exit 1; }
 
   sign:
     name: Sign (needs approval)
