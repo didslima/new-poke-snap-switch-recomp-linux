@@ -143,14 +143,15 @@ Goal: see the `collect`, `sign` and `publish` jobs run on GitHub once, with noth
 
    ```sh
    TAG=v0.0.1-linux.1-rc.1
-   python3 -c "open('New-Pokemon-Snap-Linux-$TAG-x86_64.AppImage','wb').write(b'\x7fELF'+b'\0'*4+b'AI\x02'+b'\0'*4096)"
-   gh release create $TAG --repo $RHS --draft --prerelease --target "$(git rev-parse HEAD)" --title "rehearsal" --notes "throw-away" "New-Pokemon-Snap-Linux-$TAG-x86_64.AppImage"
+   SRC=$(git rev-parse HEAD)   # a commit on a branch listed in .github/release-source-branches
+   python3 scripts/make_dummy_appimage.py --out "New-Pokemon-Snap-Linux-$TAG-x86_64.AppImage" --commit "$SRC"   # a dummy, not runnable: its squashfs holds snap-source-commit
+   gh release create $TAG --repo $RHS --draft --prerelease --title "rehearsal" --notes "throw-away" "New-Pokemon-Snap-Linux-$TAG-x86_64.AppImage"
    ```
 
 6. **Dry run** (`dry_run=true` is the default and publishes nothing):
 
    ```sh
-   gh workflow run release.yml --repo $RHS --ref release/rehearsal -f tag=$TAG -f dry_run=true -f make_latest=false
+   gh workflow run release.yml --repo $RHS --ref main -f tag=$TAG -f source_commit=$SRC -f dry_run=true -f make_latest=false
    gh run list --repo $RHS --workflow release.yml --limit 1
    ```
 
@@ -158,7 +159,7 @@ Goal: see the `collect`, `sign` and `publish` jobs run on GitHub once, with noth
 
 7. **Publish path, release candidate:** run again with `-f dry_run=false`; approve `release-signing`; the RC publishes without a second approval. Check the release is a prerelease, is **not** Latest, and has the AppImage, `SHA256SUMS` and `SHA256SUMS.sig`.
 8. **Publish path, stable:** make a second draft the same way as step 5 with `TAG=v0.0.2-linux.1` (a file with that tag in its name, and no `--prerelease`), run with `dry_run=false`, and confirm that it stops for `release-publish-stable` after the signing approval. With `make_latest=false` it must not become Latest.
-9. **Things that must be refused** (each should fail early with a clear message): a tag that is not in the draft; a draft whose `prerelease` flag does not match the tag; a draft targeting a different commit; an extra asset in the draft; a dispatch from a branch that does not match `release/*`.
+9. **Things that must be refused** (each should fail early with a clear message): a tag that is not in the draft; a draft whose `prerelease` flag does not match the tag; a `source_commit` that does not exist, is on no permitted branch, or differs from the commit the AppImage declares; a tag that already exists; an extra asset in the draft; a dispatch from any branch other than the default branch. After a publish, the tag must point at `source_commit` and not at the tip of `main`.
 10. **Clean up:** `gh secret delete SNAP_RELEASE_SIGNING_KEY --env release-signing --repo $RHS`, then delete the rehearsal repository (`gh repo delete $RHS`, or Settings → Danger zone), then `shred -u ~/rehearsal-keys/disposable.pem` (or delete it) and `rm -rf ~/rehearsal-clone`. The disposable public key must not remain anywhere in the real repository.
 
 Only continue when every step behaved as described. If something differs, stop and fix the workflow first (it is code, and it is reviewable).
@@ -225,6 +226,23 @@ Full procedure: [updates.md, "Key rotation"](updates.md#key-rotation). In short:
 - **Planned rotation.** Ship a release signed with K1 that embeds `next = K2` and wait until users took it. Then replace the secret with K2 (`gh secret set ... < snap-release-next.pem`), publish the next release signed with K2, built with `current = K2`, `next = K3`. Destroy K1.
 - **Suspected compromise of the GitHub secret.** Delete the secret (`gh secret delete SNAP_RELEASE_SIGNING_KEY --env release-signing --repo $REPO`) and disable the workflow immediately; sign a release with `next` from a trusted machine (Part 4 step 3's command shape, with `next`), embedding a fresh `next`; publish a notice.
 - **Both keys compromised:** no in-band recovery; users install a new AppImage by hand from a source they trust.
+
+## Source commit policy
+
+Every release names the commit it was built from, `source_commit`, and the workflow enforces:
+
+1. The commit exists in this repository and is a full 40-character lowercase SHA.
+2. It is the tip of, or an ancestor of the tip of, a branch **listed in `.github/release-source-branches`** (exact names, one per line, no patterns). Today that is `release/v1.4.0`, because that is where this project's release tags already live: `v1.3.0-linux.1-rc1`, `v1.3.0-linux.31` and `v1.4.0-linux.1` are all on it (and none on `main`, which has diverged from it). The 1.5.0 work reaches that branch through PR #3. The list lives on `main`, so adding a branch is a reviewed pull request, not a workflow input.
+3. The tag does not exist yet. Re-checked after the last approval, immediately before it is made.
+4. The AppImage itself declares the same commit: `scripts/build-appimage.sh` writes it to `snap-source-commit` in the AppDir, and the `collect` job reads it back out of the squashfs with `unsquashfs` (the file is never run). A dirty tracked tree cannot be built as a release, so the recorded commit describes the files that were built.
+5. The commit is in the signed header of `SHA256SUMS` (`source=`), and the verifier the workflow builds from `main` checks it against the input after signing and again before publishing.
+6. The publish job (after the `release-publish-stable` or `release-publish-rc` approval) creates `refs/tags/<tag>` at exactly `source_commit`, publishes the draft, and checks the tag points there.
+
+The workflow only runs from the default branch (`main`), because GitHub requires that; its own code is therefore always the reviewed code of `main`, whatever branch the AppImage was built from.
+
+### What the source commit does and does not prove
+
+The signature authenticates **the maintainer's declaration** of the source commit, and the checks above make that declaration consistent (the file, the signed record, the tag and the input all name the same commit, which is on a permitted branch). It does **not** independently prove a reproducible compilation: the AppImage contains code generated from the maintainer's own game dump, which must never be on a CI runner, so nobody else, including this workflow, can rebuild it and compare. Someone with the signing key and the approvals can still declare a commit that is not what they compiled. Treat the tag as "the source the maintainer says this was built from", reviewable in the repository, not as a build attestation.
 
 ## What this does not cover
 

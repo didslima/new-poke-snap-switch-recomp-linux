@@ -44,7 +44,7 @@ A release candidate comes before its stable release, so a stable install is neve
 1. The release list from `api.github.com` (repository fixed in the program) is only a hint of which release to ask about.
 2. `SHA256SUMS` and `SHA256SUMS.sig` are downloaded from `https://github.com/<repo>/releases/download/<tag>/…`, a URL the program builds itself. URLs inside the release metadata are never used.
 3. The signature, an Ed25519 signature (RFC 8032) over the exact bytes of `SHA256SUMS`, must verify under a public key compiled into the program. Nothing downloaded can add, replace or override that key.
-4. Only then is `SHA256SUMS` read. Its first line is part of what was signed: `# snap-linux-release 1 tag=<tag> prerelease=<0|1>`. The tag and flag must be the ones of the release being installed, so a signed file cannot be replayed under another tag or flag.
+4. Only then is `SHA256SUMS` read. Its first line is part of what was signed: `# snap-linux-release 2 tag=<tag> prerelease=<0|1> source=<40 lowercase hex>`. The tag and flag must be the ones of the release being installed, so a signed file cannot be replayed under another tag or flag. `source` is the full commit the maintainer declares the AppImage was built from (the release workflow checked that the AppImage itself declares it, and the tag points at it). The updater does not act on it; it is part of the signed record. Format 1 (no `source`) is not accepted.
 5. The parser refuses anything ambiguous: duplicate names, paths or `..`, uppercase or short hashes, `*name` binary markers, CR, non-ASCII, blank or comment lines, a missing or second header, a prerelease flag that does not match its tag.
 6. The AppImage is downloaded (size capped at what the release lists) and must have exactly the signed SHA-256. It must also look like an AppImage (ELF with the type 2 marker).
 7. Only then is the file installed.
@@ -60,7 +60,7 @@ An install made by RecompLauncher is updated by the launcher. Both `RECOMPLAUNCH
 ## Release file format (what the release workflow publishes)
 
 ```
-SHA256SUMS       # "# snap-linux-release 1 tag=v1.5.0-linux.1 prerelease=0", then "<64 lowercase hex>  <name>" per asset
+SHA256SUMS       # "# snap-linux-release 2 tag=v1.5.0-linux.1 prerelease=0 source=<40 hex>", then "<64 lowercase hex>  <name>" per asset
 SHA256SUMS.sig   # 64 raw bytes: Ed25519 over SHA256SUMS
 New-Pokemon-Snap-Linux-v1.5.0-linux.1-x86_64.AppImage
 ```
