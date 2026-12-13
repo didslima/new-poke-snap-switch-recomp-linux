@@ -107,6 +107,33 @@ class SourceCheck(unittest.TestCase):
         self.state['tags'] = ['v1.5.0-linux.10', 'v1.5.0-linux.1-rc.1']      # GitHub's matching-refs is a prefix match
         self.assertEqual(self.run_check().returncode, 0)
 
+    def test_a_policy_branch_named_like_a_tag_is_refused(self):
+        self.state['tags'] = ['release/v1.4.0']
+        r = self.run_check()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn('same name as a tag', r.stdout + r.stderr)
+
+    def test_a_tag_that_only_shares_a_prefix_with_the_branch_is_fine(self):
+        self.state['tags'] = ['release/v1.4.0-old', 'release/v1.4.01']
+        self.assertEqual(self.run_check().returncode, 0)
+
+    def test_branch_names_are_percent_encoded_in_the_compare_url(self):
+        # the fake records the URL path it was asked for; a branch with a character that needs encoding is refused earlier by the name check
+        self.policy.write_text('release/v1.4.0\n')
+        log = self.td / 'urls.log'
+        gh = self.td / 'bin' / 'gh'
+        gh.write_text(gh.read_text().replace("a = args[1]\n", "a = args[1]\nopen(os.environ['FAKE_GH_LOG'], 'a').write(a + '\\n')\n", 1))
+        (self.td / 'state.json').write_text(json.dumps(self.state))
+        env = {'PATH': str(self.td / 'bin') + ':' + os.environ['PATH'], 'REPO': 'o/r', 'FAKE_GH_STATE': str(self.td / 'state.json'), 'FAKE_GH_LOG': str(log)}
+        r = subprocess.run(['bash', str(self.td / 'scripts' / 'release_source_check.sh'), 'v1.5.0-linux.1', SRC], capture_output=True, text=True, env=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('repos/o/r/compare/release/v1.4.0...' + SRC, log.read_text())
+
+    def test_names_that_would_need_encoding_never_reach_the_api(self):
+        for bad in ('a b', 'a?b', 'a#b', 'a%2Fb', 'a;b', 'a$(x)'):
+            self.policy.write_text(bad + '\n')
+            self.assertNotEqual(self.run_check().returncode, 0, bad)
+
     def test_bad_tags_are_refused(self):
         for bad in ('v1.5.0', 'v1.5.0-linux.1-rc1', '1.5.0-linux.1', 'main'):
             self.assertNotEqual(self.run_check(tag=bad).returncode, 0, bad)

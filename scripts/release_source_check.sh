@@ -30,7 +30,12 @@ while IFS= read -r b || [[ -n "$b" ]]; do
   [[ -n "$b" ]] || continue
   [[ "$b" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]{0,100}$ && "$b" != *..* && "$b" != */ ]] || { echo "::error::bad branch name in the policy file"; exit 1; }
   branches=$((branches + 1))
-  st=$(gh api "repos/$REPO/compare/$b...$SRC" --jq .status 2>/dev/null || true)
+  # a branch whose name is also a tag name could be read by GitHub as the tag: refuse such a policy entry instead of guessing
+  nt=$(gh api "repos/$REPO/git/matching-refs/tags/$b" --jq "[.[] | select(.ref == \"refs/tags/$b\")] | length")
+  [[ "$nt" == 0 ]] || { echo "::error::the policy branch '$b' has the same name as a tag; rename one of them"; exit 1; }
+  # the name is percent-encoded segment by segment (the allowed characters are already restricted above; '/' stays a separator)
+  qb=$(python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe="/"))' "$b")
+  st=$(gh api "repos/$REPO/compare/$qb...$SRC" --jq .status 2>/dev/null || true)
   # compare base...head: head is behind base when it is an ancestor of the branch tip; identical when it is the tip
   if [[ "$st" == behind || "$st" == identical ]]; then found=$b; break; fi
 done < "$POLICY"
