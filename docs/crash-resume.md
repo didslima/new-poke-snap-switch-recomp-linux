@@ -24,6 +24,19 @@ logs one paragraph and removes the marker so you are told once. A marker whose o
 The save: it is written in numbered generations with a `CURRENT` pointer, so a kill at any point loses at most the commit in flight. The notice says "intact" or,
 when `savebackup::save_flagged` finds a user folder with no loadable generation (or a pointer naming an incomplete one), "looks damaged". A kill mid-commit is not damage.
 
+### Shutdown signals
+
+- **One** `SIGINT`, `SIGTERM` or `SIGHUP` is a request to close, not a kill. The handler (`host/linux/crash_linux.cpp`) only records it; the next frame of the present loop
+  (`host/linux/init_linux.cpp`) sees it, logs `exiting present loop on shutdown signal N`, drains pending saves (up to 5 seconds), removes the session marker and exits with
+  `128 + N` (143 for `SIGTERM`). The next start reports nothing. Closing the window takes the same drain and marker removal; it exits 0 and also starts the profile backup, which a
+  signal exit never does.
+- A **second** shutdown signal that arrives after the first was recorded but before the game acted on it (an impatient second Ctrl-C, a service manager repeating `SIGTERM`)
+  forces an immediate exit with `128 + N`. The drain does not run, so the session marker stays and the next start reports an unclean session
+  ("The game closed unexpectedly last time"). This is deliberate: if nothing is polling for the request, the process must still end.
+- The forced exit can skip a save commit that was in flight. The generation scheme above keeps the save loadable, so the cost is at most that commit (the newest photo or
+  progress falls back one generation), not a damaged save. Signals that arrive together can merge into one, so two quick `kill` calls do not always count as two requests.
+- To stop the game from a script, send one signal and wait for it to exit; use `SIGKILL` only when it does not.
+
 ## `--restore-backup`
 
 ```
@@ -45,6 +58,7 @@ holds the save folder. Exit code 0 done, 1 not restored, 2 the argument is wrong
 
 `ctest -R save_backup_linux`: upstream's `crashresume.*` (marker text, targets, script, `save_flagged`) and the Linux cases: marker written and removed, a child killed with
 `SIGKILL` leaves a marker that the next start reports as unclean (and a live owner's marker is never taken or removed), a clean exit leaves nothing, a reused pid, a torn and an
-empty marker, the crash file named only when newer, the off switches, a damaged save reported with the way back, and `--restore-backup` (list, bad arguments, refused while the game holds
+empty marker, one `SIGTERM` that ends the game with exit 143 and removes the marker, a second `SIGTERM` that forces the exit and leaves the marker (reported at the next
+start), the crash file named only when newer, the off switches, a damaged save reported with the way back, and `--restore-backup` (list, bad arguments, refused while the game holds
 the save, restores a damaged save into a flagged-then-clean state).
 Not run: a real game crashing (the first-run notice path through `init_linux.cpp` was not exercised with the game).
