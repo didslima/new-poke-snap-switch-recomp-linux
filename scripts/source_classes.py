@@ -73,6 +73,13 @@ _REVIEWED_SWITCHES = {
     'host/loader.cpp': {'CreateEvent', 'CreateThread', 'ExitProcess', 'GetCurrentProcessorNumber', 'OutputDebugString', 'SetThreadPriority'},
     # guarded _WIN32 (_putenv_s) / POSIX (setenv/unsetenv) branch in export_env()
     'runtime/hle/settings.cpp': {'_WIN32'},
+    # list_render_devices(): the `#if !defined(_WIN32)` side defines the empty list the null backend reports on every other platform; Windows gets it from the
+    # WASAPI backend (audio_wasapi.cpp). Nothing else in the file is platform specific.
+    'runtime/audio/audio_null.cpp': {'_WIN32'},
+    # `#pragma comment(linker, "/alternatename:X=X_none")`: MSVC's weak-symbol fallback so the Windows test builds that do not link the audio, OS-state or aim layer
+    # still link. Clang ignores the pragma; on Linux every target that compiles this file links the real symbols (a missing one fails the link, it does not misbehave),
+    # and the `_none` stand-ins are plain unused definitions.
+    'runtime/hle/input_core.cpp': {'pragma comment'},
 }
 
 
