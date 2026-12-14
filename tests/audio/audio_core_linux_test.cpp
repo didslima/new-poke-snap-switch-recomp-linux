@@ -239,6 +239,95 @@ void test_null_backend_and_core_lifecycle() {
   }
 }
 
+struct MuteRampMetrics {
+  bool enoughSamples = false;
+  float peak = 0.0f;
+  bool monotone = false;
+  float tailPeak = 0.0f;
+};
+
+MuteRampMetrics analyze_mute_ramp(const std::vector<float>& samples, size_t expectedSamples, size_t tailSamples) {
+  MuteRampMetrics r{};
+  r.enoughSamples = samples.size() >= expectedSamples;
+  if (samples.empty()) return r;
+
+  size_t peakAt = 0;
+  for (size_t i = 0; i < samples.size(); ++i) {
+    if (std::fabs(samples[i]) > std::fabs(samples[peakAt])) peakAt = i;
+  }
+  r.peak = std::fabs(samples[peakAt]);
+
+  float prev = r.peak;
+  r.monotone = true;
+  for (size_t i = peakAt; i < samples.size(); i += 2) {                       // single channel; a constant input, so the envelope is the gain
+    const float a_ = std::fabs(samples[i]);
+    if (a_ > prev + 1e-4f) {
+      r.monotone = false;
+      break;
+    }
+    prev = a_;
+  }
+
+  const size_t tailStart = expectedSamples > tailSamples ? expectedSamples - tailSamples : 0;
+  const size_t tailEnd = std::min(expectedSamples, samples.size());
+  for (size_t i = tailStart; i < tailEnd; ++i) {
+    r.tailPeak = std::max(r.tailPeak, std::fabs(samples[i]));
+  }
+  return r;
+}
+
+void test_mute_ramp_bounds() {
+  // Empty and short captures must report failure metrics without out-of-bounds reads
+  {
+    const auto r = analyze_mute_ramp({}, 20, 6);
+    CHECK(!r.enoughSamples);
+    CHECK(r.peak == 0.0f);
+    CHECK(!r.monotone);
+    CHECK(r.tailPeak == 0.0f);
+  }
+  {
+    const std::vector<float> shortBuf = {0.5f, 0.5f, 0.3f, 0.3f};
+    const auto r = analyze_mute_ramp(shortBuf, 20, 6);
+    CHECK(!r.enoughSamples);
+    CHECK(near(r.peak, 0.5f));
+    CHECK(r.monotone);
+    CHECK(r.tailPeak == 0.0f);
+  }
+  {
+    // Truncated mid-tail: must read only up to samples.size()
+    const std::vector<float> partialTail = {0.5f, 0.5f, 0.25f, 0.25f, 0.0f, 0.0f, 0.0f, 0.0f};
+    const auto r = analyze_mute_ramp(partialTail, 10, 4);
+    CHECK(!r.enoughSamples);
+    CHECK(near(r.peak, 0.5f));
+    CHECK(r.monotone);
+    CHECK(r.tailPeak <= 1e-4f);
+  }
+  {
+    // Valid decay + silent tail
+    const std::vector<float> good = {0.5f, 0.5f, 0.25f, 0.25f, 0.1f, 0.1f, 0.0f, 0.0f, 0.0f, 0.0f};
+    const auto r = analyze_mute_ramp(good, 10, 4);
+    CHECK(r.enoughSamples);
+    CHECK(r.peak > 0.2f);
+    CHECK(r.monotone);
+    CHECK(r.tailPeak <= 1e-4f);
+  }
+  {
+    // Jump back up after peak must fail monotone check
+    const std::vector<float> bad = {0.5f, 0.5f, 0.1f, 0.1f, 0.4f, 0.4f, 0.0f, 0.0f, 0.0f, 0.0f};
+    const auto r = analyze_mute_ramp(bad, 10, 4);
+    CHECK(r.enoughSamples);
+    CHECK(!r.monotone);
+  }
+  {
+    // Non-silent tail must report tailPeak > 1e-4f
+    const std::vector<float> loudTail = {0.5f, 0.5f, 0.4f, 0.4f, 0.3f, 0.3f, 0.2f, 0.2f, 0.1f, 0.1f};
+    const auto r = analyze_mute_ramp(loudTail, 10, 4);
+    CHECK(r.enoughSamples);
+    CHECK(r.monotone);
+    CHECK(r.tailPeak > 1e-4f);
+  }
+}
+
 void test_core_mix_volume_mute_and_checks() {
   TempDir tmp("snap_audio_mix");
   EnvGuard g1("SNAP_CONFIG_DIR", tmp.path.c_str());
@@ -312,23 +401,14 @@ void test_core_mix_volume_mute_and_checks() {
   std::vector<float> mtap((size_t)kLongFrames * 2 + 8192);
   std::vector<float> all;
   for (uint64_t n; (n = snap_audio_tap_read(mtap.data(), mtap.size())) > 0;) all.insert(all.end(), mtap.begin(), mtap.begin() + (std::ptrdiff_t)n);
-  CHECK(all.size() >= (size_t)kLongFrames * 2);
+  const size_t expectedSamples = (size_t)kLongFrames * 2;
+  const size_t tailSamples = 2400 * 2;                                        // the last 50 ms of the 300 ms buffer, well past the 30 ms ramp
   // find the loudest sample, then require a monotone decay after it and silence for the last 50 ms of the audio
-  size_t peakAt = 0;
-  for (size_t i = 0; i < all.size(); ++i) if (std::fabs(all[i]) > std::fabs(all[peakAt])) peakAt = i;
-  CHECK(std::fabs(all[peakAt]) > 0.2f);                                       // the buffer was audible until the mute took effect
-  float prev = std::fabs(all[peakAt]);
-  bool monotone = true;
-  for (size_t i = peakAt; i < all.size(); i += 2) {                           // left channel; a constant input, so the envelope is the gain
-    const float a_ = std::fabs(all[i]);
-    if (a_ > prev + 1e-4f) { monotone = false; break; }
-    prev = a_;
-  }
-  CHECK(monotone);                                                            // the gain only goes down after mute: no jump back up, no click
-  const size_t tailFrames = 2400;                                             // the last 50 ms of the 300 ms buffer, well past the 30 ms ramp
-  float tailPeak = 0.0f;
-  for (size_t i = (size_t)kLongFrames * 2 - tailFrames * 2; i < (size_t)kLongFrames * 2; ++i) tailPeak = std::max(tailPeak, std::fabs(all[i]));
-  CHECK(tailPeak <= 1e-4f);                                                   // muted means silent once the ramp is over
+  const auto mr = analyze_mute_ramp(all, expectedSamples, tailSamples);
+  CHECK(mr.enoughSamples);
+  CHECK(mr.peak > 0.2f);                                                      // the buffer was audible until the mute took effect
+  CHECK(mr.monotone);                                                         // the gain only goes down after mute: no jump back up, no click
+  CHECK(mr.tailPeak <= 1e-4f);                                                // muted means silent once the ramp is over
   // Mute does not touch the master volume, and unmuting brings the sound back (ramping up, so wait for the ramp)
   CHECK(snap_audio_get_volume(SNAP_VOL_MASTER) == 1.0f);
   snap_audio_set_muted(0);
@@ -338,8 +418,9 @@ void test_core_mix_volume_mute_and_checks() {
   CHECK(wait_frames(960));
   all.clear();
   for (uint64_t n; (n = snap_audio_tap_read(mtap.data(), mtap.size())) > 0;) all.insert(all.end(), mtap.begin(), mtap.begin() + (std::ptrdiff_t)n);
+  CHECK(all.size() >= expectedSamples);
   float unmutedTail = 0.0f;
-  for (size_t i = (size_t)kLongFrames * 2 - tailFrames * 2; i < (size_t)kLongFrames * 2 && i < all.size(); ++i) unmutedTail = std::max(unmutedTail, std::fabs(all[i]));
+  for (size_t i = expectedSamples - tailSamples; i < expectedSamples && i < all.size(); ++i) unmutedTail = std::max(unmutedTail, std::fabs(all[i]));
   CHECK(unmutedTail > 0.4f);                                                  // back to ~0.5 after the ramp up
 
   // Underruns: a started AudioOut with nothing queued makes the next device pull (the null backend pulls every 10 ms) short, and that is counted, unmuted
@@ -433,6 +514,7 @@ int main() {
   test_spsc_ring();
   test_sample_ring();
   test_mixer_and_upmixer();
+  test_mute_ramp_bounds();
   test_null_backend_and_core_lifecycle();
   test_core_mix_volume_mute_and_checks();
   test_xdg_and_persistence();
