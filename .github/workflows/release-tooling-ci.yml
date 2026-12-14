@@ -1,0 +1,82 @@
+# Checks of the release tooling that lives on `main` (the release workflow, the signing and verification code it builds, and their tests). `main` is the branch the
+# release workflow is dispatched from, so a change that breaks it is found here before it can matter. It needs no game file, no secret and no write permission: it
+# only reads the repository and builds the verifier with the system compiler. The runtime and game tests are `ci.yml` on the release line (docs/ci.md).
+name: Release tooling CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-tooling-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tooling:
+    name: Release tooling (Ubuntu 24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Install what the tests use
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends python3-yaml squashfs-tools jq openssl
+
+      - name: Vendored Monocypher is the pinned release, unmodified
+        run: |
+          set -euo pipefail
+          cd third_party/monocypher
+          # the README pins the SHA-256 of each vendored file (4.0.2)
+          grep -E '^[0-9a-f]{64}  ' README.md | sha256sum --check --strict -
+
+      - name: Build the release verifier with warnings as errors
+        run: |
+          set -euo pipefail
+          mkdir -p build-verifier
+          # the vendored C is compiled with warnings on but is not ours to change; our sources must be clean
+          gcc -O2 -Wall -Wextra -c third_party/monocypher/monocypher.c -o build-verifier/monocypher.o
+          gcc -O2 -Wall -Wextra -c third_party/monocypher/monocypher-ed25519.c -o build-verifier/monocypher-ed25519.o
+          g++ -std=c++20 -O2 -Wall -Wextra -Wpedantic -Werror scripts/release_verify.cpp runtime/updater/verify.cpp runtime/updater/sums.cpp runtime/updater/version.cpp \
+              build-verifier/monocypher.o build-verifier/monocypher-ed25519.o -o build-verifier/snap_release_verify
+
+      - name: Syntax of the release scripts and the workflow files
+        run: |
+          set -euo pipefail
+          python3 -m py_compile scripts/release_sign.py scripts/release_assets_check.py scripts/make_dummy_appimage.py
+          bash -n scripts/release_source_check.sh
+          python3 - <<'PY'
+          import glob, yaml
+          for f in sorted(glob.glob('.github/workflows/*.yml')):
+              yaml.safe_load(open(f))
+              print('parses:', f)
+          PY
+
+      - name: Release tooling tests
+        env:
+          REQUIRE_PYYAML: '1'
+          SNAP_REQUIRE_SQUASHFS: '1'
+        run: |
+          set -euo pipefail
+          for t in release_verify_cli release_source_check release_assets_check release_workflow release_tooling_ci; do
+            echo "::group::$t"
+            python3 -I "tests/platform/${t}_test.py"
+            echo "::endgroup::"
+          done
+
+      - name: The release key slots hold only public keys of the expected shape
+        run: |
+          set -euo pipefail
+          python3 scripts/release_sign.py keys > keys.txt
+          # empty until the maintainer commits the production public keys; when present each is exactly 64 hex digits
+          if grep -vE '^[0-9a-f]{64}$' keys.txt; then echo "::error::release_keys.h holds something that is not a raw 64 hex digit public key"; exit 1; fi
+          # a private key must never be in a tracked file (the tests build disposable ones at run time; they are not stored)
+          if git grep -nE 'BEGIN [A-Z ]*PRIVATE KEY' -- . ':!tests' ':!docs'; then echo "::error::a private key block is in the repository"; exit 1; fi
