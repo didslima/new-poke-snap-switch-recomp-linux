@@ -19,6 +19,8 @@ struct BootOpts {
     std::string sdk_elf = "analysis/import/v262144-sdk.elf";
     std::string main_lib = "build/aot/main/lib/libsnap_main.a";
     std::string sdk_lib = "build/aot/sdk/lib/libsnap_sdk.a";
+    bool main_lib_explicit = false;
+    bool sdk_lib_explicit = false;
     std::string cmd;
     std::vector<std::string> backups_args;   // what followed --backups (or --mods)
     std::string arg;

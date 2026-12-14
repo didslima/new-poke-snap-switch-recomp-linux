@@ -77,12 +77,12 @@ std::vector<fs::path> collect_search_roots(const std::string &exe_dir) {
 
     const std::string appimage = env_str("APPIMAGE");
     if (!appimage.empty()) {
-        const fs::path app_dir = fs::u8path(appimage).parent_path();
+        const fs::path app_dir = fs::path(appimage).parent_path();
         push_unique(app_dir);
         push_unique(app_dir.parent_path());
     }
     if (!exe_dir.empty()) {
-        const fs::path ed = fs::u8path(exe_dir);
+        const fs::path ed = fs::path(exe_dir);
         push_unique(ed);
         push_unique(ed.parent_path());
         push_unique(ed.parent_path().parent_path());
@@ -96,7 +96,7 @@ std::vector<fs::path> collect_search_roots(const std::string &exe_dir) {
 
     const std::string home = env_str("HOME");
     if (!home.empty()) {
-        const fs::path hp = fs::u8path(home);
+        const fs::path hp = fs::path(home);
         push_unique(hp / "Games" / "Pokemon Snap");
         push_unique(hp / "Games" / "New Pokemon Snap");
         push_unique(hp / "Games" / "New Pokémon Snap");
@@ -109,9 +109,9 @@ std::vector<fs::path> collect_search_roots(const std::string &exe_dir) {
 
     const std::string xdg_data = env_str("XDG_DATA_HOME");
     if (!xdg_data.empty()) {
-        push_unique(fs::u8path(xdg_data) / "SnapRecomp");
+        push_unique(fs::path(xdg_data) / "SnapRecomp");
     } else if (!home.empty()) {
-        push_unique(fs::u8path(home) / ".local" / "share" / "SnapRecomp");
+        push_unique(fs::path(home) / ".local" / "share" / "SnapRecomp");
     }
     return roots;
 }
@@ -123,9 +123,19 @@ std::string launcher_config_path() {
     if (cfg_home.empty()) {
         const std::string home = env_str("HOME");
         if (home.empty()) return {};
-        cfg_home = (fs::u8path(home) / ".config").string();
+        cfg_home = (fs::path(home) / ".config").string();
     }
-    return (fs::u8path(cfg_home) / "new-pokemon-snap-recomp" / "config").string();
+    return (fs::path(cfg_home) / "new-pokemon-snap-recomp" / "config").string();
+}
+
+std::string sanitize_setup_mode(const std::string &mode) {
+    if (mode == "cache" || mode == "legacy") return mode;
+    return {};
+}
+
+std::string sanitize_source_kind(const std::string &kind) {
+    if (kind == "extracted" || kind == "dump") return kind;
+    return {};
 }
 
 std::string default_data_dir() {
@@ -133,9 +143,19 @@ std::string default_data_dir() {
     if (data_home.empty()) {
         const std::string home = env_str("HOME");
         if (home.empty()) return {};
-        data_home = (fs::u8path(home) / ".local" / "share").string();
+        data_home = (fs::path(home) / ".local" / "share").string();
     }
-    return (fs::u8path(data_home) / "SnapRecomp").string();
+    return (fs::path(data_home) / "SnapRecomp").string();
+}
+
+std::string default_prep_cache_dir() {
+    std::string cache_home = env_str("XDG_CACHE_HOME");
+    if (cache_home.empty()) {
+        const std::string home = env_str("HOME");
+        if (home.empty()) return {};
+        cache_home = (fs::path(home) / ".cache").string();
+    }
+    return (fs::path(cache_home) / "SnapRecomp" / "prep").string();
 }
 
 bool load_launcher_config(const std::string &path, LauncherConfig &cfg, std::string &err) {
@@ -143,7 +163,7 @@ bool load_launcher_config(const std::string &path, LauncherConfig &cfg, std::str
     if (path.empty()) return true;
 
     std::error_code ec;
-    const fs::path p = fs::u8path(path);
+    const fs::path p = fs::path(path);
     if (!fs::exists(p, ec)) {
         return true; // First run without config file is expected.
     }
@@ -162,7 +182,15 @@ bool load_launcher_config(const std::string &path, LauncherConfig &cfg, std::str
         const std::string k = trim_copy(trimmed.substr(0, eq));
         const std::string v = trim_copy(trimmed.substr(eq + 1));
 
-        if (k == "main_elf") cfg.main_elf = v;
+        if (k == "config_version") {
+            const int ver = std::atoi(v.c_str());
+            if (ver >= 1 && ver <= 10) cfg.config_version = ver;
+        } else if (k == "setup_mode") cfg.setup_mode = sanitize_setup_mode(v);
+        else if (k == "source_kind") cfg.source_kind = sanitize_source_kind(v);
+        else if (k == "source_dir") cfg.source_dir = v;
+        else if (k == "keys_path") cfg.keys_path = v;
+        else if (k == "cache_root") cfg.cache_root = v;
+        else if (k == "main_elf") cfg.main_elf = v;
         else if (k == "sdk_elf") cfg.sdk_elf = v;
         else if (k == "main_lib") cfg.main_lib = v;
         else if (k == "sdk_lib") cfg.sdk_lib = v;
@@ -188,7 +216,7 @@ bool save_launcher_config(const std::string &path, const LauncherConfig &cfg, st
     }
 
     std::error_code ec;
-    const fs::path p = fs::u8path(path);
+    const fs::path p = fs::path(path);
     if (!p.parent_path().empty()) {
         fs::create_directories(p.parent_path(), ec);
         if (ec) {
@@ -205,6 +233,14 @@ bool save_launcher_config(const std::string &path, const LauncherConfig &cfg, st
             return false;
         }
         out << "# New Pokemon Snap Recomp Linux Launcher Configuration\n";
+        if (cfg.config_version >= 2 || !cfg.setup_mode.empty() || !cfg.source_dir.empty() || !cfg.cache_root.empty()) {
+            out << "config_version=" << std::max(2, cfg.config_version) << "\n";
+            if (!cfg.setup_mode.empty()) out << "setup_mode=" << sanitize_setup_mode(cfg.setup_mode) << "\n";
+            if (!cfg.source_kind.empty()) out << "source_kind=" << sanitize_source_kind(cfg.source_kind) << "\n";
+            if (!cfg.source_dir.empty()) out << "source_dir=" << cfg.source_dir << "\n";
+            if (!cfg.keys_path.empty()) out << "keys_path=" << cfg.keys_path << "\n";
+            if (!cfg.cache_root.empty()) out << "cache_root=" << cfg.cache_root << "\n";
+        }
         out << "main_elf=" << cfg.main_elf << "\n";
         out << "sdk_elf=" << cfg.sdk_elf << "\n";
         out << "main_lib=" << cfg.main_lib << "\n";
@@ -233,7 +269,7 @@ bool save_launcher_config(const std::string &path, const LauncherConfig &cfg, st
 bool is_valid_regular_file(const std::string &path) {
     if (path.empty()) return false;
     std::error_code ec;
-    const fs::path p = fs::u8path(path);
+    const fs::path p = fs::path(path);
     return fs::exists(p, ec) && !ec && fs::is_regular_file(p, ec) && !ec &&
            ::access(p.c_str(), R_OK) == 0;
 }
@@ -241,7 +277,7 @@ bool is_valid_regular_file(const std::string &path) {
 bool is_valid_romfs_dir(const std::string &path) {
     if (path.empty()) return false;
     std::error_code ec;
-    const fs::path p = fs::u8path(path);
+    const fs::path p = fs::path(path);
     return fs::exists(p, ec) && !ec && fs::is_directory(p, ec) && !ec &&
            ::access(p.c_str(), R_OK | X_OK) == 0;
 }
@@ -276,13 +312,37 @@ ComponentStatus validate_launcher_config(const LauncherConfig &cfg, std::string 
     return st;
 }
 
+bool validate_cached_launch_paths(const LauncherConfig &cfg, std::string *summary_err) {
+    const bool main_ok = is_valid_regular_file(cfg.main_elf);
+    const bool sdk_ok = is_valid_regular_file(cfg.sdk_elf);
+    const bool romfs_ok = is_valid_romfs_dir(cfg.romfs);
+    if (summary_err) {
+        summary_err->clear();
+        if (!(main_ok && sdk_ok && romfs_ok)) {
+            std::vector<std::string> missing;
+            if (!main_ok) missing.push_back("main.elf");
+            if (!sdk_ok) missing.push_back("sdk.elf");
+            if (!romfs_ok) missing.push_back("ROMFS folder");
+            std::ostringstream oss;
+            oss << "Missing or inaccessible prepared game component(s): ";
+            for (size_t i = 0; i < missing.size(); ++i) {
+                if (i > 0) oss << ", ";
+                oss << missing[i];
+            }
+            oss << ".";
+            *summary_err = oss.str();
+        }
+    }
+    return main_ok && sdk_ok && romfs_ok;
+}
+
 void auto_detect_launcher_paths(LauncherConfig &cfg, const std::string &exe_dir) {
     const std::vector<fs::path> roots = collect_search_roots(exe_dir);
 
     if (!is_valid_regular_file(cfg.main_elf)) {
         std::vector<fs::path> cands;
         const std::string env_v = env_str("SNAP_MAIN_ELF");
-        if (!env_v.empty()) cands.push_back(fs::u8path(env_v));
+        if (!env_v.empty()) cands.push_back(fs::path(env_v));
         for (const fs::path &r : roots) {
             cands.push_back(r / "main.elf");
             cands.push_back(r / "elf" / "main.elf");
@@ -296,7 +356,7 @@ void auto_detect_launcher_paths(LauncherConfig &cfg, const std::string &exe_dir)
     if (!is_valid_regular_file(cfg.sdk_elf)) {
         std::vector<fs::path> cands;
         const std::string env_v = env_str("SNAP_SDK_ELF");
-        if (!env_v.empty()) cands.push_back(fs::u8path(env_v));
+        if (!env_v.empty()) cands.push_back(fs::path(env_v));
         for (const fs::path &r : roots) {
             cands.push_back(r / "sdk.elf");
             cands.push_back(r / "elf" / "sdk.elf");
@@ -310,7 +370,7 @@ void auto_detect_launcher_paths(LauncherConfig &cfg, const std::string &exe_dir)
     if (!is_valid_regular_file(cfg.main_lib)) {
         std::vector<fs::path> cands;
         const std::string env_v = env_str("SNAP_MAIN_LIB");
-        if (!env_v.empty()) cands.push_back(fs::u8path(env_v));
+        if (!env_v.empty()) cands.push_back(fs::path(env_v));
         for (const fs::path &r : roots) {
             cands.push_back(r / "libsnap_main.a");
             cands.push_back(r / "lib" / "libsnap_main.a");
@@ -324,7 +384,7 @@ void auto_detect_launcher_paths(LauncherConfig &cfg, const std::string &exe_dir)
     if (!is_valid_regular_file(cfg.sdk_lib)) {
         std::vector<fs::path> cands;
         const std::string env_v = env_str("SNAP_SDK_LIB");
-        if (!env_v.empty()) cands.push_back(fs::u8path(env_v));
+        if (!env_v.empty()) cands.push_back(fs::path(env_v));
         for (const fs::path &r : roots) {
             cands.push_back(r / "libsnap_sdk.a");
             cands.push_back(r / "lib" / "libsnap_sdk.a");
@@ -338,7 +398,7 @@ void auto_detect_launcher_paths(LauncherConfig &cfg, const std::string &exe_dir)
     if (!is_valid_romfs_dir(cfg.romfs)) {
         std::vector<fs::path> cands;
         const std::string env_v = env_str("SNAP_ROMFS");
-        if (!env_v.empty()) cands.push_back(fs::u8path(env_v));
+        if (!env_v.empty()) cands.push_back(fs::path(env_v));
         for (const fs::path &r : roots) {
             cands.push_back(r / "romfs");
             cands.push_back(r / "extracted" / "romfs-v262144");
@@ -365,10 +425,14 @@ std::vector<std::string> build_launch_cli_args(const std::string &exe_path, cons
     args.push_back(cfg.main_elf);
     args.push_back("--sdk");
     args.push_back(cfg.sdk_elf);
-    args.push_back("--main-lib");
-    args.push_back(cfg.main_lib);
-    args.push_back("--sdk-lib");
-    args.push_back(cfg.sdk_lib);
+    if (!cfg.main_lib.empty()) {
+        args.push_back("--main-lib");
+        args.push_back(cfg.main_lib);
+    }
+    if (!cfg.sdk_lib.empty()) {
+        args.push_back("--sdk-lib");
+        args.push_back(cfg.sdk_lib);
+    }
     args.push_back("--romfs");
     args.push_back(cfg.romfs);
     if (!cfg.data_dir.empty() && cfg.data_dir != default_data_dir()) {
@@ -399,12 +463,12 @@ bool install_desktop_integration(const std::string &exec_path, const std::string
             msg_out = "HOME and XDG_DATA_HOME are unset; cannot install desktop entry.";
             return false;
         }
-        data_home = (fs::u8path(home) / ".local" / "share").string();
+        data_home = (fs::path(home) / ".local" / "share").string();
     }
 
     std::error_code ec;
-    const fs::path apps_dir = fs::u8path(data_home) / "applications";
-    const fs::path icons_dir = fs::u8path(data_home) / "icons" / "hicolor" / "256x256" / "apps";
+    const fs::path apps_dir = fs::path(data_home) / "applications";
+    const fs::path icons_dir = fs::path(data_home) / "icons" / "hicolor" / "256x256" / "apps";
     fs::create_directories(apps_dir, ec);
     if (ec) {
         msg_out = "Failed to create applications directory: " + ec.message();
@@ -412,11 +476,11 @@ bool install_desktop_integration(const std::string &exec_path, const std::string
     }
 
     std::string icon_ref = "new-pokemon-snap-recomp";
-    if (!icon_src_path.empty() && fs::is_regular_file(fs::u8path(icon_src_path), ec) && !ec) {
+    if (!icon_src_path.empty() && fs::is_regular_file(fs::path(icon_src_path), ec) && !ec) {
         fs::create_directories(icons_dir, ec);
         if (!ec) {
             const fs::path icon_dst = icons_dir / "new-pokemon-snap-recomp.png";
-            fs::copy_file(fs::u8path(icon_src_path), icon_dst, fs::copy_options::overwrite_existing, ec);
+            fs::copy_file(fs::path(icon_src_path), icon_dst, fs::copy_options::overwrite_existing, ec);
             if (!ec) icon_ref = icon_dst.string();
         }
     }

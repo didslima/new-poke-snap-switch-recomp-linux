@@ -125,3 +125,5 @@ jobs:
           python3 -m py_compile scripts/ci_ctest.py scripts/release_sign.py scripts/make_dummy_appimage.py
       - name: The ShaderHarness translator pin still exists upstream and matches
         run: SNAP_VERIFY_PIN_ONLY=1 RYUJINX_DIR="$RUNNER_TEMP/ryujinx-pin" scripts/build-shader-harness.sh
+      - name: The nstool pin still exists upstream and matches
+        run: SNAP_VERIFY_PIN_ONLY=1 SNAP_NSTOOL_WORK="$RUNNER_TEMP/nstool-pin" scripts/build-nstool.sh

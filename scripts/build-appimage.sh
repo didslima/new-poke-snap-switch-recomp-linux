@@ -154,6 +154,42 @@ mkdir -p "${APP_DIR}/usr/bin/shader_harness"
 cp -a "${HARNESS_DIR}/." "${APP_DIR}/usr/bin/shader_harness/"
 chmod 755 "${APP_DIR}/usr/bin/shader_harness/ShaderHarness" "${APP_DIR}/usr/bin/shader_harness/ShaderHarness.exe"
 
+# Bundle Linux x86_64 nstool (MIT), enabling in-launcher NSP/XCI extraction.
+# Required: a release AppImage must never silently ship without nstool.
+NSTOOL_BIN="${SNAP_NSTOOL_BIN:-${ROOT_DIR}/build/nstool/nstool}"
+if [[ -z "${SNAP_NSTOOL_BIN:-}" && ! -x "${NSTOOL_BIN}" ]]; then
+  echo "nstool not built yet; running scripts/build-nstool.sh..."
+  "${ROOT_DIR}/scripts/build-nstool.sh" "${NSTOOL_BIN}" || {
+    echo "error: building nstool failed; an AppImage without it cannot extract NSP/XCI game dumps. See scripts/build-nstool.sh." >&2
+    exit 1
+  }
+fi
+if [[ ! -x "${NSTOOL_BIN}" ]]; then
+  echo "error: missing executable nstool at ${NSTOOL_BIN}. Build it with scripts/build-nstool.sh or set SNAP_NSTOOL_BIN." >&2
+  exit 1
+fi
+if command -v file >/dev/null 2>&1 && ! file -b "${NSTOOL_BIN}" | grep -q 'ELF 64-bit.*x86-64'; then
+  echo "error: ${NSTOOL_BIN} is not a Linux x86-64 executable" >&2
+  exit 1
+fi
+if [[ "${SNAP_ALLOW_NEW_GLIBC:-0}" != "1" ]] && command -v objdump >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
+  nstool_glibc="$(objdump -T "${NSTOOL_BIN}" 2>/dev/null | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' | sed 's/^GLIBC_//' | sort -Vu | tail -1 || true)"
+  if [[ -n "${nstool_glibc}" ]]; then
+    if ! python3 - "${nstool_glibc}" "${SNAP_NSTOOL_MAX_GLIBC:-2.34}" <<'PY'
+import sys
+got = tuple(int(x) for x in sys.argv[1].split('.'))
+lim = tuple(int(x) for x in sys.argv[2].split('.'))
+sys.exit(0 if got <= lim else 1)
+PY
+    then
+      echo "error: ${NSTOOL_BIN} requires GLIBC_${nstool_glibc}, exceeding release limit GLIBC_${SNAP_NSTOOL_MAX_GLIBC:-2.34}" >&2
+      exit 1
+    fi
+  fi
+fi
+cp -a "${NSTOOL_BIN}" "${APP_DIR}/usr/bin/nstool"
+chmod 755 "${APP_DIR}/usr/bin/nstool"
+
 # Generate a clean 256x256 icon without proprietary game assets.
 ICON_PNG="${APP_DIR}/new-pokemon-snap-recomp.png"
 if ! SNAP_ICON_SRC=none python3 "${ROOT_DIR}/host/make_icon.py" >/dev/null 2>&1 || [[ ! -f "${ROOT_DIR}/host/snap_icon.png" ]]; then

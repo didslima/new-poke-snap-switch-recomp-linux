@@ -210,6 +210,57 @@ int main() {
         CHECK(content.find("StartupWMClass=snap_boot_linux") != std::string::npos);
     }
 
+    // 6. Managed cache v2 config persistence, default_prep_cache_dir, and optional AOT lib CLI args
+    {
+        setenv("XDG_CACHE_HOME", (base / "xdg_cache").string().c_str(), 1);
+        CHECK(snap_linux::default_prep_cache_dir() == (base / "xdg_cache" / "SnapRecomp" / "prep").string());
+        unsetenv("XDG_CACHE_HOME");
+
+        const fs::path v2_cfg_file = base / "xdg_cfg" / "new-pokemon-snap-recomp" / "config_v2";
+        snap_linux::LauncherConfig w2;
+        w2.config_version = 2;
+        w2.setup_mode = "cache";
+        w2.source_kind = "dump";
+        w2.source_dir = (base / "my dumps").string();
+        w2.keys_path = (base / "my dumps" / "prod.keys").string();
+        w2.cache_root = (base / "xdg_cache" / "SnapRecomp" / "prep").string();
+        w2.main_elf = (base / "cached_main.elf").string();
+        w2.sdk_elf = (base / "cached_sdk.elf").string();
+        w2.romfs = (base / "cached_romfs").string();
+        w2.data_dir = snap_linux::default_data_dir();
+        write_dummy_file(w2.main_elf);
+        write_dummy_file(w2.sdk_elf);
+        fs::create_directories(w2.romfs, ec);
+
+        std::string err;
+        CHECK(snap_linux::save_launcher_config(v2_cfg_file.string(), w2, err));
+        snap_linux::LauncherConfig r2;
+        CHECK(snap_linux::load_launcher_config(v2_cfg_file.string(), r2, err));
+        CHECK(r2.config_version == 2);
+        CHECK(r2.setup_mode == "cache");
+        CHECK(r2.source_kind == "dump");
+        CHECK(r2.source_dir == w2.source_dir);
+        CHECK(r2.keys_path == w2.keys_path);
+        CHECK(r2.cache_root == w2.cache_root);
+        CHECK(r2.main_lib.empty() && r2.sdk_lib.empty());
+
+        std::string csum;
+        CHECK(snap_linux::validate_cached_launch_paths(r2, &csum));
+        CHECK(csum.empty());
+
+        // When main_lib / sdk_lib are empty (cache mode), build_launch_cli_args must omit --main-lib / --sdk-lib
+        const auto args = snap_linux::build_launch_cli_args("/tmp/snap_boot_linux", r2);
+        bool saw_mlib = false, saw_slib = false, saw_main = false, saw_sdk = false;
+        for (const auto &a : args) {
+            if (a == "--main-lib") saw_mlib = true;
+            if (a == "--sdk-lib") saw_slib = true;
+            if (a == "--main") saw_main = true;
+            if (a == "--sdk") saw_sdk = true;
+        }
+        CHECK(saw_main && saw_sdk);
+        CHECK(!saw_mlib && !saw_slib);
+    }
+
     restore_env("XDG_CONFIG_HOME", prev_xdg_cfg);
     restore_env("XDG_DATA_HOME", prev_xdg_data);
     restore_env("HOME", prev_home);

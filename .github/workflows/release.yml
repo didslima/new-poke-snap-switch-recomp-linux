@@ -181,6 +181,24 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$DECLARED" == "$SOURCE" ]] || { echo "::error::the AppImage declares source commit $DECLARED, not the requested $SOURCE"; exit 1; }
+      - name: Verify bundled nstool is present inside the AppImage
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          python3 - "appimage/New-Pokemon-Snap-Linux-$TAG-x86_64.AppImage" <<'PY'
+          import importlib.util, subprocess, sys
+          spec = importlib.util.spec_from_file_location('release_sign', 'scripts/release_sign.py')
+          rs = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(rs)
+          app = sys.argv[1]
+          off = rs.appimage_offset(app)
+          r = subprocess.run(['unsquashfs', '-o', str(off), '-lc', app, 'usr/bin/nstool'],
+                             capture_output=True, text=True, timeout=30)
+          if r.returncode != 0 or 'usr/bin/nstool' not in r.stdout:
+              sys.exit('::error::release AppImage is missing bundled usr/bin/nstool (NSP/XCI extraction helper)')
+          print('Verified usr/bin/nstool is bundled in AppImage')
+          PY
 
   sign:
     name: Sign (needs approval)

@@ -9,6 +9,13 @@
 namespace snap_linux {
 
 struct LauncherConfig {
+    int config_version = 1; // 1 = legacy 6-path config, 2 = managed setup & persistent cache
+    std::string setup_mode; // "" (auto) | "cache" | "legacy"
+    std::string source_kind; // "" | "extracted" | "dump"
+    std::string source_dir;
+    std::string keys_path;
+    std::string cache_root;
+
     std::string main_elf;
     std::string sdk_elf;
     std::string main_lib;
@@ -39,6 +46,10 @@ std::string launcher_config_path();
 // (fallback $HOME/.local/share/SnapRecomp).
 std::string default_data_dir();
 
+// Returns default disposable preparation cache root: $XDG_CACHE_HOME/SnapRecomp/prep
+// (fallback $HOME/.cache/SnapRecomp/prep).
+std::string default_prep_cache_dir();
+
 // Loads key=value config if it exists; missing file is not an error (returns true with defaults).
 bool load_launcher_config(const std::string &path, LauncherConfig &cfg, std::string &err);
 
@@ -49,6 +60,8 @@ bool save_launcher_config(const std::string &path, const LauncherConfig &cfg, st
 bool is_valid_regular_file(const std::string &path);
 bool is_valid_romfs_dir(const std::string &path);
 ComponentStatus validate_launcher_config(const LauncherConfig &cfg, std::string *summary_err = nullptr);
+// Validates only the files required to launch a built-in AOT Linux binary (main.elf, sdk.elf, romfs).
+bool validate_cached_launch_paths(const LauncherConfig &cfg, std::string *summary_err = nullptr);
 
 // Populates empty or invalid fields by scanning env vars, exe/AppImage dir, CWD, and common $HOME dirs.
 void auto_detect_launcher_paths(LauncherConfig &cfg, const std::string &exe_dir = "");
