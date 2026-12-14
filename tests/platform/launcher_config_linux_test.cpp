@@ -137,6 +137,7 @@ int main() {
     {
         unsetenv("SNAP_ROMFS");
         setenv("HOME", (base / "fake_home").string().c_str(), 1);
+        unsetenv("XDG_DATA_HOME");   // the default data folder is $HOME/.local/share/...; a runner or user shell that exports XDG_DATA_HOME must not change what this checks
         snap_linux::LauncherConfig detected;
         snap_linux::auto_detect_launcher_paths(detected, (base / "valid_tree" / "dist").string());
         const auto st = snap_linux::validate_launcher_config(detected);
@@ -146,6 +147,14 @@ int main() {
         CHECK(st.sdk_lib_ok);
         CHECK(st.romfs_ok);
         CHECK(detected.data_dir == (base / "fake_home" / ".local" / "share" / "SnapRecomp").string());
+
+        {   // and the other half of the contract: an exported XDG_DATA_HOME is honoured
+            setenv("XDG_DATA_HOME", (base / "elsewhere").string().c_str(), 1);
+            snap_linux::LauncherConfig other;
+            snap_linux::auto_detect_launcher_paths(other, (base / "valid_tree" / "dist").string());
+            CHECK(other.data_dir == (base / "elsewhere" / "SnapRecomp").string());
+            unsetenv("XDG_DATA_HOME");
+        }
 
         // Default data_dir must NOT emit --data-dir (so activate_profiles() selects profiles/p1).
         detected.window_mode = "borderless";
