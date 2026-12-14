@@ -18,6 +18,7 @@ __attribute__((weak)) void snap_look_present(const SnapUiFrame*) {}
 __attribute__((weak)) int snap_window_frame_cap() { return 0; }
 __attribute__((weak)) void snap_fs_drain_for_exit(int) {}
 __attribute__((weak)) void snap_crashlog_fatal(const char*, const char*) {}
+__attribute__((weak)) int snap_os_write_watch_active(void) { return -1; }
 }
 
 #include <algorithm>
@@ -36,6 +37,8 @@ __attribute__((weak)) void snap_crashlog_fatal(const char*, const char*) {}
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
@@ -1060,12 +1063,246 @@ bool window_pixel_size(void* native_window, uint32_t* out_w, uint32_t* out_h) {
   return false;
 }
 
-bool write_watch_supported() { return false; }
+namespace {
 
-bool query_write_watch(void* /*base*/, size_t /*size*/, bool /*reset*/, std::vector<void*>* out_addrs, uint32_t* out_error) {
+// Stable Linux UAPI definitions for userfaultfd WP_ASYNC + PAGEMAP_SCAN (Linux >= 6.7).
+// Defined locally so older kernel headers still compile and degrade gracefully at runtime.
+struct SnapUffdioApi {
+  uint64_t api;
+  uint64_t features;
+  uint64_t ioctls;
+};
+struct SnapUffdioRange {
+  uint64_t start;
+  uint64_t len;
+};
+struct SnapUffdioRegister {
+  SnapUffdioRange range;
+  uint64_t mode;
+  uint64_t ioctls;
+};
+struct SnapPageRegion {
+  uint64_t start;
+  uint64_t end;
+  uint64_t categories;
+};
+struct SnapPmScanArg {
+  uint64_t size;
+  uint64_t flags;
+  uint64_t start;
+  uint64_t end;
+  uint64_t walk_end;
+  uint64_t vec;
+  uint64_t vec_len;
+  uint64_t max_pages;
+  uint64_t category_inverted;
+  uint64_t category_mask;
+  uint64_t category_anyof_mask;
+  uint64_t return_mask;
+};
+static_assert(sizeof(SnapUffdioApi) == 24, "uffdio_api ABI size");
+static_assert(sizeof(SnapUffdioRegister) == 32, "uffdio_register ABI size");
+static_assert(sizeof(SnapPageRegion) == 24, "page_region ABI size");
+static_assert(sizeof(SnapPmScanArg) == 96, "pm_scan_arg ABI size");
+
+#if defined(__NR_userfaultfd)
+constexpr long kSysUserfaultfd = __NR_userfaultfd;
+#elif defined(__x86_64__)
+constexpr long kSysUserfaultfd = 323;
+#else
+constexpr long kSysUserfaultfd = -1;
+#endif
+constexpr int kUffdUserModeOnly = 1;
+constexpr uint64_t kUffdApi = 0xAA;
+constexpr uint64_t kUffdFeatureWpUnpopulated = 1ull << 13;
+constexpr uint64_t kUffdFeatureWpAsync = 1ull << 15;
+constexpr uint64_t kUffdioRegisterModeWp = 1ull << 1;
+constexpr unsigned long kUffdioApiIoctl = _IOWR(0xAA, 0x3F, SnapUffdioApi);
+constexpr unsigned long kUffdioRegisterIoctl = _IOWR(0xAA, 0x00, SnapUffdioRegister);
+constexpr unsigned long kPagemapScanIoctl = _IOWR('f', 16, SnapPmScanArg);
+constexpr uint64_t kPageIsWritten = 1ull << 1;
+constexpr uint64_t kPmScanWpMatching = 1ull << 0;
+constexpr uint64_t kPmScanCheckWpAsync = 1ull << 1;
+
+struct PagemapScanState {
+  int pm_fd = -1;
+  int init_errno = ENOSYS;
+  bool supported = false;
+};
+
+const PagemapScanState& pagemap_scan_state() {
+  static PagemapScanState s;
+  static std::once_flag once;
+  std::call_once(once, [] {
+    if (kSysUserfaultfd < 0 || ::sysconf(_SC_PAGESIZE) != 4096) {
+      s.init_errno = ENOSYS;
+      return;
+    }
+    int ufd = -1;
+    do {
+      ufd = static_cast<int>(::syscall(kSysUserfaultfd, O_CLOEXEC | O_NONBLOCK | kUffdUserModeOnly));
+    } while (ufd < 0 && errno == EINTR);
+    if (ufd < 0) {
+      s.init_errno = errno;
+      return;
+    }
+    SnapUffdioApi api{kUffdApi, kUffdFeatureWpAsync | kUffdFeatureWpUnpopulated, 0};
+    int api_rc = -1;
+    do { api_rc = ::ioctl(ufd, kUffdioApiIoctl, &api); } while (api_rc != 0 && errno == EINTR);
+    if (api_rc != 0) {
+      s.init_errno = errno;
+      ::close(ufd);
+      return;
+    }
+    if ((api.features & (kUffdFeatureWpAsync | kUffdFeatureWpUnpopulated)) !=
+        (kUffdFeatureWpAsync | kUffdFeatureWpUnpopulated)) {
+      s.init_errno = ENOSYS;
+      ::close(ufd);
+      return;
+    }
+    int pm_fd = -1;
+    do { pm_fd = ::open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC); } while (pm_fd < 0 && errno == EINTR);
+    if (pm_fd < 0) {
+      s.init_errno = errno;
+      ::close(ufd);
+      return;
+    }
+    void* probe = ::mmap(nullptr, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    bool ok = false;
+    int probe_err = ENOSYS;
+    if (probe != MAP_FAILED) {
+      SnapUffdioRegister reg{{static_cast<uint64_t>(reinterpret_cast<uintptr_t>(probe)), 4096}, kUffdioRegisterModeWp, 0};
+      int reg_rc = -1;
+      do { reg_rc = ::ioctl(ufd, kUffdioRegisterIoctl, &reg); } while (reg_rc != 0 && errno == EINTR);
+      if (reg_rc == 0 && ::mprotect(probe, 4096, PROT_READ | PROT_WRITE) == 0) {
+        auto do_scan = [&](SnapPageRegion* vec, size_t cap) -> int {
+          SnapPmScanArg arg{};
+          arg.size = sizeof(arg);
+          arg.flags = kPmScanWpMatching | kPmScanCheckWpAsync;
+          arg.start = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(probe));
+          arg.end = arg.start + 4096;
+          arg.vec = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(vec));
+          arg.vec_len = cap;
+          arg.category_mask = kPageIsWritten;
+          arg.return_mask = kPageIsWritten;
+          int r = -1;
+          do { r = ::ioctl(pm_fd, kPagemapScanIoctl, &arg); } while (r < 0 && errno == EINTR);
+          if (r < 0) probe_err = errno;
+          return r;
+        };
+        SnapPageRegion vec[2]{};
+        if (do_scan(vec, 2) >= 0) {
+          *static_cast<volatile uint8_t*>(probe) = 0xA5;
+          const int n1 = do_scan(vec, 2);
+          const int n2 = do_scan(vec, 2);
+          ok = (n1 == 1 && vec[0].start == static_cast<uint64_t>(reinterpret_cast<uintptr_t>(probe)) &&
+                vec[0].end == static_cast<uint64_t>(reinterpret_cast<uintptr_t>(probe)) + 4096 && n2 == 0);
+        }
+      } else {
+        probe_err = errno;
+      }
+      ::munmap(probe, 4096);
+    } else {
+      probe_err = errno;
+    }
+    ::close(ufd);
+    if (!ok) {
+      ::close(pm_fd);
+      s.init_errno = probe_err;
+      return;
+    }
+    s.pm_fd = pm_fd;
+    s.init_errno = 0;
+    s.supported = true;
+  });
+  return s;
+}
+
+}  // namespace
+
+bool write_watch_supported() {
+  if (snap_os_write_watch_active() == 0) return false;
+  return pagemap_scan_state().supported;
+}
+
+bool query_write_watch(void* base, size_t size, bool reset, std::vector<void*>* out_addrs, uint32_t* out_error) {
   if (out_addrs) out_addrs->clear();
+  if (!base || size == 0 || !out_addrs) {
+    if (out_error) *out_error = EINVAL;
+    return false;
+  }
+  const PagemapScanState& st = pagemap_scan_state();
+  if (!st.supported || st.pm_fd < 0) {
+    if (out_error) *out_error = static_cast<uint32_t>(st.init_errno);
+    return false;
+  }
+  constexpr uintptr_t kPage = 4096;
+  const uintptr_t raw_start = reinterpret_cast<uintptr_t>(base);
+  if (raw_start > UINTPTR_MAX - size) {
+    if (out_error) *out_error = EINVAL;
+    return false;
+  }
+  const uintptr_t raw_end = raw_start + size;
+  if (raw_end > UINTPTR_MAX - (kPage - 1)) {
+    if (out_error) *out_error = EINVAL;
+    return false;
+  }
+  const uintptr_t start = raw_start & ~(kPage - 1);
+  const uintptr_t end = (raw_end + kPage - 1) & ~(kPage - 1);
+  if (end <= start) {
+    if (out_error) *out_error = EINVAL;
+    return false;
+  }
+
+  constexpr size_t kVecLen = 256;
+  SnapPageRegion vec[kVecLen];
+  uintptr_t cur = start;
+  while (cur < end) {
+    SnapPmScanArg arg{};
+    arg.size = sizeof(arg);
+    arg.flags = (reset ? kPmScanWpMatching : 0ull) | kPmScanCheckWpAsync;
+    arg.start = static_cast<uint64_t>(cur);
+    arg.end = static_cast<uint64_t>(end);
+    arg.vec = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(vec));
+    arg.vec_len = kVecLen;
+    arg.category_mask = kPageIsWritten;
+    arg.return_mask = kPageIsWritten;
+
+    int n = -1;
+    do {
+      n = ::ioctl(st.pm_fd, kPagemapScanIoctl, &arg);
+    } while (n < 0 && errno == EINTR);
+    if (n < 0) {
+      const int err = errno;
+      out_addrs->clear();
+      if (out_error) *out_error = static_cast<uint32_t>(err);
+      return false;
+    }
+    if (static_cast<size_t>(n) > kVecLen) {
+      out_addrs->clear();
+      if (out_error) *out_error = EIO;
+      return false;
+    }
+    for (int i = 0; i < n; ++i) {
+      uintptr_t rs = static_cast<uintptr_t>(vec[i].start);
+      uintptr_t re = static_cast<uintptr_t>(vec[i].end);
+      if (rs < cur) rs = cur;
+      if (re > end) re = end;
+      for (uintptr_t p = rs; p < re; p += kPage) {
+        out_addrs->push_back(reinterpret_cast<void*>(p));
+      }
+    }
+    const uintptr_t next = static_cast<uintptr_t>(arg.walk_end);
+    if (next <= cur) {
+      out_addrs->clear();
+      if (out_error) *out_error = EIO;
+      return false;
+    }
+    cur = next;
+  }
+
   if (out_error) *out_error = 0;
-  return false;
+  return true;
 }
 
 bool create_vulkan_surface(VkInstance instance,

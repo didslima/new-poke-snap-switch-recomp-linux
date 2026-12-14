@@ -7,8 +7,10 @@
 
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <sched.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
@@ -179,8 +181,158 @@ void heap_aligned_free(void *p) { free(p); }
 // A range that is not inside one reservation is refused (commit) or left alone (decommit, release), as on Windows.
 namespace {
 std::mutex g_mu;
-std::map<uintptr_t, uintptr_t> g_reserved;    // base -> end
-std::map<uintptr_t, uintptr_t> g_committed;   // begin -> end
+struct ReservedRegion {
+    uintptr_t end = 0;
+    bool write_watch = false;
+};
+std::map<uintptr_t, ReservedRegion> g_reserved;  // base -> {end, write_watch}
+std::map<uintptr_t, uintptr_t> g_committed;      // begin -> end
+
+// Stable Linux UAPI definitions for userfaultfd WP_ASYNC + PAGEMAP_SCAN (Linux >= 6.7).
+// Defined locally so older distro headers (e.g. Ubuntu 22.04) still compile and fall back cleanly at runtime.
+struct SnapUffdioApi {
+    uint64_t api;
+    uint64_t features;
+    uint64_t ioctls;
+};
+struct SnapUffdioRange {
+    uint64_t start;
+    uint64_t len;
+};
+struct SnapUffdioRegister {
+    SnapUffdioRange range;
+    uint64_t mode;
+    uint64_t ioctls;
+};
+struct SnapPageRegion {
+    uint64_t start;
+    uint64_t end;
+    uint64_t categories;
+};
+struct SnapPmScanArg {
+    uint64_t size;
+    uint64_t flags;
+    uint64_t start;
+    uint64_t end;
+    uint64_t walk_end;
+    uint64_t vec;
+    uint64_t vec_len;
+    uint64_t max_pages;
+    uint64_t category_inverted;
+    uint64_t category_mask;
+    uint64_t category_anyof_mask;
+    uint64_t return_mask;
+};
+static_assert(sizeof(SnapUffdioApi) == 24, "uffdio_api ABI size");
+static_assert(sizeof(SnapUffdioRegister) == 32, "uffdio_register ABI size");
+static_assert(sizeof(SnapPageRegion) == 24, "page_region ABI size");
+static_assert(sizeof(SnapPmScanArg) == 96, "pm_scan_arg ABI size");
+
+#if defined(__NR_userfaultfd)
+constexpr long kSysUserfaultfd = __NR_userfaultfd;
+#elif defined(__x86_64__)
+constexpr long kSysUserfaultfd = 323;
+#else
+constexpr long kSysUserfaultfd = -1;
+#endif
+constexpr int kUffdUserModeOnly = 1;
+constexpr uint64_t kUffdApi = 0xAA;
+constexpr uint64_t kUffdFeatureWpUnpopulated = 1ull << 13;
+constexpr uint64_t kUffdFeatureWpAsync = 1ull << 15;
+constexpr uint64_t kUffdioRegisterModeWp = 1ull << 1;
+constexpr unsigned long kUffdioApiIoctl = _IOWR(0xAA, 0x3F, SnapUffdioApi);
+constexpr unsigned long kUffdioRegisterIoctl = _IOWR(0xAA, 0x00, SnapUffdioRegister);
+constexpr unsigned long kPagemapScanIoctl = _IOWR('f', 16, SnapPmScanArg);
+constexpr uint64_t kPageIsWritten = 1ull << 1;
+constexpr uint64_t kPmScanWpMatching = 1ull << 0;
+constexpr uint64_t kPmScanCheckWpAsync = 1ull << 1;
+
+struct WriteWatchState {
+    int uffd = -1;
+    bool supported = false;
+};
+
+size_t page_size() {
+    static const size_t p = (size_t)sysconf(_SC_PAGESIZE);
+    return p;
+}
+
+const WriteWatchState &write_watch_state() {
+    static WriteWatchState s;
+    static std::once_flag once;
+    std::call_once(once, [] {
+        if (kSysUserfaultfd < 0 || page_size() != 4096) return;
+        int ufd = -1;
+        do { ufd = (int)syscall(kSysUserfaultfd, O_CLOEXEC | O_NONBLOCK | kUffdUserModeOnly); } while (ufd < 0 && errno == EINTR);
+        if (ufd < 0) return;
+        SnapUffdioApi api{kUffdApi, kUffdFeatureWpAsync | kUffdFeatureWpUnpopulated, 0};
+        int api_rc = -1;
+        do { api_rc = ioctl(ufd, kUffdioApiIoctl, &api); } while (api_rc != 0 && errno == EINTR);
+        if (api_rc != 0 ||
+            (api.features & (kUffdFeatureWpAsync | kUffdFeatureWpUnpopulated)) !=
+                (kUffdFeatureWpAsync | kUffdFeatureWpUnpopulated)) {
+            close(ufd);
+            return;
+        }
+        int pm_fd = -1;
+        do { pm_fd = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC); } while (pm_fd < 0 && errno == EINTR);
+        if (pm_fd < 0) {
+            close(ufd);
+            return;
+        }
+        // Probe end-to-end WP_ASYNC + PAGEMAP_SCAN on a single disposable page so unsupported kernels/seccomp fall back cleanly.
+        void *probe = mmap(nullptr, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        bool ok = false;
+        if (probe != MAP_FAILED) {
+            SnapUffdioRegister reg{{(uint64_t)(uintptr_t)probe, 4096}, kUffdioRegisterModeWp, 0};
+            int reg_rc = -1;
+            do { reg_rc = ioctl(ufd, kUffdioRegisterIoctl, &reg); } while (reg_rc != 0 && errno == EINTR);
+            if (reg_rc == 0 &&
+                mprotect(probe, 4096, PROT_READ | PROT_WRITE) == 0) {
+                auto do_scan = [&](SnapPageRegion *vec, size_t cap) -> int {
+                    SnapPmScanArg arg{};
+                    arg.size = sizeof(arg);
+                    arg.flags = kPmScanWpMatching | kPmScanCheckWpAsync;
+                    arg.start = (uint64_t)(uintptr_t)probe;
+                    arg.end = (uint64_t)(uintptr_t)probe + 4096;
+                    arg.vec = (uint64_t)(uintptr_t)vec;
+                    arg.vec_len = cap;
+                    arg.category_mask = kPageIsWritten;
+                    arg.return_mask = kPageIsWritten;
+                    int r = -1;
+                    do { r = ioctl(pm_fd, kPagemapScanIoctl, &arg); } while (r < 0 && errno == EINTR);
+                    return r;
+                };
+                SnapPageRegion vec[2]{};
+                if (do_scan(vec, 2) >= 0) {
+                    *static_cast<volatile uint8_t *>(probe) = 0x5A;
+                    const int n1 = do_scan(vec, 2);
+                    const int n2 = do_scan(vec, 2);
+                    ok = (n1 == 1 && vec[0].start == (uint64_t)(uintptr_t)probe &&
+                          vec[0].end == (uint64_t)(uintptr_t)probe + 4096 && n2 == 0);
+                }
+            }
+            munmap(probe, 4096);
+        }
+        close(pm_fd);
+        if (!ok) {
+            close(ufd);
+            return;
+        }
+        s.uffd = ufd;
+        s.supported = true;
+    });
+    return s;
+}
+
+bool register_write_watch_vma(void *addr, size_t size) {
+    const WriteWatchState &s = write_watch_state();
+    if (!s.supported || s.uffd < 0) return false;
+    SnapUffdioRegister reg{{(uint64_t)(uintptr_t)addr, (uint64_t)size}, kUffdioRegisterModeWp, 0};
+    int r = -1;
+    do { r = ioctl(s.uffd, kUffdioRegisterIoctl, &reg); } while (r < 0 && errno == EINTR);
+    return r == 0;
+}
 
 void add_range(uintptr_t b, uintptr_t e) {   // under g_mu
     auto it = g_committed.lower_bound(b);
@@ -207,20 +359,19 @@ void remove_range(uintptr_t b, uintptr_t e) {   // under g_mu
         it = g_committed.erase(it);
     }
 }
-bool inside_reservation(uintptr_t b, uintptr_t e) {   // under g_mu: [b, e) lies in one reservation
+std::map<uintptr_t, ReservedRegion>::iterator find_reservation(uintptr_t b, uintptr_t e) {   // under g_mu: [b, e) lies in one reservation
     auto it = g_reserved.upper_bound(b);
-    if (it == g_reserved.begin()) return false;
+    if (it == g_reserved.begin()) return g_reserved.end();
     --it;
-    return b >= it->first && e <= it->second;
+    return (b >= it->first && e <= it->second.end) ? it : g_reserved.end();
+}
+bool inside_reservation(uintptr_t b, uintptr_t e) {   // under g_mu
+    return find_reservation(b, e) != g_reserved.end();
 }
 void fill(MemErr *e, int err) {
     if (!e) return;
     e->code = (unsigned long)err;
     e->transient = err == ENOMEM || err == EAGAIN;   // memory pressure: it may pass (an address-space or mapping-count limit is retried too, as on Win32)
-}
-size_t page_size() {
-    static const size_t p = (size_t)sysconf(_SC_PAGESIZE);
-    return p;
 }
 // Windows rounds a commit or decommit range outwards to whole pages; the same here, so that an unaligned caller gets the same pages.
 void page_round(const void *addr, size_t size, uintptr_t *b, uintptr_t *e) {
@@ -230,9 +381,9 @@ void page_round(const void *addr, size_t size, uintptr_t *b, uintptr_t *e) {
 }
 }  // namespace
 
-bool write_watch_supported() { return false; }   // stage 3 decision: full copies first; see docs/linux-port.md
+bool write_watch_supported() { return write_watch_state().supported; }
 
-void *mem_reserve(size_t size, size_t align, bool /*write_watch*/, MemErr *err) {
+void *mem_reserve(size_t size, size_t align, bool write_watch, MemErr *err) {
     const size_t page = page_size();
     if (align < (64u << 10)) align = 64u << 10;   // never below the Windows allocation granularity
     if (align < page) align = page;
@@ -246,8 +397,9 @@ void *mem_reserve(size_t size, size_t align, bool /*write_watch*/, MemErr *err) 
     if (at > (uintptr_t)raw) munmap(raw, at - (uintptr_t)raw);
     const uintptr_t end = at + size, raw_end = (uintptr_t)raw + span;
     if (raw_end > end) munmap((void *)end, raw_end - end);
+    const bool ww_ok = write_watch && register_write_watch_vma((void *)at, size);
     std::lock_guard<std::mutex> lk(g_mu);
-    g_reserved[at] = end;
+    g_reserved[at] = ReservedRegion{end, ww_ok};
     return (void *)at;
 }
 
@@ -267,14 +419,29 @@ void mem_decommit(void *addr, size_t size) {
     uintptr_t b, e;
     page_round(addr, size, &b, &e);
     std::lock_guard<std::mutex> lk(g_mu);
-    if (!inside_reservation(b, e)) return;   // Windows: the call fails and changes nothing
-    // A fresh anonymous PROT_NONE mapping over the range: the old pages and their contents are gone and later access faults, like a
-    // decommitted Windows page; committing it again gives zero-filled pages. The range is ours (inside a reservation), so MAP_FIXED
-    // cannot replace anything else.
-    void *p = mmap((void *)b, e - b, PROT_NONE, MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-    if (p == MAP_FAILED) {   // not expected for a range we reserved; keep the contract anyway
-        madvise((void *)b, e - b, MADV_DONTNEED);
-        mprotect((void *)b, e - b, PROT_NONE);
+    auto it = find_reservation(b, e);
+    if (it == g_reserved.end()) return;   // Windows: the call fails and changes nothing
+    if (it->second.write_watch) {
+        // Preserve VM_UFFD_WP on write-watched reservations: mmap(MAP_FIXED) replaces the VMA and drops UFFD WP registration,
+        // whereas PROT_NONE first (blocks concurrent repopulation) + MADV_DONTNEED (discards physical pages for zero-filled
+        // recommit) keeps VM_UFFD_WP intact.
+        if (mprotect((void *)b, e - b, PROT_NONE) != 0 || madvise((void *)b, e - b, MADV_DONTNEED) != 0) {
+            it->second.write_watch = false;
+            void *p = mmap((void *)b, e - b, PROT_NONE, MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+            if (p == MAP_FAILED) {
+                mprotect((void *)b, e - b, PROT_NONE);
+                madvise((void *)b, e - b, MADV_DONTNEED);
+            }
+        }
+    } else {
+        // A fresh anonymous PROT_NONE mapping over the range: the old pages and their contents are gone and later access faults, like a
+        // decommitted Windows page; committing it again gives zero-filled pages. The range is ours (inside a reservation), so MAP_FIXED
+        // cannot replace anything else.
+        void *p = mmap((void *)b, e - b, PROT_NONE, MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (p == MAP_FAILED) {   // not expected for a range we reserved; keep the contract anyway
+            madvise((void *)b, e - b, MADV_DONTNEED);
+            mprotect((void *)b, e - b, PROT_NONE);
+        }
     }
     remove_range(b, e);
 }
@@ -283,8 +450,8 @@ void mem_release(void *addr, size_t /*size*/) {
     std::lock_guard<std::mutex> lk(g_mu);
     auto it = g_reserved.find((uintptr_t)addr);
     if (it == g_reserved.end()) return;   // Windows: MEM_RELEASE needs the base of a reservation; anything else fails and changes nothing
-    munmap((void *)it->first, it->second - it->first);   // the whole reservation, whatever size the caller passed (as MEM_RELEASE does)
-    remove_range(it->first, it->second);
+    munmap((void *)it->first, it->second.end - it->first);   // the whole reservation, whatever size the caller passed (as MEM_RELEASE does)
+    remove_range(it->first, it->second.end);
     g_reserved.erase(it);
 }
 
@@ -304,14 +471,15 @@ void mem_count(const void *addr, size_t size, size_t *committed, size_t *not_com
     if (not_committed) *not_committed = size - com;
 }
 
-void *mem_reserve_at(void *addr, size_t size, bool /*write_watch*/) {
+void *mem_reserve_at(void *addr, size_t size, bool write_watch) {
     if (!size || ((uintptr_t)addr & (page_size() - 1)) || (size & (page_size() - 1))) return nullptr;
     // MAP_FIXED_NOREPLACE: fail instead of replacing what is there. A kernel that ignores the flag may answer with another address.
     void *p = mmap(addr, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
     if (p == MAP_FAILED) return nullptr;
     if (p != addr) { munmap(p, size); return nullptr; }
+    const bool ww_ok = write_watch && register_write_watch_vma(p, size);
     std::lock_guard<std::mutex> lk(g_mu);
-    g_reserved[(uintptr_t)p] = (uintptr_t)p + size;
+    g_reserved[(uintptr_t)p] = ReservedRegion{(uintptr_t)p + size, ww_ok};
     return p;
 }
 
