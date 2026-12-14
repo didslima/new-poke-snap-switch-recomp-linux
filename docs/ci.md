@@ -18,14 +18,16 @@ The test step sets `REQUIRE_RECOMPLAUNCHER_SCHEMA=1` (the pinned schema must be 
 
 ## Known failures
 
-`tests/ci/known_failures.txt` lists the tests allowed to fail, each with its reason. `scripts/ci_ctest.py` fails the job on any other failure, on a listed test that no longer exists, on a test that did not run, and when fewer than 60 tests ran. A listed test that passes is reported so the line can be removed. A name marked `[ci-only]` (`hle_core_linux`) is exempt from that report, because it fails only on a runner and passes on a real build. Known failures are printed in the log every run.
+`tests/ci/known_failures.txt` lists the tests allowed to fail, each with its reason. `scripts/ci_ctest.py` fails the job on any other failure, on a listed test that no longer exists, on a test that did not run, and when fewer than 60 tests ran. A listed test that passes is reported so the line can be removed. A name marked `[ci-only]` is exempt from that report when a test fails only on a runner and passes on a real build. Known failures are printed in the log every run.
 
-| Test | Why it fails | Since |
-| --- | --- | --- |
-| `audio_core_linux` | the muted-tap check at `tests/audio/audio_core_linux_test.cpp:300` | baseline (`release/v1.4.0`); not investigated |
-| `launcher_config_linux` | `data_dir` check at line 148; depends on the user's data folder | baseline |
-| `source_classification` | `runtime/audio/audio_null.cpp` (`_WIN32`) and `runtime/hle/input_core.cpp` (`#pragma comment`) are classed shared but use Windows-only constructs | baseline |
-| `hle_core_linux` | CI only: needs the real `generated/unimplemented.cpp` (more than 50 stubs) | CI placeholder |
+**Current known failures: none (0).** On GitHub Actions (`Ubuntu 24.04`, `clang-20`), the full suite runs **71/71 passing with 0 failures**. The four historical baseline failures were resolved and removed from `tests/ci/known_failures.txt`:
+
+| Former known failure | Resolution |
+| --- | --- |
+| `audio_core_linux` | PR #6: test updated for the 30 ms `kGainSlewMs` ramp, deterministic counter-based underrun check, and bounds-safe capture analysis |
+| `hle_core_linux` | PR #7: `snap_hle_core_linux_test` now links an in-repo 60-entry stub table (`tests/platform/hle_core_stub_table.cpp`) instead of the CI placeholder |
+| `launcher_config_linux` | PR #8: clears inherited `XDG_DATA_HOME` before checking the `$HOME/.local/share/SnapRecomp` fallback and explicitly tests exported `XDG_DATA_HOME` |
+| `source_classification` | PR #9: added narrow, pinned per-token reviewed-switch entries for `runtime/audio/audio_null.cpp` (`_WIN32`) and `runtime/hle/input_core.cpp` (`pragma comment`) |
 
 ## The fiber tests and the compiler version
 
