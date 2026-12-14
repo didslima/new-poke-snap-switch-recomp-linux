@@ -17,7 +17,7 @@ In a clean worktree of the exact commit (the commit the workflow will run on), w
 
 1. `generated/` and the AOT libraries `build/linux-aot-abi3/{main,sdk}/lib/lib*.a` built from your own game dump (see [linux-port.md](linux-port.md)).
 2. Build the ShaderHarness: `./scripts/build-shader-harness.sh` (needs the .NET 10 SDK; it checks the pinned translator source).
-3. Configure and build in an Ubuntu 22.04 environment so the binary needs only glibc 2.34. The compiler there is clang 14. Since commit `8461e63` it passes `tls_host_fibers_*` (before, they failed on a check about the test, not the product); it still does not pass the whole suite, because three tests that compile lifted C need `__builtin_elementwise_*` ([ci.md](ci.md) has the analysis and the results). CI uses Ubuntu 24.04 with clang 20. Do not switch the release compiler without deciding what it does to the glibc baseline and to the manual validation of the AppImage:
+3. Configure and build in an Ubuntu 22.04 environment so the binary needs no newer glibc than Ubuntu 22.04's 2.35 (measure it, step 4: the number that counts is the highest `GLIBC_` version the binary and the bundled libraries actually reference, and it goes in the release notes). The compiler there is clang 14. Since commit `8461e63` it passes `tls_host_fibers_*` (before, they failed on a check about the test, not the product); it still does not pass the whole suite, because three tests that compile lifted C need `__builtin_elementwise_*` ([ci.md](ci.md) has the analysis and the results). CI uses Ubuntu 24.04 with clang 20. Do not switch the release compiler without deciding what it does to the glibc baseline and to the manual validation of the AppImage:
 
 ```
 cmake -S . -B build/release -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
@@ -27,7 +27,9 @@ cmake --build build/release --target snap_boot_linux
 SNAP_LINUX_PORT_VERSION=$VER SNAP_BUILD_DIR=$PWD/build/release SNAP_SDL3_PATH=<libSDL3.so.0> SNAP_DIST_DIR=$PWD/dist bash scripts/build-appimage.sh
 ```
 
-4. Check what you built: `sha256sum dist/New-Pokemon-Snap-Linux-v$VER-x86_64.AppImage`; confirm the file name is exactly that; confirm it contains `recomplauncher.json` and `AppRun` (`--appimage-extract`); confirm no diagnostic strings or game files are inside.
+   `scripts/build-appimage.sh` runs the pinned appimagetool 1.9.1 (SHA-256 `ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0`, cached in `~/.cache/snap-appimage/`, verified before it is ever run). It refuses a different or mutable build (the `continuous` one) unless you pass `APPIMAGETOOL=` yourself, which is then used as given and is your responsibility. The ShaderHarness folder it bundles must be the self-contained one from step 2 (it checks for `ShaderHarness.exe`, `ShaderHarness.dll` and `libcoreclr.so`, and that the executable is a Linux x86-64 ELF).
+
+4. Check what you built: `sha256sum dist/New-Pokemon-Snap-Linux-v$VER-x86_64.AppImage`; confirm the file name is exactly that; confirm it contains `recomplauncher.json` and `AppRun` (`--appimage-extract`); confirm no diagnostic strings or game files are inside. Also record: the embedded commit (`snap-source-commit`, must equal `SRC` below), the version string (`1.5.0-linux.1` for the stable release), the size, and the highest glibc symbol version, for example `objdump -T <each ELF in the extracted tree> | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -1` (an ELF is anything `file` calls one; check `usr/bin/snap_boot_linux`, `usr/lib/libSDL3.so.0` and the harness `.so` files). No `.pdb`, `.dbg` or other development files may be in the extracted tree.
 
 ## 3. Validate by hand (CI cannot)
 
