@@ -223,6 +223,14 @@ static void child_touch_decommitted() {
     mem_decommit(p, 16 * PAGE);
     *(volatile char *)p = 2;
 }
+static void child_touch_decommitted_ww() {
+    MemErr e;
+    char *p = (char *)mem_reserve(16 * PAGE, PAGE, true, &e);
+    mem_commit(p, 16 * PAGE, &e);
+    p[0] = 1;
+    mem_decommit(p, 16 * PAGE);
+    *(volatile char *)p = 2;
+}
 static void child_touch_released() {
     MemErr e;
     char *p = (char *)mem_reserve(16 * PAGE, PAGE, false, &e);
@@ -233,10 +241,12 @@ static void child_touch_released() {
 static void test_memory_forks() {
     CHECK(run_child(child_touch_reserved) == SIGSEGV);
     CHECK(run_child(child_touch_decommitted) == SIGSEGV);
+    CHECK(run_child(child_touch_decommitted_ww) == SIGSEGV);
     CHECK(run_child(child_touch_released) == SIGSEGV);
 }
 static void test_memory_basic() {
-    CHECK(!write_watch_supported());
+    const bool ww_sup = write_watch_supported();
+    (void)ww_sup;
     MemErr e;
     // alignment: the base is aligned to the request, and never to less than 64 KiB
     for (size_t al : {PAGE, (size_t)64 << 10, (size_t)2 << 20, (size_t)32 << 20, (size_t)1 << 30}) {
@@ -247,12 +257,27 @@ static void test_memory_basic() {
         CHECK(((uintptr_t)p & (want - 1)) == 0);
         mem_release(p, 16 * PAGE);
     }
-    // a write-watch request is accepted and gives a plain reservation where it is not supported
-    void *w = mem_reserve(8 * PAGE, PAGE, true, &e);
+    // write-watch reservation: commit, write, mixed decommit, recommit zero-filled, release, and reserve_at reuse
+    char *w = (char *)mem_reserve(16 * PAGE, PAGE, true, &e);
     CHECK(w != nullptr);
-    CHECK(mem_commit(w, 8 * PAGE, &e));
-    CHECK(writable(w));
-    mem_release(w, 8 * PAGE);
+    CHECK(mem_commit(w + 2 * PAGE, 6 * PAGE, &e));
+    CHECK(writable(w + 2 * PAGE));
+    std::memset(w + 2 * PAGE, 0x5C, 6 * PAGE);
+    mem_decommit(w + 4 * PAGE, 2 * PAGE);
+    CHECK(!writable(w + 4 * PAGE) && !writable(w + 5 * PAGE) && writable(w + 3 * PAGE) && writable(w + 6 * PAGE));
+    mem_decommit(w, 16 * PAGE);  // mixed committed + never-committed range
+    CHECK(mem_commit(w + 2 * PAGE, 6 * PAGE, &e));
+    bool ww_zero = true;
+    for (size_t i = 0; i < 6 * PAGE; i++) if (w[2 * PAGE + i] != 0) ww_zero = false;
+    CHECK(ww_zero);
+    mem_release(w, 16 * PAGE);
+    void *w_again = mem_reserve_at(w, 16 * PAGE, true);
+    CHECK(w_again == (void *)w);
+    if (w_again) {
+        CHECK(mem_commit(w_again, 4 * PAGE, &e));
+        CHECK(writable(w_again));
+        mem_release(w_again, 16 * PAGE);
+    }
 
     char *p = (char *)mem_reserve(64 * PAGE, PAGE, false, &e);
     CHECK(p != nullptr);
@@ -441,9 +466,11 @@ static void test_write_watch_policy() {
     CHECK(!write_watch_wanted(true, "1", nullptr));           // SNAP_SYNC_FULL=1: full copies
     CHECK(!write_watch_wanted(true, nullptr, "0"));           // SNAP_WRITE_WATCH=0: full copies
     CHECK(!write_watch_wanted(true, "1", "0"));
-    CHECK(!write_watch_wanted(false, nullptr, nullptr));      // a host that cannot track (Linux): always plain
+    CHECK(!write_watch_wanted(false, nullptr, nullptr));      // a host that cannot track: always plain
     CHECK(!write_watch_wanted(false, "0", "1"));
-    CHECK(!write_watch_wanted(write_watch_supported(), nullptr, nullptr));   // this host
+    CHECK(write_watch_wanted(write_watch_supported(), nullptr, nullptr) == write_watch_supported());   // this host
+    CHECK(!write_watch_wanted(write_watch_supported(), "1", nullptr));
+    CHECK(!write_watch_wanted(write_watch_supported(), nullptr, "0"));
 }
 
 static void test_profiling() {

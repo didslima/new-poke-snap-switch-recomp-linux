@@ -518,6 +518,14 @@ if(UNIX AND NOT APPLE)
   target_link_libraries(snap_nvn_renderer_linux_test PRIVATE snap_nvn_renderer_linux)
   add_test(NAME nvn_renderer_linux COMMAND snap_nvn_renderer_linux_test)
 
+  add_executable(snap_write_watch_linux_test
+    tests/nvn/write_watch_linux_test.cpp)
+  target_include_directories(snap_write_watch_linux_test PRIVATE runtime/nvn runtime)
+  target_compile_features(snap_write_watch_linux_test PRIVATE cxx_std_20)
+  target_compile_options(snap_write_watch_linux_test PRIVATE -Wall -Wextra)
+  target_link_libraries(snap_write_watch_linux_test PRIVATE snap_nvn_renderer_linux)
+  add_test(NAME write_watch_linux COMMAND snap_write_watch_linux_test)
+
   add_executable(snap_window_sdl3_linux_test
     tests/nvn/window_sdl3_linux_test.cpp
     host/linux/window_sdl3.cpp)

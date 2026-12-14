@@ -24,8 +24,13 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <fcntl.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/resource.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
 #include <thread>
 #include <time.h>
 #include <unistd.h>
@@ -362,14 +367,16 @@ void snap_crashlog_fatal(const char*, const char*);
 }
 
 void test_vulkan_surface_and_upscale_stubs() {
-  // 1. Write-watch is explicitly unsupported on Linux (falls back to full copy).
-  CHECK(!nvn::os_host::write_watch_supported());
+  // 1. Unregistered VMA (stack buffer) is rejected cleanly by query_write_watch so callers fall back to full copy.
   std::vector<void*> dirty;
-  uint32_t ww_err = 123;
-  uint8_t dummy_page[4096]{};
+  uint32_t ww_err = 0;
+  alignas(4096) uint8_t dummy_page[4096]{};
   CHECK(!nvn::os_host::query_write_watch(dummy_page, sizeof(dummy_page), true, &dirty, &ww_err));
   CHECK(dirty.empty());
-  CHECK(ww_err == 0);
+  CHECK(ww_err != 0);
+  CHECK(!nvn::os_host::query_write_watch(nullptr, 4096, true, &dirty, &ww_err));
+  CHECK(!nvn::os_host::query_write_watch(dummy_page, 0, true, &dirty, &ww_err));
+  CHECK(!nvn::os_host::query_write_watch(dummy_page, 4096, true, nullptr, &ww_err));
 
   // 2. Weak optional host/UI/OS symbols link and execute safely.
   os_host_block_begin();
@@ -651,6 +658,161 @@ void test_shader_harness_server_posix() {
   fs::remove_all(base, ec);
 }
 
+void test_linux_write_watch_pagemap_scan() {
+  if (!nvn::os_host::write_watch_supported()) {
+    std::printf("nvn_os_host_linux_test: kernel lacks WP_ASYNC/PAGEMAP_SCAN; skipping live write-watch checks\n");
+    return;
+  }
+
+  struct TestUffdioApi { uint64_t api, features, ioctls; };
+  struct TestUffdioReg { uint64_t start, len, mode, ioctls; };
+  constexpr unsigned long kUffdioApi = _IOWR(0xAA, 0x3F, TestUffdioApi);
+  constexpr unsigned long kUffdioReg = _IOWR(0xAA, 0x00, TestUffdioReg);
+  constexpr uint64_t kWpAsync = 1ull << 15;
+  constexpr uint64_t kWpUnpop = 1ull << 13;
+  constexpr uint64_t kRegWp = 1ull << 1;
+#if defined(__NR_userfaultfd)
+  const int ufd = static_cast<int>(::syscall(__NR_userfaultfd, O_CLOEXEC | O_NONBLOCK | 1));
+#else
+  const int ufd = static_cast<int>(::syscall(323, O_CLOEXEC | O_NONBLOCK | 1));
+#endif
+  CHECK(ufd >= 0);
+  if (ufd < 0) return;
+  TestUffdioApi api{0xAA, kWpAsync | kWpUnpop, 0};
+  CHECK(::ioctl(ufd, kUffdioApi, &api) == 0);
+
+  constexpr size_t kPage = 4096;
+  constexpr size_t kPages = 620;  // enough for >256 non-contiguous dirty regions (walk_end overflow test)
+  const size_t total_bytes = kPages * kPage;
+  uint8_t* base = static_cast<uint8_t*>(::mmap(nullptr, total_bytes, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0));
+  CHECK(base != MAP_FAILED);
+  if (base == MAP_FAILED) { ::close(ufd); return; }
+
+  TestUffdioReg reg{reinterpret_cast<uintptr_t>(base), total_bytes, kRegWp, 0};
+  CHECK(::ioctl(ufd, kUffdioReg, &reg) == 0);
+  CHECK(::mprotect(base, total_bytes, PROT_READ | PROT_WRITE) == 0);
+
+  std::vector<void*> dirty;
+  uint32_t err = 999;
+
+  // Initial reset scan arms WP; immediate rescan must be clean.
+  CHECK(nvn::os_host::query_write_watch(base, 16 * kPage, true, &dirty, &err));
+  CHECK(err == 0);
+  CHECK(nvn::os_host::query_write_watch(base, 16 * kPage, true, &dirty, &err));
+  CHECK(dirty.empty() && err == 0);
+
+  // User-mode write detection + single-byte boundary writes (offset 0 and offset 4095).
+  base[2 * kPage + 0] = 0x11;
+  base[5 * kPage + 4095] = 0x22;
+  CHECK(nvn::os_host::query_write_watch(base, 16 * kPage, true, &dirty, &err));
+  CHECK(dirty.size() == 2);
+  if (dirty.size() == 2) {
+    CHECK(dirty[0] == base + 2 * kPage);
+    CHECK(dirty[1] == base + 5 * kPage);
+  }
+  CHECK(nvn::os_host::query_write_watch(base, 16 * kPage, true, &dirty, &err));
+  CHECK(dirty.empty());
+
+  // Read-only access must NOT mark pages dirty.
+  volatile uint8_t sink = 0;
+  for (size_t p = 0; p < 16; ++p) sink ^= base[p * kPage + 123];
+  (void)sink;
+  CHECK(nvn::os_host::query_write_watch(base, 16 * kPage, true, &dirty, &err));
+  CHECK(dirty.empty());
+
+  // Non-reset scan preserves dirty state; reset scan clears it.
+  base[3 * kPage + 7] = 0x33;
+  CHECK(nvn::os_host::query_write_watch(base, 16 * kPage, false, &dirty, &err));
+  CHECK(dirty.size() == 1 && dirty[0] == base + 3 * kPage);
+  CHECK(nvn::os_host::query_write_watch(base, 16 * kPage, false, &dirty, &err));
+  CHECK(dirty.size() == 1 && dirty[0] == base + 3 * kPage);
+  CHECK(nvn::os_host::query_write_watch(base, 16 * kPage, true, &dirty, &err));
+  CHECK(dirty.size() == 1 && dirty[0] == base + 3 * kPage);
+  CHECK(nvn::os_host::query_write_watch(base, 16 * kPage, true, &dirty, &err));
+  CHECK(dirty.empty());
+
+  // Partial-range scan [0..8) does NOT clear dirty page 14 in [8..16).
+  base[1 * kPage] = 0x44;
+  base[14 * kPage] = 0x55;
+  CHECK(nvn::os_host::query_write_watch(base, 8 * kPage, true, &dirty, &err));
+  CHECK(dirty.size() == 1 && dirty[0] == base + 1 * kPage);
+  CHECK(nvn::os_host::query_write_watch(base + 8 * kPage, 8 * kPage, true, &dirty, &err));
+  CHECK(dirty.size() == 1 && dirty[0] == base + 14 * kPage);
+
+  // Multiple threads writing concurrently to distinct pages AND to the same shared page.
+  {
+    std::vector<std::thread> ths;
+    for (int t = 0; t < 4; ++t) {
+      ths.emplace_back([base, t] {
+        for (int i = 0; i < 64; ++i) {
+          base[(8 + t) * kPage + i] = static_cast<uint8_t>(t + 1);
+          base[12 * kPage + t * 16 + (i & 15)] = static_cast<uint8_t>(i);
+        }
+      });
+    }
+    for (auto& th : ths) th.join();
+    CHECK(nvn::os_host::query_write_watch(base, 16 * kPage, true, &dirty, &err));
+    CHECK(dirty.size() == 5);
+    if (dirty.size() == 5) {
+      for (size_t i = 0; i < 5; ++i) CHECK(dirty[i] == base + (8 + i) * kPage);
+    }
+  }
+
+  // pread() from a real file into registered WP-armed memory marks page dirty.
+  {
+    const std::string fpath = nvn::os_host::temp_dir() + "/snap_ww_pread_" + std::to_string(::getpid()) + ".bin";
+    const char payload[] = "snap-pread-write-watch-test-payload";
+    CHECK(nvn::os_host::write_file_bytes(fpath, payload, sizeof(payload)));
+    const int rfd = ::open(fpath.c_str(), O_RDONLY);
+    CHECK(rfd >= 0);
+    if (rfd >= 0) {
+      CHECK(::pread(rfd, base + 6 * kPage, sizeof(payload), 0) == static_cast<ssize_t>(sizeof(payload)));
+      ::close(rfd);
+    }
+    nvn::os_host::remove_file(fpath);
+    CHECK(nvn::os_host::query_write_watch(base, 16 * kPage, true, &dirty, &err));
+    CHECK(dirty.size() == 1 && dirty[0] == base + 6 * kPage);
+    CHECK(std::memcmp(base + 6 * kPage, payload, sizeof(payload)) == 0);
+  }
+
+  // Overflow continuation (>256 non-contiguous dirty regions via arg.walk_end).
+  CHECK(nvn::os_host::query_write_watch(base, total_bytes, true, &dirty, &err));
+  constexpr size_t kDirtyCount = 300;
+  for (size_t i = 0; i < kDirtyCount; ++i) base[(i * 2) * kPage] = static_cast<uint8_t>(i & 0xFF);
+  CHECK(nvn::os_host::query_write_watch(base, total_bytes, true, &dirty, &err));
+  CHECK(dirty.size() == kDirtyCount);
+  bool order_ok = (dirty.size() == kDirtyCount);
+  for (size_t i = 0; i < dirty.size() && order_ok; ++i) {
+    if (dirty[i] != base + (i * 2) * kPage) order_ok = false;
+  }
+  CHECK(order_ok);
+  CHECK(nvn::os_host::query_write_watch(base, total_bytes, true, &dirty, &err));
+  CHECK(dirty.empty());
+
+  // fork() safety (ShaderHarness spawn): parent write-watch stays intact after child exits.
+  const pid_t cpid = ::fork();
+  if (cpid == 0) ::_exit(0);
+  CHECK(cpid > 0);
+  int cstatus = -1;
+  CHECK(::waitpid(cpid, &cstatus, 0) == cpid && WIFEXITED(cstatus) && WEXITSTATUS(cstatus) == 0);
+  base[7 * kPage] = 0x77;
+  CHECK(nvn::os_host::query_write_watch(base, 16 * kPage, true, &dirty, &err));
+  CHECK(dirty.size() == 1 && dirty[0] == base + 7 * kPage);
+
+  // Unregistered anonymous VMA is cleanly rejected with EPERM.
+  void* unreg = ::mmap(nullptr, 2 * kPage, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  CHECK(unreg != MAP_FAILED);
+  if (unreg != MAP_FAILED) {
+    err = 0;
+    CHECK(!nvn::os_host::query_write_watch(unreg, 2 * kPage, true, &dirty, &err));
+    CHECK(dirty.empty() && err == EPERM);
+    ::munmap(unreg, 2 * kPage);
+  }
+
+  ::munmap(base, total_bytes);
+  ::close(ufd);
+}
+
 }  // namespace
 
 int main() {
@@ -668,6 +830,7 @@ int main() {
   test_vulkan_surface_and_upscale_stubs();
   test_shader_harness_posix();
   test_shader_harness_server_posix();
+  test_linux_write_watch_pagemap_scan();
   std::printf("nvn_os_host_linux_test: %d checks, %d failed\n", g_checks, g_fails);
   return g_fails == 0 ? 0 : 1;
 }
