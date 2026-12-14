@@ -220,7 +220,11 @@ Each pair is captured at the same point on the ride, so the camera matches; the 
 
 This fork distributes **Linux x86_64 AppImage** releases only (`New-Pokemon-Snap-Linux-v<version>-x86_64.AppImage`). It has no Windows build; the upstream project, maintained by `finalpantasy`, is in the [original repository](https://github.com/finalpantasy/new-pokemon-snap-recomp).
 
-The v1.5.0 port (`integration/upstream-v1.5.0`) has no release yet; its release candidates will be named `v1.5.0-linux.1-rc.N`. See [docs/linux-v1.5.0-integration.md](docs/linux-v1.5.0-integration.md) for what it contains and [docs/validation-status.md](docs/validation-status.md) for how much of it has been checked.
+The upstream v1.5.0 Linux port (PR #3), Linux performance instrumentation fixes (PR #12), and kernel-backed dirty-page Write Watch (PR #13) are merged on `release/v1.4.0`. No `v1.5.0-linux.1` release has been published yet; the next planned release candidate is `v1.5.0-linux.1-rc.1`. See [docs/linux-v1.5.0-integration.md](docs/linux-v1.5.0-integration.md) for what was integrated and [docs/validation-status.md](docs/validation-status.md) for current CI and manual validation status.
+
+Recent Linux runtime improvements on `release/v1.4.0`:
+- **Kernel-backed dirty-page Write Watch:** Reduces redundant CPU-to-GPU pool copies on Linux kernels `>= 6.7` (4 KiB pages) with `userfaultfd` async write-protection and `PAGEMAP_SCAN` available, and automatically falls back to full-range copies on older or restricted kernels (`SNAP_WRITE_WATCH=0` / `SNAP_SYNC_FULL=1` force full copies). Actual performance gains depend on hardware, kernel, driver, scene, and graphics configuration; technical details are in [docs/linux-port.md](docs/linux-port.md).
+- **Linux performance instrumentation:** Fixes the `SNAP_PERF` profiler deadlock on Linux, adds per-thread CPU timing in the Detailed FPS overlay without invalid negative placeholders, and logs window focus/pause transitions.
 
 > [!IMPORTANT]
 > **You must supply your own legally dumped copy of New Pokémon Snap (version 2.0.1 / 262144).** The AppImage contains no ROMs, keys, extracted assets, or proprietary game code.
@@ -231,6 +235,7 @@ The v1.5.0 port (`integration/upstream-v1.5.0`) has no release yet; its release 
   - Vulkan 1.3 capable GPU and up-to-date host driver (NVIDIA proprietary or Mesa RADV/ANV)
   - Wayland or X11 desktop session, 8 GB RAM, ~15 GB free disk space for extracted game files and caches
 - **Recommended:**
+  - Linux kernel `>= 6.7` (4 KiB pages) for active dirty-page Write Watch (older or restricted kernels automatically fall back to full copies)
   - KDE Plasma / GNOME (Wayland) or X11
   - Dedicated GPU with 8 GB+ VRAM (e.g. NVIDIA RTX 3060 / AMD RX 6700 XT or newer)
   - 16 GB RAM and NVMe SSD
@@ -446,7 +451,7 @@ Bring a save in, or take yours out, with the launcher buttons "Import save..." a
 
 ## Testing
 
-On Linux: configure with CMake and clang and run `ctest`. CI does the same on Ubuntu 24.04 (see [docs/ci.md](docs/ci.md)); which checks are automated, which were run only by hand, and which have never run on GitHub is in [docs/validation-status.md](docs/validation-status.md). The list below is upstream's (Windows).
+On Linux: configure with CMake and clang and run `ctest`. GitHub Actions CI does the same on Ubuntu 24.04 (see [docs/ci.md](docs/ci.md)); current CI, local test, and manual gameplay validation status is tracked in [docs/validation-status.md](docs/validation-status.md). The list below is upstream's (Windows).
 
 <details>
 <summary><b>Test suites and scripted routes</b></summary>

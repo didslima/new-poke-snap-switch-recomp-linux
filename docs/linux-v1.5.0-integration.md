@@ -1,8 +1,16 @@
 # Upstream v1.5.0 on Linux (changelog)
 
-This branch (`integration/upstream-v1.5.0`, based on `release/v1.4.0`) ports the parts of upstream Snap Recomp v1.5.0 that make sense on Linux. It is a manual port, not a merge:
+The upstream Snap Recomp v1.5.0 Linux port (originally developed on `integration/upstream-v1.5.0`) is **merged** into `release/v1.4.0` ([PR #3](https://github.com/didslima/new-poke-snap-switch-recomp-linux/pull/3), merge `b997441`), followed by Linux performance instrumentation ([PR #12](https://github.com/didslima/new-poke-snap-switch-recomp-linux/pull/12), merge `573971f`, commit `b9a6fc9`) and Linux dirty-page Write Watch ([PR #13](https://github.com/didslima/new-poke-snap-switch-recomp-linux/pull/13), merge `0078076`, commit `16669b4`). It is a manual port, not a merge:
 every Linux feature (Vulkan/SDL3, AppImage, graphical launcher, glibc 2.35 baseline, XDG paths) is unchanged. Excluded on purpose: level editor and tooling, `snapctl`, the dev bridge,
 NTFS compression of HD packs, and the Windows-only frame-generation fixes (upstream code this Linux-only fork does not carry). What each item below does on Linux, and what it does not, is in the linked page.
+
+## Merged integration milestones on `release/v1.4.0` (completed)
+
+| PR | Status | Merge / Commit SHA | Summary |
+| --- | --- | --- | --- |
+| [PR #3](https://github.com/didslima/new-poke-snap-switch-recomp-linux/pull/3) | **Merged** | `b997441` | Upstream v1.5.0 Linux port, RecompLauncher manifest, updater, CI and release workflow |
+| [PR #12](https://github.com/didslima/new-poke-snap-switch-recomp-linux/pull/12) (O1) | **Merged** | `573971f` (`b9a6fc9`) | Fix `SNAP_PERF` deadlock, add Linux `CLOCK_THREAD_CPUTIME_ID` CPU timing, honest overlay formatting, focus/pause transition logs |
+| [PR #13](https://github.com/didslima/new-poke-snap-switch-recomp-linux/pull/13) (O2) | **Merged** | `0078076` (`16669b4`) | Linux dirty-page Write Watch (`UFFD_FEATURE_WP_ASYNC` + `UFFD_FEATURE_WP_UNPOPULATED` + `PAGEMAP_SCAN`), watched `mem_decommit()`, automatic fallback |
 
 ## Added / changed
 
@@ -28,9 +36,9 @@ NTFS compression of HD packs, and the Windows-only frame-generation fixes (upstr
 | Input preparation | `prepare-inputs`: copies and checks the five prebuilt inputs a launcher hands over | [command-line.md](command-line.md) |
 | RecompLauncher | `recomplauncher.json` and `AppRun`; the AppImage runs under the launcher without changing the standalone AppImage | [recomplauncher.md](recomplauncher.md) |
 | Updater | `update-status`, `update-check`, `update-apply`, `update-rollback`; Ed25519 signature, SHA-256, atomic replace, rollback. The embedded key slots are empty until the maintainer sets them | [updates.md](updates.md) |
-| CI | `.github/workflows/ci.yml`, Linux only; the recipe was run by hand in a container, never on GitHub | [ci.md](ci.md) |
-| Release workflow | `.github/workflows/release.yml`: collect, sign, publish; never run | [release-process.md](release-process.md), [release-signing-setup.md](release-signing-setup.md) |
-| What was checked | Automated, local recipe, GitHub (not run), manual | [validation-status.md](validation-status.md) |
+| CI | `.github/workflows/ci.yml`, Linux only; running and green on GitHub Actions (post-merge run [`49332080560`](https://github.com/didslima/new-poke-snap-switch-recomp-linux/actions/runs/49332080560) on `0078076`) | [ci.md](ci.md) |
+| Release workflow | `.github/workflows/release.yml`: collect, sign, publish; workflow file is on `main`, signing environments and keys not configured yet | [release-process.md](release-process.md), [release-signing-setup.md](release-signing-setup.md) |
+| What was checked | Automated GitHub Actions CI, local unit/integration tests, manual gameplay and Write Watch verification | [validation-status.md](validation-status.md) |
 
 ## Fixed on the way
 
@@ -49,9 +57,9 @@ NTFS compression of HD packs, and the Windows-only frame-generation fixes (upstr
 
 ## Tests
 
-`ctest` in a Linux container: the new targets are `pipe_policy`, `hdrphoto_linux`, `save_backup_linux`, `mods_linux`, `mods_cli_linux`, `cli_flags_linux`, `cli_precedence_linux`, `config_compat_linux`
-(and `hooks_linux` extended). Three older failures are not from this port: `audio_core_linux` (a mute-ramp check), `launcher_config_linux` and `source_classification` (two `_WIN32` mentions in shared files, left in place as upstream code). `audio_sdl3_linux` was flaky because of a race in the test and is fixed ([ci.md](ci.md)).
-`.github/workflows/ci.yml` runs the suite on Linux only and judges it against a documented list of known failures; the same steps have been run by hand from a clean clone in an Ubuntu 24.04 container (64 tests, only the known failures), but the workflow itself has not run on GitHub yet.
+`ctest` in Linux CI and local containers: the v1.5.0 targets are `pipe_policy`, `hdrphoto_linux`, `save_backup_linux`, `mods_linux`, `mods_cli_linux`, `cli_flags_linux`, `cli_precedence_linux`, `config_compat_linux`
+(and `hooks_linux` extended), joined by O1/O2 tests (`perf_linux`, `write_watch_linux`, plus extensions to `nvn_os_host_linux`, `nvn_renderer_linux`, `ui_overlay_linux`, `window_opts_linux`, and `os_host`). Four documented baseline/CI-only failures are listed in `tests/ci/known_failures.txt`: `audio_core_linux` (a mute-ramp check), `hle_core_linux` (needs the real generated stub table in CI), `launcher_config_linux`, and `source_classification` (two pre-existing `_WIN32` mentions in shared files). `audio_sdl3_linux` was flaky because of a race in the test and is fixed ([ci.md](ci.md)).
+`.github/workflows/ci.yml` runs the suite on GitHub Actions (Ubuntu 24.04, Linux only) and judges it against `tests/ci/known_failures.txt`; post-merge run [`49332080560`](https://github.com/didslima/new-poke-snap-switch-recomp-linux/actions/runs/49332080560) on `release/v1.4.0` (`0078076`) passed 2/2 jobs (67/71 CTest passed, only the four documented baseline failures).
 
 ## Building on the Ubuntu 22.04 baseline
 
