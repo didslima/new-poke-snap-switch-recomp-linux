@@ -371,7 +371,11 @@ if(UNIX AND NOT APPLE)
   target_include_directories(snap_uipace_linux_test PRIVATE host)
   add_test(NAME uipace_linux COMMAND snap_uipace_linux_test)
 
-  snap_os_test(snap_hle_core_linux_test tests/platform/hle_core_linux_test.cpp ${SNAP_LINUX_HLE_CORE_SOURCES} runtime/hle/zip_read.cpp runtime/mods/mods_core.cpp runtime/os/perf.cpp runtime/os/linux/os_host_posix.cpp)
+  # This test checks how bind_all() treats generated stubs, so it gets a fixed table that is in the repository instead of generated/unimplemented.cpp (derived
+  # from the user's game binary, so CI only has an empty placeholder). The game and every other target still link the real generated file.
+  set(SNAP_HLE_CORE_TEST_SOURCES ${SNAP_LINUX_HLE_CORE_SOURCES})
+  list(REMOVE_ITEM SNAP_HLE_CORE_TEST_SOURCES generated/unimplemented.cpp)
+  snap_os_test(snap_hle_core_linux_test tests/platform/hle_core_linux_test.cpp tests/platform/hle_core_stub_table.cpp ${SNAP_HLE_CORE_TEST_SOURCES} runtime/hle/zip_read.cpp runtime/mods/mods_core.cpp runtime/os/perf.cpp runtime/os/linux/os_host_posix.cpp)
   target_compile_options(snap_hle_core_linux_test PRIVATE -w)
   add_test(NAME hle_core_linux COMMAND snap_hle_core_linux_test)
 
