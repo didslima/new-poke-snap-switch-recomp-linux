@@ -49,6 +49,20 @@ bool g_muted = false;
 bool g_save_enabled = true;
 std::vector<std::string> g_mon_names;
 
+int64_t steady_now_ns() {
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
+// Same steady_clock epoch as SNAP_PACE_LOG (nvn_pace.cpp kT0), anchored at startup for log correlation.
+const int64_t g_log_t0_ns = steady_now_ns();
+int64_t g_pause_start_ns = 0;
+
+double log_elapsed_ms(int64_t now_ns) {
+  return static_cast<double>(now_ns - g_log_t0_ns) * 1e-6;
+}
+
 std::string cfg_dir() {
   if (const char* d = std::getenv("SNAP_CONFIG_DIR"); d && *d) return d;
   if (const char* x = std::getenv("XDG_CONFIG_HOME"); x && *x) return std::string(x) + "/SnapRecomp";
@@ -155,8 +169,20 @@ void apply_focus_side_effects_locked(bool active) {
   const bool want_pause = !active && g_s.pause_on_focus_loss;
   const bool want_mute = !active && g_s.mute_in_background;
   if (want_pause != g_paused.load(std::memory_order_relaxed)) {
+    const int64_t now_ns = steady_now_ns();
     g_paused.store(want_pause, std::memory_order_release);
     os_time_pause(want_pause ? 1 : 0);
+    if (want_pause) {
+      g_pause_start_ns = now_ns;
+      std::fprintf(stderr, "[window] t_ms=%.3f pause entered (focused=%d pause_on_focus_loss=%d)\n",
+                   log_elapsed_ms(now_ns), active ? 1 : 0, g_s.pause_on_focus_loss ? 1 : 0);
+    } else {
+      const double paused_ms =
+          g_pause_start_ns ? static_cast<double>(now_ns - g_pause_start_ns) * 1e-6 : 0.0;
+      g_pause_start_ns = 0;
+      std::fprintf(stderr, "[window] t_ms=%.3f pause exited (paused_ms=%.3f focused=%d pause_on_focus_loss=%d)\n",
+                   log_elapsed_ms(now_ns), paused_ms, active ? 1 : 0, g_s.pause_on_focus_loss ? 1 : 0);
+    }
   }
   if (want_mute != g_muted) {
     snap_audio_set_muted(want_mute ? 1 : 0);
@@ -182,6 +208,7 @@ void window_opts_reload_for_tests(const WindowOptsCallbacks* cb) {
   refresh_monitors_locked();
   g_focused.store(true, std::memory_order_release);
   g_paused.store(false, std::memory_order_release);
+  g_pause_start_ns = 0;
   if (g_muted) {
     snap_audio_set_muted(0);
     g_muted = false;
@@ -190,7 +217,15 @@ void window_opts_reload_for_tests(const WindowOptsCallbacks* cb) {
 
 void window_opts_shutdown() {
   std::lock_guard<std::mutex> lk(g_mu);
-  if (g_paused.exchange(false, std::memory_order_acq_rel)) os_time_pause(0);
+  if (g_paused.exchange(false, std::memory_order_acq_rel)) {
+    const int64_t now_ns = steady_now_ns();
+    const double paused_ms =
+        g_pause_start_ns ? static_cast<double>(now_ns - g_pause_start_ns) * 1e-6 : 0.0;
+    g_pause_start_ns = 0;
+    os_time_pause(0);
+    std::fprintf(stderr, "[window] t_ms=%.3f pause exited (shutdown paused_ms=%.3f)\n",
+                 log_elapsed_ms(now_ns), paused_ms);
+  }
   if (g_muted) {
     snap_audio_set_muted(0);
     g_muted = false;
@@ -210,8 +245,14 @@ void window_opts_initial_config(WindowConfig* cfg) {
 
 void window_opts_on_focus(bool active) {
   ensure_loaded();
-  g_focused.store(active, std::memory_order_release);
   std::lock_guard<std::mutex> lk(g_mu);
+  const bool was_focused = g_focused.exchange(active, std::memory_order_acq_rel);
+  if (was_focused != active) {
+    const int64_t now_ns = steady_now_ns();
+    std::fprintf(stderr, "[window] t_ms=%.3f focus %s: pause=%d mute=%d\n",
+                 log_elapsed_ms(now_ns), active ? "gained" : "lost",
+                 g_s.pause_on_focus_loss ? 1 : 0, g_s.mute_in_background ? 1 : 0);
+  }
   apply_focus_side_effects_locked(active);
 }
 

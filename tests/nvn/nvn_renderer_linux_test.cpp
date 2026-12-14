@@ -40,6 +40,12 @@ extern "C" void rt_dispatch(void*) {
 extern "C" {
 void (*nvnBootstrapLoader(const char* name))(void);
 void nvnHostSetFramePacing(double hz);
+void snap_perf_overlay_timing(int on);
+void snap_perf_overlay_info(double* gpu_ms, double* cpu_ms, int* render_w, int* render_h, double* pace_hz, char* aa, int aa_len);
+}
+
+namespace nvn {
+void PerfFrameMark(QueueImpl* q, uint64_t presentNo);
 }
 
 namespace {
@@ -461,6 +467,41 @@ void test_motionaa_shutdown_and_foliage_stable() {
   hle::live::bump();
 }
 
+void test_overlay_cpu_timing_linux() {
+  nvn::Host host{};
+  std::snprintf(host.props.deviceName, sizeof(host.props.deviceName), "%s", "UnitTestGPU");
+  nvn::QueueImpl q{};
+  q.host = &host;
+
+  snap_perf_overlay_timing(1);
+  double gpu = 0.0, cpu = 0.0;
+  nvn::PerfFrameMark(&q, 1);
+  snap_perf_overlay_info(&gpu, &cpu, nullptr, nullptr, nullptr, nullptr, 0);
+  CHECK(cpu < 0.0);  // first frame establishes baseline only
+
+  // Burn ~5 ms of CPU time on this thread and verify PerfFrameMark reports real ms (not scaled by TSC frequency).
+  volatile uint64_t acc = 0;
+  uint64_t cpu0 = 0, cpu1 = 0;
+  CHECK(nvn::os_host::thread_cpu_time_ns(&cpu0));
+  while (nvn::os_host::thread_cpu_time_ns(&cpu1) && (cpu1 - cpu0) < 5000000ull) {
+    for (int i = 0; i < 4096; ++i) acc += static_cast<uint64_t>(i);
+  }
+  nvn::PerfFrameMark(&q, 2);
+  snap_perf_overlay_info(&gpu, &cpu, nullptr, nullptr, nullptr, nullptr, 0);
+  CHECK(cpu >= 4.0 && cpu < 100.0);
+
+  // Toggling overlay timing off resets CPU/GPU readings to unavailable (-1.0), and re-enabling starts a fresh baseline.
+  snap_perf_overlay_timing(0);
+  snap_perf_overlay_info(&gpu, &cpu, nullptr, nullptr, nullptr, nullptr, 0);
+  CHECK(cpu < 0.0 && gpu < 0.0);
+
+  snap_perf_overlay_timing(1);
+  nvn::PerfFrameMark(&q, 3);
+  snap_perf_overlay_info(&gpu, &cpu, nullptr, nullptr, nullptr, nullptr, 0);
+  CHECK(cpu < 0.0);
+  snap_perf_overlay_timing(0);
+}
+
 }  // namespace
 
 int main() {
@@ -472,6 +513,7 @@ int main() {
   test_ultrawide_cutscene_upscale_aspect();
   test_fsr3_linux_backend();
   test_motionaa_shutdown_and_foliage_stable();
+  test_overlay_cpu_timing_linux();
   std::printf("nvn_renderer_linux_test: %d checks, %d failed\n", g_checks, g_fails);
   return g_fails == 0 ? 0 : 1;
 }

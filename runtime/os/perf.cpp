@@ -271,11 +271,9 @@ void frame_mark(uint64_t present_no, double gpu_busy_ms, double gpu_span_ms, int
     const uint64_t ce = g_cs_elided.load(std::memory_order_relaxed), cf = g_cs_forced.load(std::memory_order_relaxed);
     fprintf(g_frames, ",%llu,%llu,%llu\n", (unsigned long long)(fb - g_prev_fs_bytes), (unsigned long long)(ce - g_prev_cs_elided), (unsigned long long)(cf - g_prev_cs_forced));
     g_prev_fs_bytes = fb; g_prev_cs_elided = ce; g_prev_cs_forced = cf;
-    {
-        std::lock_guard<std::mutex> lk(g_ev_mu);
-        ev_drain_locked();
-        if (present_no % 120 == 0) fflush(g_events);
-    }
+    // g_ev_mu is already held for the entire frame_mark() write above.
+    ev_drain_locked();
+    if (present_no % 120 == 0) fflush(g_events);
     if (present_no % 120 == 0) fflush(g_frames);
 }
 

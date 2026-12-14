@@ -33,6 +33,9 @@ bool readable_addr(const void* ptr, size_t size);
 // Returns true and writes the calling thread's hardware cycle counter when supported (Win32 QueryThreadCycleTime).
 // Returns false on platforms without an unprivileged per-thread cycle counter (Linux).
 bool thread_cycle_time(uint64_t* out_cycles);
+// Returns true and writes the calling thread's CPU execution time in nanoseconds when supported (Linux CLOCK_THREAD_CPUTIME_ID).
+// Returns false on platforms that measure per-thread CPU time via thread_cycle_time() (Win32).
+bool thread_cpu_time_ns(uint64_t* out_ns);
 
 // Filesystem, paths, SHA-256, and optional dev/harness process helpers (Group 2B).
 char path_sep();

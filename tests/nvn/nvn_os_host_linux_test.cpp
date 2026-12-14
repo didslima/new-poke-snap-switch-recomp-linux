@@ -27,8 +27,13 @@
 #include <sys/stat.h>
 #include <sys/resource.h>
 #include <thread>
+#include <time.h>
 #include <unistd.h>
 #include <vector>
+
+namespace nvn::os_host::detail {
+bool query_thread_cpu_time_ns(int (*gettime_fn)(clockid_t, struct timespec*), uint64_t* out_ns);
+}
 
 namespace {
 
@@ -98,6 +103,70 @@ void test_monotonic_and_rdtsc() {
   uint64_t cyc = 12345;
   CHECK(!nvn::os_host::thread_cycle_time(&cyc));
   CHECK(cyc == 0);
+}
+
+void test_thread_cpu_time_ns() {
+  CHECK(!nvn::os_host::thread_cpu_time_ns(nullptr));
+
+  uint64_t t0 = 0, t1 = 0, t2 = 0;
+  CHECK(nvn::os_host::thread_cpu_time_ns(&t0));
+  CHECK(t0 > 0);
+
+  // Burn real CPU work on this thread and verify monotonic increase.
+  volatile uint64_t acc = 0;
+  const uint64_t burn_start = nvn::os_host::monotonic_ns();
+  while (nvn::os_host::monotonic_ns() - burn_start < 5000000ull) {
+    for (int i = 0; i < 4096; ++i) acc += static_cast<uint64_t>(i);
+  }
+  CHECK(nvn::os_host::thread_cpu_time_ns(&t1));
+  CHECK(t1 > t0);
+  CHECK((t1 - t0) >= 500000ull);  // at least 0.5 ms of thread CPU time
+
+  // Sleeping should advance wall clock far more than thread CPU time.
+  const uint64_t wall0 = nvn::os_host::monotonic_ns();
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  const uint64_t wall1 = nvn::os_host::monotonic_ns();
+  CHECK(nvn::os_host::thread_cpu_time_ns(&t2));
+  CHECK(t2 >= t1);
+  CHECK((wall1 - wall0) >= 15000000ull);
+  CHECK((t2 - t1) < 10000000ull);  // sleeping thread should consume < 10 ms CPU during a 20 ms sleep
+
+  // Clock failure and invalid timespec handling.
+  uint64_t out = 0xdeadbeefull;
+  CHECK(!nvn::os_host::detail::query_thread_cpu_time_ns(nullptr, &out));
+  CHECK(out == 0);
+
+  auto fail_clock = [](clockid_t, struct timespec*) -> int { return -1; };
+  out = 0xdeadbeefull;
+  CHECK(!nvn::os_host::detail::query_thread_cpu_time_ns(fail_clock, &out));
+  CHECK(out == 0);
+
+  auto neg_sec_clock = [](clockid_t, struct timespec* ts) -> int {
+    ts->tv_sec = -1;
+    ts->tv_nsec = 0;
+    return 0;
+  };
+  out = 0xdeadbeefull;
+  CHECK(!nvn::os_host::detail::query_thread_cpu_time_ns(neg_sec_clock, &out));
+  CHECK(out == 0);
+
+  auto bad_nsec_clock = [](clockid_t, struct timespec* ts) -> int {
+    ts->tv_sec = 1;
+    ts->tv_nsec = 1000000000L;
+    return 0;
+  };
+  out = 0xdeadbeefull;
+  CHECK(!nvn::os_host::detail::query_thread_cpu_time_ns(bad_nsec_clock, &out));
+  CHECK(out == 0);
+
+  auto fixed_clock = [](clockid_t clk, struct timespec* ts) -> int {
+    if (clk != CLOCK_THREAD_CPUTIME_ID) return -1;
+    ts->tv_sec = 2;
+    ts->tv_nsec = 500000000L;
+    return 0;
+  };
+  CHECK(nvn::os_host::detail::query_thread_cpu_time_ns(fixed_clock, &out));
+  CHECK(out == 2500000000ull);
 }
 
 void test_ascii_ieq() {
@@ -588,6 +657,7 @@ int main() {
   test_aligned_alloc_free();
   test_ids_and_priorities();
   test_monotonic_and_rdtsc();
+  test_thread_cpu_time_ns();
   test_ascii_ieq();
   test_yield_and_readable();
   test_sha256_vectors();

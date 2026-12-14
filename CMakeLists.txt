@@ -108,6 +108,11 @@ if(UNIX AND NOT APPLE)
   add_test(NAME os_host COMMAND snap_os_host_test)
   add_test(NAME os_host_repeat COMMAND snap_os_host_test --repeat 20)
 
+  # SNAP_PERF CSV profiler (runtime/os/perf.cpp): first-frame deadlock regression and concurrent event/frame/sampler thread safety
+  snap_os_test(snap_perf_linux_test tests/platform/perf_linux_test.cpp runtime/os/perf.cpp runtime/os/linux/os_host_posix.cpp)
+  add_test(NAME perf_linux COMMAND snap_perf_linux_test)
+  set_tests_properties(perf_linux PROPERTIES TIMEOUT 60)
+
   # save states are off: the real OS layer with runtime/os/linux/os_state_off.cpp
   snap_os_test(snap_os_state_off_test tests/platform/os_state_off_test.cpp ${SNAP_OS_LAYER_SOURCES})
   add_test(NAME os_state_off COMMAND snap_os_state_off_test)

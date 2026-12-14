@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 #include "host/linux/window_opts_linux.h"
@@ -164,6 +165,89 @@ int main() {
   CHECK(snap_window_frame_cap() == 144);
 
   snap_linux::window_opts_shutdown();
+
+  // Focus/pause transition logging: emit stderr entries only on actual state changes, never on repeated unchanged states.
+  {
+    auto capture_stderr = [](auto&& fn) -> std::string {
+      std::fflush(stderr);
+      int fds[2] = {-1, -1};
+      if (::pipe(fds) != 0) return {};
+      const int saved = ::dup(STDERR_FILENO);
+      ::dup2(fds[1], STDERR_FILENO);
+      ::close(fds[1]);
+      fn();
+      std::fflush(stderr);
+      ::dup2(saved, STDERR_FILENO);
+      ::close(saved);
+      std::string out;
+      char buf[512];
+      for (;;) {
+        const ssize_t n = ::read(fds[0], buf, sizeof(buf));
+        if (n > 0) out.append(buf, static_cast<size_t>(n));
+        else break;
+      }
+      ::close(fds[0]);
+      return out;
+    };
+    auto count_substr = [](const std::string& hay, const char* needle) -> int {
+      int n = 0;
+      size_t pos = 0;
+      while ((pos = hay.find(needle, pos)) != std::string::npos) {
+        ++n;
+        pos += std::char_traits<char>::length(needle);
+      }
+      return n;
+    };
+
+    set_env("SNAP_WINDOW_PAUSE", "1");
+    snap_linux::window_opts_reload_for_tests(&cb);
+
+    // Already focused -> repeated focus(true) must log nothing.
+    const std::string log_noop_focus = capture_stderr([] {
+      snap_linux::window_opts_on_focus(true);
+      snap_linux::window_opts_on_focus(true);
+    });
+    CHECK(log_noop_focus.empty());
+
+    // Lose focus once, then repeat focus(false) and exercise wait_if_paused -> log exactly one focus lost + one pause entered.
+    const std::string log_lost = capture_stderr([] {
+      snap_linux::window_opts_on_focus(false);
+      snap_linux::window_opts_on_focus(false);
+      snap_linux::window_opts_on_focus(false);
+      snap_linux::window_opts_wait_if_paused([](void*) { return false; }, nullptr);
+    });
+    CHECK(count_substr(log_lost, "[window] t_ms=") == 2);
+    CHECK(count_substr(log_lost, "focus lost:") == 1);
+    CHECK(count_substr(log_lost, "pause entered") == 1);
+
+    // Regain focus once, then repeat focus(true) -> log exactly one focus gained + one pause exited with paused_ms.
+    const std::string log_gained = capture_stderr([] {
+      snap_linux::window_opts_on_focus(true);
+      snap_linux::window_opts_on_focus(true);
+    });
+    CHECK(count_substr(log_gained, "[window] t_ms=") == 2);
+    CHECK(count_substr(log_gained, "focus gained:") == 1);
+    CHECK(count_substr(log_gained, "pause exited (paused_ms=") == 1);
+
+    // With pause_on_focus_loss=0: losing focus logs focus lost only; enabling pause_on_focus_loss while unfocused logs pause entered; shutdown logs pause exited.
+    snap_window_set_pause_on_focus_loss(0);
+    const std::string log_no_pause = capture_stderr([] {
+      snap_linux::window_opts_on_focus(false);
+      snap_linux::window_opts_on_focus(false);
+    });
+    CHECK(count_substr(log_no_pause, "focus lost:") == 1);
+    CHECK(count_substr(log_no_pause, "pause entered") == 0);
+
+    const std::string log_late_pause = capture_stderr([] {
+      snap_window_set_pause_on_focus_loss(1);
+      snap_window_set_pause_on_focus_loss(1);
+      snap_linux::window_opts_shutdown();
+    });
+    CHECK(count_substr(log_late_pause, "pause entered") == 1);
+    CHECK(count_substr(log_late_pause, "pause exited (shutdown paused_ms=") == 1);
+
+    set_env("SNAP_WINDOW_PAUSE", nullptr);
+  }
 
   // Fast boot tests: OFF (default), ON with vsync drop/restore, and SNAP_FAST_BOOT_VSYNC=0
   {
