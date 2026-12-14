@@ -40,6 +40,7 @@ void start_note_done();  // the first picture arrived
 void draw_start_note(ImVec2 size);
 bool fps_overlay_tick();                         // once per present; true when the overlay draws this frame
 void draw_fps_overlay(ImVec2 size);
+bool format_cpu_gpu_line(float cpu_ms, float gpu_ms, char* out, size_t out_cap);
 // Developer loop UI (runtime/ui/ui_tune.cpp; SNAP_DEV=1 only, see runtime/nvn/nvn_dev.h): F1 "Tuning" tab, GPU cost overlay (F4), shader compile errors.
 bool tune_hotkey_free();                         // F4 is not bound to a game button
 void tune_toggle_overlay();

@@ -205,6 +205,26 @@ void draw_start_note(ImVec2 size) {
   dl->AddText(font, fs2, ImVec2(x + (w - s2.x) * 0.5f, y + s1.y + 8.0f * k), IM_COL32(220, 220, 224, 255), t2);
 }
 
+bool format_cpu_gpu_line(float cpu_ms, float gpu_ms, char* out, size_t out_cap) {
+  if (!out || out_cap == 0) return false;
+  const bool has_cpu = std::isfinite(cpu_ms) && cpu_ms >= 0.0f;
+  const bool has_gpu = std::isfinite(gpu_ms) && gpu_ms >= 0.0f;
+  if (has_cpu && has_gpu) {
+    snprintf(out, out_cap, "CPU %.2f ms  GPU %.2f ms", cpu_ms, gpu_ms);
+    return true;
+  }
+  if (has_cpu) {
+    snprintf(out, out_cap, "CPU %.2f ms  GPU n/a", cpu_ms);
+    return true;
+  }
+  if (has_gpu) {
+    snprintf(out, out_cap, "CPU n/a  GPU %.2f ms", gpu_ms);
+    return true;
+  }
+  out[0] = '\0';
+  return false;
+}
+
 void draw_fps_overlay(ImVec2 size) {
   const int mode = fps_overlay_mode();
   if (mode == 0) return;
@@ -233,7 +253,7 @@ void draw_fps_overlay(ImVec2 size) {
     double g, c; snap_perf_overlay_info(&g, &c, &rw, &rh, &hz, aa, (int)sizeof aa);
     char b[128];
     snprintf(b, sizeof b, tr("%.2f ms  1%% low %.0f"), avg, low1); lines[nl++] = b;
-    if (cpu >= 0 || gpu >= 0) { snprintf(b, sizeof b, "CPU %.2f ms  GPU %.2f ms", cpu, gpu); lines[nl++] = b; }
+    if (format_cpu_gpu_line(cpu, gpu, b, sizeof b)) lines[nl++] = b;
     snprintf(b, sizeof b, tr("Render %dx%d  Out %dx%d"), rw, rh, (int)size.x, (int)size.y); lines[nl++] = b;
     lines[nl++] = aa;
     const int cap = snap_window_frame_cap();

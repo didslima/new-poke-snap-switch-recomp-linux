@@ -44,6 +44,7 @@ __attribute__((weak)) void snap_crashlog_fatal(const char*, const char*) {}
 #include <sys/wait.h>
 #include <system_error>
 #include <thread>
+#include <time.h>
 #include <unistd.h>
 
 #if defined(__x86_64__) || defined(__i386__)
@@ -234,6 +235,23 @@ bool thread_cycle_time(uint64_t* out_cycles) {
   if (out_cycles) *out_cycles = 0;
   // Linux does not expose an unprivileged per-thread hardware cycle counter equivalent to Win32 QueryThreadCycleTime.
   return false;
+}
+
+namespace detail {
+bool query_thread_cpu_time_ns(int (*gettime_fn)(clockid_t, struct timespec*), uint64_t* out_ns) {
+  if (!out_ns) return false;
+  *out_ns = 0;
+  if (!gettime_fn) return false;
+  struct timespec ts{};
+  if (gettime_fn(CLOCK_THREAD_CPUTIME_ID, &ts) != 0) return false;
+  if (ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000L) return false;
+  *out_ns = static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
+  return true;
+}
+}  // namespace detail
+
+bool thread_cpu_time_ns(uint64_t* out_ns) {
+  return detail::query_thread_cpu_time_ns(::clock_gettime, out_ns);
 }
 
 char path_sep() { return '/'; }

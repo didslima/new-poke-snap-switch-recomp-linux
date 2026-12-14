@@ -62,6 +62,29 @@ void test_ui_host_basics() {
   CHECK(snap::ui::host::current_process_id() > 0);
   snap_ui_first_picture();
   CHECK(!snap_ui_start_pending());
+
+  // Detailed overlay CPU/GPU line formatting must never render -1.00 ms for unavailable CPU or GPU timing.
+  char line[128] = {};
+  CHECK(snap::ui::format_cpu_gpu_line(1.25f, 3.60f, line, sizeof(line)));
+  CHECK(std::string(line) == "CPU 1.25 ms  GPU 3.60 ms");
+
+  CHECK(snap::ui::format_cpu_gpu_line(-1.0f, 3.85f, line, sizeof(line)));
+  CHECK(std::string(line) == "CPU n/a  GPU 3.85 ms");
+  CHECK(std::string(line).find("-1.00") == std::string::npos);
+
+  CHECK(snap::ui::format_cpu_gpu_line(2.40f, -1.0f, line, sizeof(line)));
+  CHECK(std::string(line) == "CPU 2.40 ms  GPU n/a");
+  CHECK(std::string(line).find("-1.00") == std::string::npos);
+
+  CHECK(snap::ui::format_cpu_gpu_line(std::nanf(""), 4.10f, line, sizeof(line)));
+  CHECK(std::string(line) == "CPU n/a  GPU 4.10 ms");
+
+  CHECK(snap::ui::format_cpu_gpu_line(0.0f, 0.0f, line, sizeof(line)));
+  CHECK(std::string(line) == "CPU 0.00 ms  GPU 0.00 ms");
+
+  CHECK(!snap::ui::format_cpu_gpu_line(-1.0f, -1.0f, line, sizeof(line)));
+  CHECK(line[0] == '\0');
+  CHECK(!snap::ui::format_cpu_gpu_line(1.0f, 1.0f, nullptr, 0));
 }
 
 void test_sdl3_hotkeys_and_vulkan_present() {

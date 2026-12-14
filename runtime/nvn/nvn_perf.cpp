@@ -25,6 +25,7 @@ std::atomic<bool> g_devTiming{false};   // nvn_dev.h: the dev overlay or `timing
 bool PerfGpuOn() { return snap_perf::on || g_overlayTiming.load(std::memory_order_relaxed) || g_devTiming.load(std::memory_order_relaxed); }
 namespace {
 std::atomic<double> g_ovGpuMs{-1.0}, g_ovCpuMs{-1.0};
+std::atomic<uint32_t> g_ovTimingGen{0};
 }  // namespace
 
 namespace {
@@ -162,16 +163,23 @@ void PerfFrameMark(QueueImpl* q, uint64_t presentNo) {
     span = hi > lo ? (double)(hi - lo) * period / 1e6 : 0;
   }
   if (g_overlayTiming.load(std::memory_order_relaxed)) {
-    // CPU: the presenting thread's cycle count per frame (the SNAP_PERF cpu_mcycles source), in ms via the TSC rate measured
-    // against QueryPerformanceCounter (QueryThreadCycleTime counts TSC ticks)
-    // presents can come from different guest worker threads: a delta counts only when the previous present was on this thread too
-    static uint64_t prevCyc = 0; static uint64_t prevTid = 0;
+    // CPU: presenting thread's CPU time per frame in ms.
+    // Linux reports thread CPU time directly in nanoseconds (CLOCK_THREAD_CPUTIME_ID); Windows reports TSC ticks via
+    // QueryThreadCycleTime, converted using the TSC rate measured against monotonic_ns().
+    // Presents can come from different guest worker threads: a delta counts only when the previous present was on this thread too.
+    static uint64_t prevCpuNs = 0; static uint64_t prevCyc = 0; static uint64_t prevTid = 0;
+    static uint32_t prevGen = 0;
+    const uint32_t gen = g_ovTimingGen.load(std::memory_order_relaxed);
     const uint64_t tid = nvn::os_host::current_thread_id();
-    if (tid != prevTid) { prevTid = tid; prevCyc = 0; }
+    if (gen != prevGen || tid != prevTid) { prevGen = gen; prevTid = tid; prevCpuNs = 0; prevCyc = 0; }
     static uint64_t tsc0 = 0, ns0 = 0;
     static double tscPerMs = 0;
-    uint64_t cyc = 0;
-    if (nvn::os_host::thread_cycle_time(&cyc)) {
+    uint64_t cpuNs = 0, cyc = 0;
+    if (nvn::os_host::thread_cpu_time_ns(&cpuNs)) {
+      if (prevCpuNs && cpuNs >= prevCpuNs) g_ovCpuMs.store((double)(cpuNs - prevCpuNs) * 1e-6);
+      prevCpuNs = cpuNs;
+      prevCyc = 0;
+    } else if (nvn::os_host::thread_cycle_time(&cyc)) {
       const uint64_t tsc = nvn::os_host::rdtsc();
       const uint64_t nowNs = nvn::os_host::monotonic_ns();
       if (!ns0) { tsc0 = tsc; ns0 = nowNs; }
@@ -179,6 +187,11 @@ void PerfFrameMark(QueueImpl* q, uint64_t presentNo) {
       if (ms > 200.0) { tscPerMs = (double)(tsc - tsc0) / ms; if (ms > 5000.0) { tsc0 = tsc; ns0 = nowNs; } }
       if (prevCyc && tscPerMs > 0 && cyc >= prevCyc) g_ovCpuMs.store((double)(cyc - prevCyc) / tscPerMs);
       prevCyc = cyc;
+      prevCpuNs = 0;
+    } else {
+      prevCpuNs = 0;
+      prevCyc = 0;
+      g_ovCpuMs.store(-1.0);
     }
     if (busy >= 0 && cbs > 0) g_ovGpuMs.store(busy);
   }
@@ -196,6 +209,7 @@ extern "C" void snap_perf_device_info(char* name, int name_len, char* driver, in
 }
 
 extern "C" void snap_perf_overlay_timing(int on) {
+  nvn::g_ovTimingGen.fetch_add(1, std::memory_order_relaxed);
   nvn::g_overlayTiming.store(on != 0);
   if (!on) { nvn::g_ovGpuMs.store(-1.0); nvn::g_ovCpuMs.store(-1.0); }
 }
