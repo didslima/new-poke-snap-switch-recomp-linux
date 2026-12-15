@@ -34,7 +34,7 @@ SHA-256:
 Verify the downloaded file and make it executable:
 
 ```bash
-sha256sum New-Pokemon-Snap-Linux-v1.5.0-linux.2-x86_64.AppImage
+echo '90654e445cf751add06878df6eddc0c04ee38085c290bee234f01142856864c1  New-Pokemon-Snap-Linux-v1.5.0-linux.2-x86_64.AppImage' | sha256sum -c -
 chmod +x New-Pokemon-Snap-Linux-v1.5.0-linux.2-x86_64.AppImage
 ```
 
