@@ -110,7 +110,7 @@ struct LauncherFonts {
     ImFont *section = nullptr;
     ImFont *body = nullptr;
     ImFont *small = nullptr;
-    // Slightly larger Welcome Screen typography (~12-15% above base sizes).
+    // Larger Welcome Screen typography (34/23/21/19 px) while keeping other screens at base sizes.
     ImFont *welcome_title = nullptr;
     ImFont *welcome_section = nullptr;
     ImFont *welcome_body = nullptr;

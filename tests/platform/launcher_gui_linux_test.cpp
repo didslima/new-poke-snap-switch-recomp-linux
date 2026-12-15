@@ -584,7 +584,7 @@ void test_headless_render_and_interactions(const fs::path &base, const std::stri
         CHECK(ui.click_at(incomplete, play_cx, play_cy) == snap_linux::LauncherActionKind::None);
     }
 
-    // 2. 5120x1440 ultrawide render
+    // 2. 5120x1440 ultrawide render (Ready + Welcome)
     {
         HeadlessImGui ui;
         CHECK(ui.init(5120, 1440));
@@ -592,6 +592,18 @@ void test_headless_render_and_interactions(const fs::path &base, const std::stri
         ui.render_frame(ready_model, true);
         if (!screenshot_dir.empty()) {
             CHECK(ui.save_bmp(fs::path(screenshot_dir) / "launcher-5120x1440-ultrawide.bmp"));
+        }
+
+        snap_linux::LauncherUiModel wm;
+        wm.screen = snap_linux::LauncherScreen::Welcome;
+        wm.version_badge = ready_model.version_badge;
+        wm.cache_root = ready_model.cache_root;
+        ui.render_frame(wm, false);
+        ui.render_frame(wm, true);
+        if (!screenshot_dir.empty()) {
+            ImGui::GetIO().AddMousePosEvent(-100.0f, -100.0f);
+            ui.render_frame(wm, true);
+            CHECK(ui.save_bmp(fs::path(screenshot_dir) / "launcher-5120x1440-welcome.bmp"));
         }
     }
 
@@ -612,11 +624,16 @@ void test_headless_render_and_interactions(const fs::path &base, const std::stri
             CHECK(ui.fonts.welcome_body != nullptr);
             CHECK(ui.fonts.welcome_small != nullptr);
             if (ui.fonts.title != ui.fonts.body) {
-                // When TrueType fonts are loaded, Welcome Screen fonts are ~12-15% larger while preserving hierarchy.
-                CHECK(ui.fonts.welcome_title->LegacySize > ui.fonts.title->LegacySize);
-                CHECK(ui.fonts.welcome_section->LegacySize > ui.fonts.section->LegacySize);
-                CHECK(ui.fonts.welcome_body->LegacySize > ui.fonts.body->LegacySize);
-                CHECK(ui.fonts.welcome_small->LegacySize > ui.fonts.small->LegacySize);
+                // Base fonts for all other screens remain unchanged (24 / 16 / 15 / 13 px).
+                CHECK(ui.fonts.title->LegacySize == 24.0f);
+                CHECK(ui.fonts.section->LegacySize == 16.0f);
+                CHECK(ui.fonts.body->LegacySize == 15.0f);
+                CHECK(ui.fonts.small->LegacySize == 13.0f);
+                // Welcome Screen fonts are clearly larger (34 / 23 / 21 / 19 px) while preserving hierarchy.
+                CHECK(ui.fonts.welcome_title->LegacySize == 34.0f);
+                CHECK(ui.fonts.welcome_section->LegacySize == 23.0f);
+                CHECK(ui.fonts.welcome_body->LegacySize == 21.0f);
+                CHECK(ui.fonts.welcome_small->LegacySize == 19.0f);
                 CHECK(ui.fonts.welcome_title->LegacySize > ui.fonts.welcome_section->LegacySize);
                 CHECK(ui.fonts.welcome_section->LegacySize > ui.fonts.welcome_body->LegacySize);
                 CHECK(ui.fonts.welcome_body->LegacySize > ui.fonts.welcome_small->LegacySize);

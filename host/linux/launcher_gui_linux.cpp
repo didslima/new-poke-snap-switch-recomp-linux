@@ -832,11 +832,11 @@ LauncherFonts load_launcher_fonts(float dpi_scale) {
         fonts.section = io.Fonts->AddFontFromFileTTF(bold_path.c_str(), std::round(16.0f * scale), &cfg_section, kGlyphRanges);
         fonts.title   = io.Fonts->AddFontFromFileTTF(bold_path.c_str(), std::round(24.0f * scale), &cfg_title, kGlyphRanges);
 
-        // Welcome Screen typography (~12.5-15% larger while preserving exact visual hierarchy).
-        fonts.welcome_body    = io.Fonts->AddFontFromFileTTF(regular_path.c_str(), std::round(17.0f * scale), &cfg_w_body, kGlyphRanges);
-        fonts.welcome_small   = io.Fonts->AddFontFromFileTTF(regular_path.c_str(), std::round(15.0f * scale), &cfg_w_small, kGlyphRanges);
-        fonts.welcome_section = io.Fonts->AddFontFromFileTTF(bold_path.c_str(), std::round(18.0f * scale), &cfg_w_section, kGlyphRanges);
-        fonts.welcome_title   = io.Fonts->AddFontFromFileTTF(bold_path.c_str(), std::round(27.0f * scale), &cfg_w_title, kGlyphRanges);
+        // Welcome Screen typography (clearly larger for desktop/ultrawide readability while keeping hierarchy).
+        fonts.welcome_body    = io.Fonts->AddFontFromFileTTF(regular_path.c_str(), std::round(21.0f * scale), &cfg_w_body, kGlyphRanges);
+        fonts.welcome_small   = io.Fonts->AddFontFromFileTTF(regular_path.c_str(), std::round(19.0f * scale), &cfg_w_small, kGlyphRanges);
+        fonts.welcome_section = io.Fonts->AddFontFromFileTTF(bold_path.c_str(), std::round(23.0f * scale), &cfg_w_section, kGlyphRanges);
+        fonts.welcome_title   = io.Fonts->AddFontFromFileTTF(bold_path.c_str(), std::round(34.0f * scale), &cfg_w_title, kGlyphRanges);
     }
 
     if (!fonts.body) {
@@ -1167,21 +1167,24 @@ LauncherActionKind draw_launcher_frame(LauncherUiModel &model, const LauncherFon
     if (model.screen == LauncherScreen::Welcome) {
         const bool compact = (body_h < 470.0f);
         ImGui::PushStyleColor(ImGuiCol_ChildBg, kColCardBg);
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, compact ? ImVec2(20.0f, 12.0f) : ImVec2(32.0f, 26.0f));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, compact ? ImVec2(20.0f, 10.0f) : ImVec2(28.0f, 14.0f));
         ImGui::BeginChild("##WelcomeCard", ImVec2(lay.shell_w, body_h), ImGuiChildFlags_Borders);
         {
             const float cw = ImGui::GetContentRegionAvail().x;
             const ImVec2 cp = ImGui::GetCursorScreenPos();
-            const float emblem_r = compact ? 24.0f : 42.0f;
+            const float emblem_r = compact ? 22.0f : 32.0f;
             draw_snap_aperture_emblem(ImGui::GetWindowDrawList(),
-                                      ImVec2(cp.x + cw * 0.5f, cp.y + emblem_r + (compact ? 4.0f : 10.0f)),
+                                      ImVec2(cp.x + cw * 0.5f, cp.y + emblem_r + (compact ? 2.0f : 4.0f)),
                                       emblem_r);
-            ImGui::Dummy(ImVec2(cw, compact ? 54.0f : 108.0f));
+            ImGui::Dummy(ImVec2(cw, compact ? 48.0f : 74.0f));
 
+            // Full Welcome typography on standard/ultrawide windows; compact mode keeps larger title/CTA
+            // while fitting all 3 feature cards and both CTAs cleanly above the fold at 800x600.
             ImFont *w_title   = fonts.welcome_title   ? fonts.welcome_title   : fonts.title;
-            ImFont *w_section = fonts.welcome_section ? fonts.welcome_section : fonts.section;
-            ImFont *w_body    = fonts.welcome_body    ? fonts.welcome_body    : fonts.body;
-            ImFont *w_small   = fonts.welcome_small   ? fonts.welcome_small   : fonts.small;
+            ImFont *w_cta     = fonts.welcome_section ? fonts.welcome_section : fonts.section;
+            ImFont *w_section = (!compact && fonts.welcome_section) ? fonts.welcome_section : fonts.section;
+            ImFont *w_body    = (!compact && fonts.welcome_body)    ? fonts.welcome_body    : fonts.body;
+            ImFont *w_small   = (!compact && fonts.welcome_small)   ? fonts.welcome_small   : fonts.body;
 
             auto center_text = [&](ImFont *f, const ImVec4 &col, const char *txt) {
                 if (f) ImGui::PushFont(f);
@@ -1204,12 +1207,12 @@ LauncherActionKind draw_launcher_frame(LauncherUiModel &model, const LauncherFon
             center_text(w_small, kColTextMuted,
                         "Your original game files are never modified, and saves stay completely separate from the cache.");
 
-            ImGui::Dummy(ImVec2(cw, compact ? 8.0f : 20.0f));
+            ImGui::Dummy(ImVec2(cw, compact ? 6.0f : 14.0f));
 
             // 3 concise feature highlight cards
             const float gap = 12.0f;
             const float card_w = (cw >= 640.0f) ? std::floor((cw - gap * 2.0f) / 3.0f) : cw;
-            const float feat_h = compact ? 110.0f : 120.0f;
+            const float feat_h = compact ? 112.0f : 154.0f;
             struct Feature { const char *tag; const char *title; const char *desc; };
             const Feature feats[3] = {
                 {"OPTION 1", "Extracted Folder", "Point to an extracted v2.0.1 folder (main, sdk, romfs). ~26 MiB cached; RomFS used in place."},
@@ -1221,7 +1224,7 @@ LauncherActionKind draw_launcher_frame(LauncherUiModel &model, const LauncherFon
                 ImGui::PushStyleColor(ImGuiCol_ChildBg, kColRowBg);
                 ImGui::PushStyleColor(ImGuiCol_Border, kColBorderRow);
                 ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 10.0f);
-                ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, compact ? ImVec2(12.0f, 8.0f) : ImVec2(14.0f, 12.0f));
+                ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, compact ? ImVec2(12.0f, 8.0f) : ImVec2(16.0f, 12.0f));
                 ImGui::PushID(i);
                 ImGui::BeginChild("##Feat", ImVec2(card_w, feat_h), ImGuiChildFlags_Borders,
                                   ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
@@ -1242,17 +1245,17 @@ LauncherActionKind draw_launcher_frame(LauncherUiModel &model, const LauncherFon
                 ImGui::PopStyleColor(2);
             }
 
-            ImGui::Dummy(ImVec2(cw, compact ? 10.0f : 20.0f));
-            const float cta_w = 236.0f;
+            ImGui::Dummy(ImVec2(cw, compact ? 8.0f : 16.0f));
+            const float cta_w = compact ? 250.0f : 280.0f;
             ImGui::SetCursorPosX(std::max(16.0f, (ImGui::GetWindowWidth() - cta_w) * 0.5f));
-            if (draw_primary_gold_button("Set Up Game", ImVec2(cta_w, compact ? 38.0f : 44.0f), true, w_section)) {
+            if (draw_primary_gold_button("Set Up Game", ImVec2(cta_w, compact ? 42.0f : 50.0f), true, w_cta)) {
                 action = LauncherActionKind::GoSourceSelect;
             }
             if (!compact) ImGui::Spacing();
-            const float adv_w = 304.0f;
+            const float adv_w = compact ? 304.0f : 396.0f;
             ImGui::SetCursorPosX(std::max(16.0f, (ImGui::GetWindowWidth() - adv_w) * 0.5f));
             if (w_small) ImGui::PushFont(w_small);
-            if (ImGui::Button("Advanced: Use Existing Prepared Files", ImVec2(adv_w, compact ? 28.0f : 32.0f))) {
+            if (ImGui::Button("Advanced: Use Existing Prepared Files", ImVec2(adv_w, compact ? 28.0f : 38.0f))) {
                 action = LauncherActionKind::GoAdvancedLegacy;
             }
             if (w_small) ImGui::PopFont();
