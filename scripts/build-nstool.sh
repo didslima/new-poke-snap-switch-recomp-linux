@@ -18,7 +18,12 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT_BIN="${1:-${ROOT_DIR}/build/nstool/nstool}"
 WORK_DIR="${SNAP_NSTOOL_WORK:-${ROOT_DIR}/build/nstool/work}"
 NSTOOL_REPO="${SNAP_NSTOOL_REPO:-https://github.com/jakcron/nstool.git}"
-MAX_GLIBC="${SNAP_NSTOOL_MAX_GLIBC:-2.34}"
+RELEASE_MAX_GLIBC="2.35"
+RELEASE_MAX_GLIBCXX="3.4.30"
+RELEASE_MAX_CXXABI="1.3.13"
+MAX_GLIBC="${SNAP_NSTOOL_MAX_GLIBC:-2.35}"
+MAX_GLIBCXX="${RELEASE_MAX_GLIBCXX}"
+MAX_CXXABI="${RELEASE_MAX_CXXABI}"
 VERIFY_ONLY="${SNAP_VERIFY_PIN_ONLY:-0}"
 
 # ---- pinned jakcron/nstool v1.9.2 immutable commit and submodule revisions ----
@@ -33,13 +38,40 @@ PIN_SUBMODULES=(
 
 die() { echo "build-nstool: error: $*" >&2; exit 1; }
 
+if [[ "${SNAP_DEV_BUILD:-0}" != "1" ]]; then
+  if [[ -n "${SNAP_ALLOW_NEW_GLIBC:-}" && "${SNAP_ALLOW_NEW_GLIBC}" != "0" ]]; then
+    echo "build-nstool: error: SNAP_ALLOW_NEW_GLIBC cannot be enabled in release mode; set SNAP_DEV_BUILD=1 for a test build" >&2
+    exit 2
+  fi
+  if [[ -n "${SNAP_NSTOOL_MAX_GLIBC:-}" ]]; then
+    command -v python3 >/dev/null 2>&1 || { echo "build-nstool: error: 'python3' is required to validate SNAP_NSTOOL_MAX_GLIBC" >&2; exit 2; }
+    if ! python3 - "${SNAP_NSTOOL_MAX_GLIBC}" "${RELEASE_MAX_GLIBC}" <<'PY'
+import re, sys
+ver_re = re.compile(r'^[0-9]+(?:\.[0-9]+)+$')
+if not ver_re.match(sys.argv[1]) or not ver_re.match(sys.argv[2]):
+    sys.exit(2)
+got = tuple(int(x) for x in sys.argv[1].split('.'))
+lim = tuple(int(x) for x in sys.argv[2].split('.'))
+sys.exit(0 if got <= lim else 1)
+PY
+    then
+      echo "build-nstool: error: SNAP_NSTOOL_MAX_GLIBC='${SNAP_NSTOOL_MAX_GLIBC}' cannot raise the release ceiling (${RELEASE_MAX_GLIBC}); set SNAP_DEV_BUILD=1 for a test build" >&2
+      exit 2
+    fi
+  fi
+elif [[ "${SNAP_ALLOW_NEW_GLIBC:-0}" == "1" ]]; then
+  MAX_GLIBC="999.999"
+  MAX_GLIBCXX="999.999"
+  MAX_CXXABI="999.999"
+fi
+
 [[ "$(uname -s)" == "Linux" && "$(uname -m)" == "x86_64" ]] || die "this builds linux-x86_64 nstool; run on Linux x86_64"
 command -v git >/dev/null 2>&1 || die "'git' is required"
 
 if [[ "${VERIFY_ONLY}" != "1" ]]; then
   command -v make >/dev/null 2>&1 || die "'make' is required"
-  command -v python3 >/dev/null 2>&1 || die "'python3' is required for GLIBC symbol version verification"
-  command -v objdump >/dev/null 2>&1 || die "'objdump' is required for GLIBC symbol version verification"
+  command -v python3 >/dev/null 2>&1 || die "'python3' is required for ELF ABI verification"
+  command -v readelf >/dev/null 2>&1 || die "'readelf' is required for ELF ABI verification"
   if ! command -v g++ >/dev/null 2>&1 && ! command -v clang++ >/dev/null 2>&1; then
     die "a C++ compiler (g++ or clang++) is required"
   fi
@@ -89,21 +121,13 @@ make -C "${WORK_DIR}/src" -j"$(nproc 2>/dev/null || echo 4)"
 BUILT="${WORK_DIR}/src/bin/nstool"
 [[ -x "${BUILT}" ]] || die "expected built executable at ${BUILT}"
 
-if command -v file >/dev/null 2>&1 && ! file -b "${BUILT}" | grep -q 'ELF 64-bit.*x86-64'; then
-  die "${BUILT} is not a Linux x86-64 ELF executable"
-fi
-
-# Enforce GLIBC compatibility ceiling (default <= 2.34 for Ubuntu 22.04 / SteamOS / Debian 12 portability).
-max_glibc="$(objdump -T "${BUILT}" 2>/dev/null | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' | sed 's/^GLIBC_//' | sort -Vu | tail -1 || true)"
-echo "Highest GLIBC symbol: ${max_glibc:-none} (limit: ${MAX_GLIBC})"
-if [[ -n "${max_glibc}" && "${SNAP_ALLOW_NEW_GLIBC:-0}" != "1" ]]; then
-  python3 - "${max_glibc}" "${MAX_GLIBC}" <<'PY' || die "built nstool requires GLIBC_${max_glibc}, exceeding release limit GLIBC_${MAX_GLIBC} (build inside an Ubuntu 22.04 container such as snap-recomp-u22)"
-import sys
-got = tuple(int(x) for x in sys.argv[1].split('.'))
-lim = tuple(int(x) for x in sys.argv[2].split('.'))
-sys.exit(0 if got <= lim else 1)
-PY
-fi
+# Fail-closed x86_64 ELF ABI check (GLIBC / GLIBCXX / CXXABI ceilings).
+python3 "${ROOT_DIR}/scripts/verify-appimage-abi.py" \
+  --elf "${BUILT}" \
+  --max-glibc "${MAX_GLIBC}" \
+  --max-glibcxx "${MAX_GLIBCXX}" \
+  --max-cxxabi "${MAX_CXXABI}" \
+  || die "built nstool failed ELF ABI verification (build inside an Ubuntu 22.04 container such as snap-recomp-u22)"
 
 # Smoke-test that the built executable runs cleanly (nstool -h prints its usage banner and exits 1).
 smoke_out="$("${BUILT}" -h 2>&1 || true)"

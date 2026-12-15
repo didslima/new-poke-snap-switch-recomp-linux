@@ -18,6 +18,53 @@ if [[ "${SNAP_DEV_BUILD:-0}" != "1" && ! "${VERSION}" =~ ${RELEASE_VERSION_RE} ]
   echo "error: version '${VERSION}' is not a release version (X.Y.Z-linux.N or X.Y.Z-linux.N-rc.M). Set SNAP_LINUX_PORT_VERSION, or SNAP_DEV_BUILD=1 for a test build." >&2
   exit 2
 fi
+
+# Release-mode override restrictions (F5): in release mode (SNAP_DEV_BUILD != 1),
+# development environment variables must never bypass the pinned nstool build or
+# relax the Linux ELF ABI compatibility ceilings.
+RELEASE_MAX_GLIBC="2.35"
+RELEASE_MAX_GLIBCXX="3.4.30"
+RELEASE_MAX_CXXABI="1.3.13"
+EFFECTIVE_MAX_GLIBC="${RELEASE_MAX_GLIBC}"
+EFFECTIVE_MAX_GLIBCXX="${RELEASE_MAX_GLIBCXX}"
+EFFECTIVE_MAX_CXXABI="${RELEASE_MAX_CXXABI}"
+
+if [[ "${SNAP_DEV_BUILD:-0}" != "1" ]]; then
+  if [[ -n "${SNAP_NSTOOL_BIN:-}" ]]; then
+    echo "error: SNAP_NSTOOL_BIN cannot be used in release mode (it would bypass the pinned nstool build). Unset SNAP_NSTOOL_BIN or set SNAP_DEV_BUILD=1 for a test build." >&2
+    exit 2
+  fi
+  if [[ -n "${SNAP_ALLOW_NEW_GLIBC:-}" && "${SNAP_ALLOW_NEW_GLIBC}" != "0" ]]; then
+    echo "error: SNAP_ALLOW_NEW_GLIBC cannot be enabled in release mode (it would bypass the ELF ABI ceiling). Unset SNAP_ALLOW_NEW_GLIBC or set SNAP_DEV_BUILD=1 for a test build." >&2
+    exit 2
+  fi
+  if [[ -n "${SNAP_NSTOOL_MAX_GLIBC:-}" ]]; then
+    command -v python3 >/dev/null 2>&1 || { echo "error: python3 is required to validate SNAP_NSTOOL_MAX_GLIBC" >&2; exit 2; }
+    if ! python3 - "${SNAP_NSTOOL_MAX_GLIBC}" "${RELEASE_MAX_GLIBC}" <<'PY'
+import re, sys
+ver_re = re.compile(r'^[0-9]+(?:\.[0-9]+)+$')
+if not ver_re.match(sys.argv[1]) or not ver_re.match(sys.argv[2]):
+    sys.exit(2)
+got = tuple(int(x) for x in sys.argv[1].split('.'))
+lim = tuple(int(x) for x in sys.argv[2].split('.'))
+sys.exit(0 if got <= lim else 1)
+PY
+    then
+      echo "error: SNAP_NSTOOL_MAX_GLIBC='${SNAP_NSTOOL_MAX_GLIBC}' cannot raise the release GLIBC ceiling (${RELEASE_MAX_GLIBC}). Set SNAP_DEV_BUILD=1 for a test build." >&2
+      exit 2
+    fi
+    EFFECTIVE_MAX_GLIBC="${SNAP_NSTOOL_MAX_GLIBC}"
+  fi
+else
+  if [[ -n "${SNAP_NSTOOL_MAX_GLIBC:-}" ]]; then
+    EFFECTIVE_MAX_GLIBC="${SNAP_NSTOOL_MAX_GLIBC}"
+  fi
+  if [[ "${SNAP_ALLOW_NEW_GLIBC:-0}" == "1" ]]; then
+    EFFECTIVE_MAX_GLIBC="999.999"
+    EFFECTIVE_MAX_GLIBCXX="999.999"
+    EFFECTIVE_MAX_CXXABI="999.999"
+  fi
+fi
 OUT_NAME="New-Pokemon-Snap-Linux-v${VERSION}-x86_64.AppImage"
 OUT_FILE="${OUT_DIR}/${OUT_NAME}"
 WORK_DIR="${ROOT_DIR}/build/appimage"
@@ -103,7 +150,7 @@ chmod 755 "${APP_DIR}/usr/bin/snap_boot_linux"
 # Bundle libSDL3.so.0 (all other runtime deps: libvulkan.so.1, glibc, libstdc++, NVIDIA/Mesa drivers come from the host).
 SDL3_PATH="${SNAP_SDL3_PATH:-}"
 if [[ -z "${SDL3_PATH}" ]]; then
-  for cand in /usr/local/lib/libSDL3.so.0 /usr/lib64/libSDL3.so.0 /lib64/libSDL3.so.0 /usr/lib/x86_64-linux-gnu/libSDL3.so.0; do
+  for cand in /usr/local/lib/libSDL3.so.0 /opt/sdl3/lib/libSDL3.so.0 /usr/lib64/libSDL3.so.0 /lib64/libSDL3.so.0 /usr/lib/x86_64-linux-gnu/libSDL3.so.0; do
     if [[ -e "${cand}" ]]; then
       SDL3_PATH="$(readlink -f "${cand}")"
       break
@@ -112,7 +159,8 @@ if [[ -z "${SDL3_PATH}" ]]; then
 fi
 if [[ -z "${SDL3_PATH}" ]] && command -v podman >/dev/null 2>&1 && podman container exists snap-recomp-u22 2>/dev/null; then
   SDL3_TMP="${WORK_DIR}/libSDL3.so.0"
-  if podman cp snap-recomp-u22:/usr/local/lib/libSDL3.so.0.4.20 "${SDL3_TMP}" 2>/dev/null; then
+  if podman cp snap-recomp-u22:/usr/local/lib/libSDL3.so.0.4.20 "${SDL3_TMP}" 2>/dev/null || \
+     podman cp snap-recomp-u22:/opt/sdl3/lib/libSDL3.so.0.4.20 "${SDL3_TMP}" 2>/dev/null; then
     SDL3_PATH="${SDL3_TMP}"
   fi
 fi
@@ -146,18 +194,21 @@ if [[ ! -f "${HARNESS_DIR}/ShaderHarness.exe" || ! -f "${HARNESS_DIR}/ShaderHarn
   echo "       Build it with scripts/build-shader-harness.sh or point SNAP_SHADER_HARNESS_DIR at one." >&2
   exit 1
 fi
-if command -v file >/dev/null 2>&1 && ! file -b "${HARNESS_DIR}/ShaderHarness.exe" | grep -q 'ELF 64-bit.*x86-64'; then
-  echo "error: ${HARNESS_DIR}/ShaderHarness.exe is not a Linux x86-64 executable (a Windows build cannot run here)." >&2
-  exit 1
-fi
 mkdir -p "${APP_DIR}/usr/bin/shader_harness"
 cp -a "${HARNESS_DIR}/." "${APP_DIR}/usr/bin/shader_harness/"
 chmod 755 "${APP_DIR}/usr/bin/shader_harness/ShaderHarness" "${APP_DIR}/usr/bin/shader_harness/ShaderHarness.exe"
 
-# Bundle Linux x86_64 nstool (MIT), enabling in-launcher NSP/XCI extraction.
-# Required: a release AppImage must never silently ship without nstool.
-NSTOOL_BIN="${SNAP_NSTOOL_BIN:-${ROOT_DIR}/build/nstool/nstool}"
-if [[ -z "${SNAP_NSTOOL_BIN:-}" && ! -x "${NSTOOL_BIN}" ]]; then
+# Bundle Linux x86_64 nstool (MIT + submodules), enabling in-launcher NSP/XCI extraction.
+# Required: a release AppImage must never silently ship without pinned nstool.
+NSTOOL_BIN="${ROOT_DIR}/build/nstool/nstool"
+if [[ "${SNAP_DEV_BUILD:-0}" == "1" && -n "${SNAP_NSTOOL_BIN:-}" ]]; then
+  NSTOOL_BIN="${SNAP_NSTOOL_BIN}"
+fi
+if [[ ! -x "${NSTOOL_BIN}" ]]; then
+  if [[ "${SNAP_DEV_BUILD:-0}" == "1" && -n "${SNAP_NSTOOL_BIN:-}" ]]; then
+    echo "error: missing executable SNAP_NSTOOL_BIN at ${NSTOOL_BIN}" >&2
+    exit 1
+  fi
   echo "nstool not built yet; running scripts/build-nstool.sh..."
   "${ROOT_DIR}/scripts/build-nstool.sh" "${NSTOOL_BIN}" || {
     echo "error: building nstool failed; an AppImage without it cannot extract NSP/XCI game dumps. See scripts/build-nstool.sh." >&2
@@ -165,30 +216,24 @@ if [[ -z "${SNAP_NSTOOL_BIN:-}" && ! -x "${NSTOOL_BIN}" ]]; then
   }
 fi
 if [[ ! -x "${NSTOOL_BIN}" ]]; then
-  echo "error: missing executable nstool at ${NSTOOL_BIN}. Build it with scripts/build-nstool.sh or set SNAP_NSTOOL_BIN." >&2
+  echo "error: missing executable nstool at ${NSTOOL_BIN}. Build it with scripts/build-nstool.sh." >&2
   exit 1
-fi
-if command -v file >/dev/null 2>&1 && ! file -b "${NSTOOL_BIN}" | grep -q 'ELF 64-bit.*x86-64'; then
-  echo "error: ${NSTOOL_BIN} is not a Linux x86-64 executable" >&2
-  exit 1
-fi
-if [[ "${SNAP_ALLOW_NEW_GLIBC:-0}" != "1" ]] && command -v objdump >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
-  nstool_glibc="$(objdump -T "${NSTOOL_BIN}" 2>/dev/null | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' | sed 's/^GLIBC_//' | sort -Vu | tail -1 || true)"
-  if [[ -n "${nstool_glibc}" ]]; then
-    if ! python3 - "${nstool_glibc}" "${SNAP_NSTOOL_MAX_GLIBC:-2.34}" <<'PY'
-import sys
-got = tuple(int(x) for x in sys.argv[1].split('.'))
-lim = tuple(int(x) for x in sys.argv[2].split('.'))
-sys.exit(0 if got <= lim else 1)
-PY
-    then
-      echo "error: ${NSTOOL_BIN} requires GLIBC_${nstool_glibc}, exceeding release limit GLIBC_${SNAP_NSTOOL_MAX_GLIBC:-2.34}" >&2
-      exit 1
-    fi
-  fi
 fi
 cp -a "${NSTOOL_BIN}" "${APP_DIR}/usr/bin/nstool"
 chmod 755 "${APP_DIR}/usr/bin/nstool"
+
+# Bundle third-party notices and full license texts (F6: MIT, BSD-2-Clause, Apache-2.0).
+DOC_DIR="${APP_DIR}/usr/share/doc/snap-recomp"
+mkdir -p "${DOC_DIR}/licenses"
+[[ -s "${ROOT_DIR}/THIRD_PARTY_NOTICES.md" ]] || { echo "error: missing ${ROOT_DIR}/THIRD_PARTY_NOTICES.md" >&2; exit 1; }
+[[ -s "${ROOT_DIR}/licenses/Apache-2.0.txt" ]] || { echo "error: missing ${ROOT_DIR}/licenses/Apache-2.0.txt" >&2; exit 1; }
+cp -a "${ROOT_DIR}/THIRD_PARTY_NOTICES.md" "${DOC_DIR}/THIRD_PARTY_NOTICES.md"
+cp -a "${ROOT_DIR}/licenses/Apache-2.0.txt" "${DOC_DIR}/licenses/Apache-2.0.txt"
+chmod 644 "${DOC_DIR}/THIRD_PARTY_NOTICES.md" "${DOC_DIR}/licenses/Apache-2.0.txt"
+if [[ -f "${ROOT_DIR}/LICENSE" ]]; then
+  cp -a "${ROOT_DIR}/LICENSE" "${DOC_DIR}/LICENSE"
+  chmod 644 "${DOC_DIR}/LICENSE"
+fi
 
 # Generate a clean 256x256 icon without proprietary game assets.
 ICON_PNG="${APP_DIR}/new-pokemon-snap-recomp.png"
@@ -197,6 +242,14 @@ if ! SNAP_ICON_SRC=none python3 "${ROOT_DIR}/host/make_icon.py" >/dev/null 2>&1 
     magick -size 256x256 xc:'#1b263b' -fill '#e0a458' -draw 'circle 128,128 128,44' "${ICON_PNG}"
   elif command -v convert >/dev/null 2>&1; then
     convert -size 256x256 xc:'#1b263b' -fill '#e0a458' -draw 'circle 128,128 128,44' "${ICON_PNG}"
+  elif command -v python3 >/dev/null 2>&1 && [[ -f "${ROOT_DIR}/host/make_icon.py" ]]; then
+    python3 - "${ROOT_DIR}/host" "${ICON_PNG}" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import make_icon
+with open(sys.argv[2], 'wb') as f:
+    f.write(make_icon.draw_fallback(256))
+PY
   else
     echo "error: could not generate AppImage icon" >&2
     exit 1
@@ -229,6 +282,15 @@ cp "${ROOT_DIR}/scripts/AppRun" "${APP_DIR}/AppRun"
 # RecompLauncher reads recomplauncher.json from the AppDir root of the AppImage (docs/recomplauncher.md).
 cp "${ROOT_DIR}/recomplauncher.json" "${APP_DIR}/recomplauncher.json"
 chmod 755 "${APP_DIR}/AppRun"
+
+# Fail-closed AppImage-wide ELF ABI and component validation (F5 + F6).
+command -v python3 >/dev/null 2>&1 || { echo "error: python3 is required for AppDir ABI verification" >&2; exit 1; }
+[[ -f "${ROOT_DIR}/scripts/verify-appimage-abi.py" ]] || { echo "error: missing ${ROOT_DIR}/scripts/verify-appimage-abi.py" >&2; exit 1; }
+python3 "${ROOT_DIR}/scripts/verify-appimage-abi.py" \
+  --appdir "${APP_DIR}" \
+  --max-glibc "${EFFECTIVE_MAX_GLIBC}" \
+  --max-glibcxx "${EFFECTIVE_MAX_GLIBCXX}" \
+  --max-cxxabi "${EFFECTIVE_MAX_CXXABI}"
 
 rm -f "${OUT_FILE}" "${OUT_FILE}.sha256"
 mkdir -p "${WORK_DIR}/tmp"
