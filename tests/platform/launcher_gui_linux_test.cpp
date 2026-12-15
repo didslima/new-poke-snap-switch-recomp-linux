@@ -607,12 +607,32 @@ void test_headless_render_and_interactions(const fs::path &base, const std::stri
 
         // M8: Welcome screen "Set Up Game" button must be clickable above the fold at 800x600 (no scroll needed)
         {
+            CHECK(ui.fonts.welcome_title != nullptr);
+            CHECK(ui.fonts.welcome_section != nullptr);
+            CHECK(ui.fonts.welcome_body != nullptr);
+            CHECK(ui.fonts.welcome_small != nullptr);
+            if (ui.fonts.title != ui.fonts.body) {
+                // When TrueType fonts are loaded, Welcome Screen fonts are ~12-15% larger while preserving hierarchy.
+                CHECK(ui.fonts.welcome_title->LegacySize > ui.fonts.title->LegacySize);
+                CHECK(ui.fonts.welcome_section->LegacySize > ui.fonts.section->LegacySize);
+                CHECK(ui.fonts.welcome_body->LegacySize > ui.fonts.body->LegacySize);
+                CHECK(ui.fonts.welcome_small->LegacySize > ui.fonts.small->LegacySize);
+                CHECK(ui.fonts.welcome_title->LegacySize > ui.fonts.welcome_section->LegacySize);
+                CHECK(ui.fonts.welcome_section->LegacySize > ui.fonts.welcome_body->LegacySize);
+                CHECK(ui.fonts.welcome_body->LegacySize > ui.fonts.welcome_small->LegacySize);
+            }
+
             snap_linux::LauncherUiModel wm;
             wm.screen = snap_linux::LauncherScreen::Welcome;
             wm.version_badge = ready_model.version_badge;
             wm.cache_root = ready_model.cache_root;
             ui.render_frame(wm, false);
             ui.render_frame(wm, true);
+            if (!screenshot_dir.empty()) {
+                ImGui::GetIO().AddMousePosEvent(-100.0f, -100.0f);
+                ui.render_frame(wm, true);
+                CHECK(ui.save_bmp(fs::path(screenshot_dir) / "launcher-800x600-welcome.bmp"));
+            }
             // Scan vertically along horizontal center (x=400) inside the Welcome body to confirm button is hit-testable
             bool hit_setup_cta = false;
             for (float y = 360.0f; y <= 490.0f; y += 8.0f) {

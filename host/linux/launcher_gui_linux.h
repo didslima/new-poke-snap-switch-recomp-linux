@@ -110,6 +110,11 @@ struct LauncherFonts {
     ImFont *section = nullptr;
     ImFont *body = nullptr;
     ImFont *small = nullptr;
+    // Slightly larger Welcome Screen typography (~12-15% above base sizes).
+    ImFont *welcome_title = nullptr;
+    ImFont *welcome_section = nullptr;
+    ImFont *welcome_body = nullptr;
+    ImFont *welcome_small = nullptr;
 };
 
 struct LauncherUiModel {
