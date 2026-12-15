@@ -3,7 +3,8 @@
 // docs/updates.md describes the trust model; the order here is what makes it hold:
 //   1. release list (an untrusted hint)   2. SHA256SUMS and SHA256SUMS.sig from URLs this code builds (never a URL taken from the metadata)
 //   3. signature under an embedded key, then the signed header against the tag and prerelease flag
-//   4. the AppImage, whose size and SHA-256 must be the signed ones   5. install_update (atomic, keeps .previous).
+//   4. the AppImage downloaded into a private 0700 staging dir (capped at kMaxAppImageBytes, never trusting the API size), whose SHA-256 on the open fd
+//      must match the signed hash   5. install_update_from_stage (atomic renameat, preserves .previous until commit).
 // Nothing from a release is run, and nothing is installed before step 4 passed. Nothing here starts by itself: the caller runs it on the user's request.
 #pragma once
 
@@ -18,6 +19,9 @@
 
 namespace snap_update {
 
+// Strict hard maximum AppImage download size (1 GiB), independent of untrusted GitHub API metadata.
+inline constexpr uint64_t kMaxAppImageBytes = 1ull << 30;
+
 struct Config {
     std::string repo = "didslima/new-poke-snap-switch-recomp-linux";
     std::string api_base = "https://api.github.com";
@@ -26,7 +30,7 @@ struct Config {
     std::string current_version;   // SNAP_LINUX_PORT_VERSION, e.g. 1.5.0-linux.1
     Channel channel = Channel::Stable;
     std::string appimage_path;     // $APPIMAGE: the file apply() replaces
-    std::string work_dir;          // where the release list, SHA256SUMS and its signature go (created if missing)
+    std::string work_dir;          // where the release list, SHA256SUMS and its signature go (created if missing, must be private 0700 non-symlink)
     Fetcher *fetcher = nullptr;
     InstallFaults faults;          // tests only
 };
@@ -38,7 +42,7 @@ enum class Code {
     BadSignature, BadSums, TagMismatch, PrereleaseMismatch,
     DownloadFailed, SizeMismatch, ChecksumMismatch,
     NotInstallable,      // no usable AppImage path, or it is not writable
-    Unconfirmed, InstallFailed, NoPrevious,
+    Unconfirmed, Busy, InstallFailed, NoPrevious,
 };
 
 struct Outcome {

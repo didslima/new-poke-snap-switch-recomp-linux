@@ -51,7 +51,72 @@ A release candidate comes before its stable release, so a stable install is neve
 
 ### Replacing the file
 
-`X.AppImage` is replaced by one atomic `rename`, after the installed file was hard-linked (or copied) to `X.AppImage.previous`. `X.AppImage` is therefore always a complete, working file: a failure at any step leaves it as it was and removes the partial files. `X.AppImage.pending` records that the new version has not run yet; while it exists and the running version is not the new one, another update is refused so the previous version cannot be buried. Running the new version and updating again, or `update-rollback`, clears it. `update-rollback` is one `rename` back.
+`X.AppImage` is replaced by one atomic `rename`, so it is always a complete, working file. Around that rename, a small transaction keeps the version being replaced reachable under a plain name at every moment. All steps use file descriptors of the (locked) AppImage folder, `O_NOFOLLOW` and `renameat`, never a path that is looked up again.
+
+Files beside the AppImage:
+
+| File | Meaning |
+| --- | --- |
+| `X.AppImage.previous` | the version before the last update; kept until the next update commits |
+| `X.AppImage.pending` | the new version has not run yet (content: its tag). While it names a version other than the running one, another update is refused so the previous version cannot be buried |
+| `X.AppImage.txn` | journal of an update or rollback in progress (`SNAPTXN 2`, `op=update` or `op=rollback`, with tag/flags and inode numbers; existing `SNAPTXN 1` update journals are still accepted). Removed last |
+| `X.AppImage.saved` | the version being replaced, until it becomes `.previous` |
+| `.X.AppImage.stage.XXXXXX` | private (0700) staging folder for the download; removed on every normal exit |
+
+The update, in order (a failure before step 5 undoes everything and keeps the old `.previous`):
+
+1. Hard-link (or copy and `fsync`) the installed file into the staging folder; stage the `.pending` text.
+2. Write the journal into staging, `fsync` it, `rename` it to `X.AppImage.txn`, `fsync` the folder. (**S1, prepared**)
+3. `rename` the saved copy to `X.AppImage.saved`, `fsync` the folder.
+4. `rename` the verified new file over `X.AppImage`, `fsync` the folder. (**S2, swapped**)
+5. `rename` `.pending` into place, then `X.AppImage.saved` → `X.AppImage.previous` (this is the only place the older `.previous` is replaced), `fsync` after each.
+6. Remove `X.AppImage.txn`. (**S3, committed**)
+
+Several renames are **not** one atomic operation, so the state is recognised afterwards from the journal and from which file `X.AppImage` is (by inode):
+
+| Found at the next update, rollback or start of recovery | Meaning | Recovery |
+| --- | --- | --- |
+| no journal, no `.saved` | nothing in progress | nothing |
+| journal (`op=update`), `X.AppImage` is the old file | S1: crash before the swap, or during abort | roll **back**: delete the half-made `.saved`, remove `.pending` only if it matches the aborted journal's tag (preserving any pre-existing legitimate marker), and delete the journal |
+| journal (`op=update`), `X.AppImage` is the new file, `.saved` has the recorded `saved` inode | S2: crash after the swap | roll **forward**: write `.pending` if needed, `.saved` → `.previous`, delete the journal. `update-rollback` then returns the version you actually ran |
+| journal (`op=update`), `X.AppImage` is the new file, `.saved` already gone, `.previous` has the recorded `saved` inode | crash after promoting | ensure `.pending` if needed, delete the journal |
+| journal (`op=rollback`), `X.AppImage` is the current file | R1/R2: rollback interrupted before target replacement | roll **back**: verify `.previous` matches the journal, delete `.saved` and the journal |
+| journal (`op=rollback`), `X.AppImage` is the previous file | R3–R7: rollback interrupted after target replacement | roll **forward**: remove `.pending` (if recorded), delete `.saved` and the journal |
+| journal damaged, unknown version/op, a symlink, owned by someone else, `X.AppImage` is neither version it names, `.saved`/`.previous` inode does not match the journal (or both are missing), malformed/unsafe `.pending`, or `.saved` without a journal | unknown | **nothing is changed**; the update or rollback stops and says so (see "Manual recovery") |
+
+Recovery runs automatically at the start of `update-apply` and `update-rollback`, while the folder lock is held, before anything else. Running it again changes nothing. Every step is conditional, so a recovery that is itself killed resumes from the state it left (each of its steps is the same state a crashed update can leave).
+
+`flock` locks the AppImage folder, so `update-apply`, `update-rollback` and recovery never run at the same time. The work folder (`$XDG_CACHE_HOME/SnapRecomp/update`) has its own lock; when both are the same folder one lock covers both. The locks are released by the kernel if the process is killed.
+
+### Stale temporary folders
+
+A killed run can leave `.run.XXXXXX` in the work folder or `.X.AppImage.stage.XXXXXX` beside the AppImage. Stale `.run.XXXXXX` folders are removed at the next `update-check` or `update-apply` while the work folder's lock is held. Stale `.X.AppImage.stage.XXXXXX` folders are removed at the next `update-apply` or `update-rollback` (not `update-check`), while the AppImage folder's lock is held and only after recovery succeeds. A folder is removed only if its name is exactly the generated pattern, it is a real directory (never a symlink), it belongs to you with mode 0700, and it contains only the file names the updater creates. A staged `previous` is deleted only when it is a hard link or byte-identical copy of the installed file; any other one is kept, together with its folder.
+
+### Where it will update
+
+The updater changes files only in a folder it can trust:
+
+- The folder must belong to you (or root) and must not be writable by group or others. Exception: a *sticky* folder (like `/tmp`), where others cannot rename or delete your files. A group-writable folder is accepted only when the group is your own private group (gid = uid, no other members), the default on Fedora and Ubuntu.
+- `X.AppImage`, `.previous` and `.pending` must be regular files you own and not writable by others, never symlinks.
+- Normal locations such as `~/Applications`, `~/AppImages` and `~/.local/bin` pass. If a location fails, the message says why; usually `chmod go-w <folder>` or moving the AppImage to a folder you own is the fix. Nothing is changed in that case.
+
+### Limits of crash safety
+
+- Tests kill the real process with `SIGKILL` at every point of the transaction and run recovery in another process. That proves recovery logic and ordering. It does **not** prove power-loss safety: no write is lost or reordered in those tests.
+- Power loss: the updater calls `fsync` on the files and on the folder after each rename, so on a local journaling filesystem (ext4, xfs, btrfs) the steps become durable in order and the state after power loss is one of the states above. If any required `fsync` fails, the updater stops with an error without advancing the transaction or reporting success, preserving the journal and recoverable files so the next recovery inspects the actual filesystem state. That relies on the filesystem honouring `fsync`/directory `fsync`; disks or filesystems that acknowledge writes they have not stored can break it. A power failure between steps can still leave the update half-done (`.txn`/`.saved` present) until the next run recovers it; the installed AppImage is never partial.
+- A copy of the previous version is a hard link when the filesystem allows it, otherwise a synced copy (more disk space, slower).
+- `flock` on a folder works on local filesystems. On filesystems without it (some FUSE or network mounts) the updater stops with an error instead of running unlocked; behaviour on NFS depends on the server. Network and FUSE mounts were not tested.
+- `X.AppImage.txn`, `.saved` and the staging folders are visible files; do not edit them.
+
+### Manual recovery
+
+If an update or rollback stops with "an earlier update was interrupted and could not be sorted out automatically", nothing was changed and nothing was deleted. Look at the folder (`ls -la`):
+
+- `X.AppImage` is always a complete AppImage; it can be started as it is.
+- `X.AppImage.saved` (when present) is the version that was installed before the interrupted update.
+- To go back to it: `mv X.AppImage.saved X.AppImage`, then `rm X.AppImage.txn X.AppImage.pending`.
+- To keep the current file: `mv X.AppImage.saved X.AppImage.previous` (only if you do not need the old `.previous`), then `rm X.AppImage.txn`.
+- Leftover `.X.AppImage.stage.*` folders that hold a `previous` file are kept on purpose; you can move that file out and delete the folder.
 
 ## Under RecompLauncher
 
