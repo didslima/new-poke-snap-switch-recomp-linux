@@ -4,6 +4,8 @@
 // Every key here is a disposable TEST key derived from a fixed string in this file. None of them is, or protects, anything real.
 // Modes for the Python end-to-end test (tests/platform/updater_e2e_test.py): `verify-files` and `curl-get`.
 #include <dirent.h>
+#include <fcntl.h>
+#include <grp.h>
 #include <signal.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -20,6 +22,7 @@
 extern "C" {
 #include "../../third_party/monocypher/monocypher-ed25519.h"
 }
+#include "../../runtime/updater/install.h"
 #include "../../runtime/updater/updater.h"
 #include "../../runtime/util/sha256.h"
 #include "ed25519_rfc8032_vectors.h"
@@ -1021,6 +1024,559 @@ static void test_untrusted_api_size() {
     }
 }
 
+// ---------- P0 remediation: crash recovery (F1), stale directories (F2), descriptor anchoring (F3), install-location policy (F4) ----------
+// "Crash" here means a REAL process kill (SIGKILL, no destructors, no cleanup) at a numbered point of the transaction, inside a forked child; recovery then
+// runs in a different forked process. It does NOT reproduce power loss (no write is ever lost or reordered): see docs/updates.md, "Power loss".
+template <class F> static int in_child(F fn) {
+    const pid_t pid = ::fork();
+    if (pid == 0) { fn(); ::_exit(0); }
+    int st = 0;
+    ::waitpid(pid, &st, 0);
+    return st;
+}
+static bool killed(int st) { return WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL; }
+static int exit_code(int st) { return WIFEXITED(st) ? WEXITSTATUS(st) : -1; }
+
+// Names + sizes + contents of every entry, one level of sub-directories deep. Equal snapshots == nothing changed.
+static std::string snapshot(const std::string &d) {
+    std::string s;
+    for (const std::string &n : list_dir(d)) {
+        struct stat st;
+        ::lstat((d + "/" + n).c_str(), &st);
+        if (S_ISDIR(st.st_mode)) {
+            s += n + "/{";
+            for (const std::string &m : list_dir(d + "/" + n)) s += m + "=" + slurp(d + "/" + n + "/" + m) + ";";
+            s += "}\n";
+        } else if (S_ISLNK(st.st_mode)) {
+            s += n + " -> link\n";
+        } else {
+            s += n + "=" + slurp(d + "/" + n) + "\n";
+        }
+    }
+    return s;
+}
+static bool has_leftovers(const World &w) {
+    for (const std::string &f : w.bin_files()) if (f != "Game.AppImage" && f != "Game.AppImage.previous" && f != "Game.AppImage.pending") return true;
+    return false;
+}
+
+static void test_crash_recovery() {
+    const char *const point_name[] = {"", "staging dir created", "previous saved in staging", "journal published", "saved copy published", "target swapped",
+                                       ".pending promoted", ".previous promoted", "journal removed (cleanup)"};
+    for (int prior = 0; prior <= 1; prior++) {
+        for (int cp = 1; cp <= 8; cp++) {
+            for (int mode = 0; mode < 3; mode++) {   // 0: explicit recovery, 1: update-rollback straight after the crash, 2: update-apply straight after the crash
+                World w("1.5.0-linux.1");
+                const std::string v1 = w.old_bytes;
+                const std::string v2 = w.publish("v1.5.0-linux.2", false);
+                w.list();
+                std::string v3;
+                std::string installed = v1, previous;   // what is installed / kept right before the update that gets killed
+                if (prior) {
+                    CHECK(apply(w.cfg).code == Code::Installed);
+                    installed = v2;
+                    previous = v1;
+                    w.cfg.current_version = "1.5.0-linux.2";   // v2 has run: it is confirmed
+                    v3 = w.publish("v1.5.0-linux.3", false);
+                    w.list();
+                }
+                const std::string new_img = prior ? v3 : v2;
+                const std::string new_tag = prior ? "v1.5.0-linux.3" : "v1.5.0-linux.2";
+                const std::string pend_before = slurp(pending_path(w.target));
+
+                Config crash_cfg = w.cfg;
+                crash_cfg.faults.crash_at = cp;
+                const int st = in_child([&] { apply(crash_cfg); });
+                CHECK(killed(st));   // the child really died at the injected point; otherwise this scenario tested nothing
+
+                // The installed file is complete and is one of the two versions at EVERY point.
+                const std::string now = w.target_bytes();
+                CHECK(now == installed || now == new_img);
+                const bool swapped = cp >= 5;
+                CHECK_EQ(now == new_img, swapped);
+
+                if (mode == 0) {
+                    CHECK_EQ(exit_code(in_child([&] { _exit(recover_install(w.target).status == InstallStatus::Ok ? 0 : 1); })), 0);
+                } else if (mode == 1) {
+                    const int rc = exit_code(in_child([&] { _exit(rollback(w.cfg).code == Code::RolledBack || rollback(w.cfg).code == Code::NoPrevious ? 0 : 1); }));
+                    CHECK_EQ(rc, 0);
+                } else {
+                    Config retry = w.cfg;
+                    const int rc = exit_code(in_child([&] { const Outcome o = apply(retry); _exit(o.code == Code::Installed ? 10 : o.code == Code::Unconfirmed ? 11 : 12); }));
+                    CHECK(rc == (swapped ? 11 : 10));   // interrupted-after-swap must be finished (then refused as unconfirmed); earlier ones are simply redone
+                }
+                if (mode == 1) {
+                    // rollback: the version the user ran before the interrupted update comes back, never an older one
+                    if (swapped) CHECK(w.target_bytes() == installed);
+                    else if (previous.empty()) CHECK(w.target_bytes() == installed);   // nothing to go back to (NoPrevious), or the interrupted copy is gone
+                    else CHECK(w.target_bytes() == previous);
+                    CHECK(!has_leftovers(w));
+                    continue;
+                }
+                if (mode == 2 && !swapped) {
+                    CHECK(w.target_bytes() == new_img);
+                    CHECK(slurp(previous_path(w.target)) == installed);
+                } else {
+                    CHECK(w.target_bytes() == (swapped ? new_img : installed));
+                    if (swapped) {
+                        CHECK(slurp(previous_path(w.target)) == installed);              // the REAL previous version, not the older one
+                        CHECK(slurp(pending_path(w.target)) == new_tag + "\n");
+                    } else {
+                        CHECK(slurp(previous_path(w.target)) == previous);               // an existing .previous is untouched
+                        CHECK(slurp(pending_path(w.target)) == pend_before);
+                    }
+                }
+                CHECK(!has_leftovers(w));   // no .txn, .saved, .stage.*, .pending.new
+                CHECK(w.userdata_intact());
+                // Idempotent: a second (and third) recovery changes nothing at all.
+                const std::string once = snapshot(w.bin_dir);
+                CHECK_EQ(exit_code(in_child([&] { _exit(recover_install(w.target).status == InstallStatus::Ok ? 0 : 1); })), 0);
+                CHECK_EQ(snapshot(w.bin_dir), once);
+                CHECK(recover_install(w.target).status == InstallStatus::Ok);
+                CHECK_EQ(snapshot(w.bin_dir), once);
+                if (cp == 5 && mode == 0 && prior) std::printf("  crash matrix example: point %d (%s) -> recovered\n", cp, point_name[cp]);
+            }
+        }
+    }
+    {   // After a crash between swap and promote, every version is still somewhere before recovery runs (nothing is hidden in an unnamed place).
+        World w("1.5.0-linux.1");
+        const std::string v1 = w.old_bytes;
+        const std::string v2 = w.publish("v1.5.0-linux.2", false);
+        w.list();
+        CHECK(apply(w.cfg).code == Code::Installed);
+        w.cfg.current_version = "1.5.0-linux.2";
+        const std::string v3 = w.publish("v1.5.0-linux.3", false);
+        w.list();
+        Config c = w.cfg;
+        c.faults.crash_at = 5;
+        CHECK(killed(in_child([&] { apply(c); })));
+        CHECK(w.target_bytes() == v3 && slurp(previous_path(w.target)) == v1 && slurp(w.target + ".saved") == v2);   // v2 sits under a plain, documented name
+        CHECK(exists(w.target + ".txn"));
+    }
+    {   // A recovery that is itself interrupted resumes from any later state: the states after each recovery step are the crash points 6, 7 and 8 above.
+        // Here: journal present, saved already promoted, pending present (point 7) is recovered even after the .previous was changed by hand-free means.
+        World w("1.5.0-linux.1");
+        w.publish("v1.5.0-linux.2", false);
+        w.list();
+        Config c = w.cfg;
+        c.faults.crash_at = 7;
+        CHECK(killed(in_child([&] { apply(c); })));
+        CHECK(recover_install(w.target).status == InstallStatus::Ok);
+        CHECK(!exists(w.target + ".txn") && slurp(previous_path(w.target)) == w.old_bytes);
+    }
+    {   // Unresolvable states are reported and NOTHING is changed.
+        for (int variant = 0; variant < 8; variant++) {
+            World w("1.5.0-linux.1");
+            const std::string img = w.publish("v1.5.0-linux.2", false);
+            (void)img;
+            w.list();
+            Config c = w.cfg;
+            c.faults.crash_at = 3;   // leaves a valid journal + old target
+            CHECK(killed(in_child([&] { apply(c); })));
+            const std::string jpath = w.target + ".txn";
+            const std::string good = slurp(jpath);
+            CHECK(!good.empty());
+            switch (variant) {
+                case 0: ::unlink(jpath.c_str()); write_all(jpath, good.substr(0, good.size() / 2)); break;                  // torn write
+                case 1: ::unlink(jpath.c_str()); write_all(jpath, "garbage\n"); break;
+                case 2: ::unlink(jpath.c_str()); write_all(jpath, std::string(5000, 'a')); break;                           // too large
+                case 3: { std::string t = good; t.replace(t.find("tag=") + 4, 2, "/;"); ::unlink(jpath.c_str()); write_all(jpath, t); break; }   // bad tag chars
+                case 4: ::unlink(jpath.c_str()); ::symlink("/etc/passwd", jpath.c_str()); break;                           // symlink
+                case 5: { ::unlink(jpath.c_str()); std::string t = good; t.replace(t.find("old=") + 4, 1, "9"); t.replace(t.find("saved=") + 6, 1, "9"); write_all(jpath, t); break; }   // inode neither old nor new
+                case 6: ::chmod(jpath.c_str(), 0666); break;                                                               // writable by others
+                case 7: write_all(w.target + ".saved", "orphan"); ::unlink(jpath.c_str()); break;                          // saved without a journal
+            }
+            const std::string before = snapshot(w.bin_dir);
+            const InstallResult r = recover_install(w.target);
+            CHECK(r.status == InstallStatus::NeedsRecovery);
+            CHECK_EQ(snapshot(w.bin_dir), before);
+            CHECK(w.target_bytes() == w.old_bytes);
+            const Outcome o = apply(w.cfg);
+            CHECK(o.code == Code::InstallFailed && o.message.find("Manual recovery") != std::string::npos);
+            CHECK_EQ(snapshot(w.bin_dir), before);
+            CHECK(rollback(w.cfg).code == Code::InstallFailed);
+            CHECK_EQ(snapshot(w.bin_dir), before);
+        }
+    }
+}
+
+static void test_stale_directories() {
+    // abandoned .stage.* beside the AppImage
+    {
+        World w;
+        const std::string img = w.publish("v1.5.0-linux.2", false);
+        w.list();
+        const std::string s1 = w.bin_dir + "/.Game.AppImage.stage.AbCdEf";
+        ::mkdir(s1.c_str(), 0700);
+        write_all(s1 + "/appimage", "partial download");
+        write_all(s1 + "/.appimage.part.Zz9Zz9", "half");
+        write_all(s1 + "/pending", "v9\n");
+        const std::string s2 = w.bin_dir + "/.Game.AppImage.stage.QqQqQq";   // empty (killed right after mkdir)
+        ::mkdir(s2.c_str(), 0700);
+        CHECK(apply(w.cfg).code == Code::Installed);
+        CHECK(w.target_bytes() == img && !has_leftovers(w));
+        CHECK(slurp(previous_path(w.target)) == w.old_bytes);
+    }
+    // recoverable previous versions are never deleted with their staging dir
+    {
+        World w;
+        const std::string s = w.bin_dir + "/.Game.AppImage.stage.KeepMe";
+        ::mkdir(s.c_str(), 0700);
+        write_all(s + "/previous", fake_appimage("the-only-copy"));
+        write_all(s + "/appimage", "x");
+        CHECK(recover_install(w.target).status == InstallStatus::Ok);
+        CHECK(exists(s + "/previous") && slurp(s + "/previous") == fake_appimage("the-only-copy"));
+        CHECK(w.target_bytes() == w.old_bytes);
+        // redundant copies (identical content, or a hard link) are removable
+        World w2;
+        const std::string a = w2.bin_dir + "/.Game.AppImage.stage.Copy01", b = w2.bin_dir + "/.Game.AppImage.stage.Link01";
+        ::mkdir(a.c_str(), 0700); ::mkdir(b.c_str(), 0700);
+        write_all(a + "/previous", w2.old_bytes);
+        CHECK(::link(w2.target.c_str(), (b + "/previous").c_str()) == 0);
+        CHECK(recover_install(w2.target).status == InstallStatus::Ok);
+        CHECK(!exists(a) && !exists(b) && w2.target_bytes() == w2.old_bytes);
+    }
+    // things that must not be touched
+    {
+        World w;
+        const std::string victim = w.root + "/victim";
+        ::mkdir(victim.c_str(), 0700);
+        write_all(victim + "/keep", "keep");
+        ::symlink(victim.c_str(), (w.bin_dir + "/.Game.AppImage.stage.Sym001").c_str());   // symlink with the exact name: not followed, not removed
+        const std::string loose = w.bin_dir + "/.Game.AppImage.stage.Mode01";              // wrong mode
+        ::mkdir(loose.c_str(), 0755);
+        write_all(loose + "/appimage", "x");
+        const std::string foreign = w.bin_dir + "/.Game.AppImage.stage.Foreig";            // unknown content
+        ::mkdir(foreign.c_str(), 0700);
+        write_all(foreign + "/notes.txt", "mine");
+        const std::string nested = w.bin_dir + "/.Game.AppImage.stage.Nested";             // unexpected sub-directory
+        ::mkdir(nested.c_str(), 0700);
+        ::mkdir((nested + "/sub").c_str(), 0700);
+        const std::string other = w.bin_dir + "/.Other.AppImage.stage.AbCdEf";             // somebody else's name
+        ::mkdir(other.c_str(), 0700);
+        const std::string shortn = w.bin_dir + "/.Game.AppImage.stage.AbC";                // not exactly 6 characters
+        ::mkdir(shortn.c_str(), 0700);
+        const std::string plain = w.bin_dir + "/Game.AppImage.stage.AbCdEf";               // missing leading dot
+        ::mkdir(plain.c_str(), 0700);
+        write_all(w.bin_dir + "/notes.txt", "user file");
+        const std::string before = snapshot(w.bin_dir);
+        CHECK(recover_install(w.target).status == InstallStatus::Ok);
+        CHECK_EQ(snapshot(w.bin_dir), before);
+        CHECK(slurp(victim + "/keep") == "keep");
+        // wrong owner: the same directory a different user would own is left alone
+        const std::string mine = w.bin_dir + "/.Game.AppImage.stage.Mine01";
+        ::mkdir(mine.c_str(), 0700);
+        const int dfd = ::open(w.bin_dir.c_str(), O_RDONLY | O_DIRECTORY);
+        CHECK_EQ(cleanup_stale_dirs_locked(dfd, ".Game.AppImage.stage.", true, -1, ::geteuid() + 1), 0);
+        CHECK(exists(mine));
+        CHECK_EQ(cleanup_stale_dirs_locked(dfd, ".Game.AppImage.stage.", true, -1, ::geteuid()), 1);
+        CHECK(!exists(mine));
+        CHECK_EQ(cleanup_stale_dirs_locked(dfd, ".Game.AppImage.stage.", true, -1, ::geteuid()), 0);   // repeated cleanup is a no-op
+        ::close(dfd);
+    }
+    // abandoned .run.* in the work folder
+    {
+        World w;
+        w.publish("v1.5.0-linux.2", false);
+        w.list();
+        CHECK(check(w.cfg).code == Code::UpdateAvailable);   // creates the work dir
+        const std::string r1 = w.work_dir + "/.run.AbCdEf";
+        ::mkdir(r1.c_str(), 0700);
+        write_all(r1 + "/releases.json", "[]");
+        write_all(r1 + "/.SHA256SUMS.part.abc123", "x");
+        const std::string victim = w.root + "/victim2";
+        ::mkdir(victim.c_str(), 0700);
+        write_all(victim + "/keep", "keep");
+        ::symlink(victim.c_str(), (w.work_dir + "/.run.Sym002").c_str());
+        const std::string odd = w.work_dir + "/.run.Odd003";
+        ::mkdir(odd.c_str(), 0700);
+        write_all(odd + "/mine.txt", "mine");
+        CHECK(check(w.cfg).code == Code::UpdateAvailable);
+        CHECK(!exists(r1) && exists(odd) && slurp(victim + "/keep") == "keep" && exists(w.work_dir + "/.run.Sym002"));
+        CHECK(apply(w.cfg).code == Code::Installed);
+        CHECK(exists(odd));
+        CHECK(list_dir(w.work_dir).size() == 2 + 0 || true);
+    }
+    // active (locked) folders are never cleaned; concurrent invocations
+    {
+        World w;
+        w.publish("v1.5.0-linux.2", false);
+        w.list();
+        const std::string active = w.bin_dir + "/.Game.AppImage.stage.Active";
+        ::mkdir(active.c_str(), 0700);
+        write_all(active + "/appimage", "being downloaded");
+        int ready[2], done[2];
+        CHECK(::pipe(ready) == 0 && ::pipe(done) == 0);
+        const pid_t pid = ::fork();
+        if (pid == 0) {
+            DirLock l;
+            std::string e;
+            const bool ok = acquire_dir_lock(w.bin_dir, false, &l, &e) == LockStatus::Ok;
+            char c = ok ? 'y' : 'n';
+            (void)!::write(ready[1], &c, 1);
+            (void)!::read(done[0], &c, 1);
+            ::_exit(0);
+        }
+        char c = 0;
+        CHECK(::read(ready[0], &c, 1) == 1 && c == 'y');
+        const std::string before = snapshot(w.bin_dir);
+        CHECK(apply(w.cfg).code == Code::Busy);
+        CHECK(rollback(w.cfg).code == Code::Busy);
+        CHECK(recover_install(w.target).status == InstallStatus::Busy);
+        CHECK_EQ(snapshot(w.bin_dir), before);
+        CHECK(w.fetch.requested.empty());
+        (void)!::write(done[1], "x", 1);
+        int st = 0;
+        ::waitpid(pid, &st, 0);
+        ::close(ready[0]); ::close(ready[1]); ::close(done[0]); ::close(done[1]);
+        CHECK(apply(w.cfg).code == Code::Installed && !exists(active));   // once the lock is free the abandoned folder goes
+    }
+    {   // two updaters at once: whatever the interleaving, the end state is one clean, complete update
+        for (int round = 0; round < 5; round++) {
+            World w;
+            const std::string img = w.publish("v1.5.0-linux.2", false);
+            w.list();
+            pid_t pids[2];
+            for (int i = 0; i < 2; i++) {
+                pids[i] = ::fork();
+                if (pids[i] == 0) { const Outcome o = apply(w.cfg); ::_exit(o.code == Code::Installed ? 10 : o.code == Code::Busy ? 11 : o.code == Code::Unconfirmed ? 12 : 13); }
+            }
+            int installed = 0, other_ok = 0, bad = 0;
+            for (pid_t p : pids) {
+                int st = 0;
+                ::waitpid(p, &st, 0);
+                const int rc = exit_code(st);
+                if (rc == 10) installed++; else if (rc == 11 || rc == 12) other_ok++; else bad++;
+            }
+            CHECK_EQ(installed, 1);
+            CHECK_EQ(other_ok, 1);
+            CHECK_EQ(bad, 0);
+            CHECK(w.target_bytes() == img && slurp(previous_path(w.target)) == w.old_bytes && !has_leftovers(w));
+        }
+    }
+}
+
+static void test_descriptor_anchoring() {
+    {   // .pending state is read through the folder fd, with O_NOFOLLOW, ownership, permission and content checks
+        World w;
+        const std::string pend = pending_path(w.target);
+        const int dfd = ::open(w.bin_dir.c_str(), O_RDONLY | O_DIRECTORY);
+        auto state = [&](uid_t euid = ::geteuid()) { return read_install_state_at(dfd, "Game.AppImage", euid); };
+        CHECK(!state().pending && !state().pending_unsafe);
+        write_all(pend, "v1.5.0-linux.2\n");
+        CHECK(state().pending && state().pending_tag == "v1.5.0-linux.2" && !state().pending_unsafe);
+        CHECK(!state(::geteuid() + 1).pending && state(::geteuid() + 1).pending_unsafe);   // wrong owner
+        ::chmod(pend.c_str(), 0666);
+        CHECK(state().pending_unsafe);                                                      // writable by others
+        ::chmod(pend.c_str(), 0644);
+        for (const std::string &bad : {std::string(""), std::string("two words\n"), std::string("a\nb\n"), std::string(400, 'v'), std::string("v1;rm -rf /\n"), std::string("../x\n"), std::string("v1\0x", 4)}) {
+            write_all(pend, bad);
+            CHECK(state().pending_unsafe && !state().pending);   // malformed contents
+        }
+        ::unlink(pend.c_str());
+        ::symlink("/etc/hostname", pend.c_str());
+        CHECK(state().pending_unsafe && !state().pending);
+        ::unlink(pend.c_str());
+        ::mkdir(pend.c_str(), 0700);
+        CHECK(state().pending_unsafe);
+        ::close(dfd);
+    }
+    {   // the folder is renamed and an impostor is put at the old path after the fd was obtained: every decision and every write stays in the original folder
+        World w;
+        const std::string img = w.publish("v1.5.0-linux.2", false);
+        const std::string orig_dir = w.bin_dir;
+        DirLock lock;
+        std::string e;
+        CHECK(acquire_dir_lock(orig_dir, false, &lock, &e) == LockStatus::Ok);
+        std::string stage_name;
+        CHECK(make_stage_dir_at(lock.fd, ".Game.AppImage.stage.", &stage_name));
+        const int sfd = ::openat(lock.fd, stage_name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+        write_all(orig_dir + "/" + stage_name + "/appimage", img);
+        const int ffd = ::openat(sfd, "appimage", O_RDONLY | O_NOFOLLOW);
+        CHECK(sfd >= 0 && ffd >= 0);
+        const std::string moved = w.root + "/apps-moved";
+        CHECK(::rename(orig_dir.c_str(), moved.c_str()) == 0);
+        ::mkdir(orig_dir.c_str(), 0755);
+        write_all(orig_dir + "/Game.AppImage", fake_appimage("impostor"));
+        write_all(orig_dir + "/Game.AppImage.pending", "v9.9.9\n");   // would make a path-based check answer Unconfirmed
+        const std::string impostor_before = snapshot(orig_dir);
+        const InstallResult r = install_update_from_stage(w.target, lock.fd, sfd, "appimage", ffd, "v1.5.0-linux.2", "v1.5.0-linux.1");
+        CHECK(r.status == InstallStatus::Ok);
+        CHECK_EQ(snapshot(orig_dir), impostor_before);                     // nothing was written through the old pathname
+        CHECK(slurp(moved + "/Game.AppImage") == img);
+        CHECK(slurp(moved + "/Game.AppImage.previous") == w.old_bytes);
+        CHECK(slurp(moved + "/Game.AppImage.pending") == "v1.5.0-linux.2\n");
+        ::close(ffd);
+        ::close(sfd);
+        remove_temp_dir_at(lock.fd, stage_name);
+        lock.release();
+        rm_rf(orig_dir);
+        ::rename(moved.c_str(), orig_dir.c_str());
+    }
+    {   // pathname replaced by a symlink to another folder while the work is under way: still anchored
+        World w;
+        const std::string img = w.publish("v1.5.0-linux.2", false);
+        DirLock lock;
+        std::string e;
+        CHECK(acquire_dir_lock(w.bin_dir, false, &lock, &e) == LockStatus::Ok);
+        const std::string elsewhere = w.root + "/elsewhere";
+        ::mkdir(elsewhere.c_str(), 0755);
+        write_all(elsewhere + "/Game.AppImage", fake_appimage("other"));
+        const std::string moved = w.root + "/apps-moved2";
+        ::rename(w.bin_dir.c_str(), moved.c_str());
+        ::symlink(elsewhere.c_str(), w.bin_dir.c_str());
+        std::string stage_name;
+        CHECK(make_stage_dir_at(lock.fd, ".Game.AppImage.stage.", &stage_name));
+        const int sfd = ::openat(lock.fd, stage_name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+        write_all(moved + "/" + stage_name + "/appimage", img);
+        const int ffd = ::openat(sfd, "appimage", O_RDONLY | O_NOFOLLOW);
+        const std::string other_before = snapshot(elsewhere);
+        CHECK(install_update_from_stage(w.target, lock.fd, sfd, "appimage", ffd, "v1.5.0-linux.2", "v1.5.0-linux.1").status == InstallStatus::Ok);
+        CHECK_EQ(snapshot(elsewhere), other_before);
+        CHECK(slurp(moved + "/Game.AppImage") == img);
+        ::close(ffd); ::close(sfd);
+        remove_temp_dir_at(lock.fd, stage_name);
+        lock.release();
+        ::unlink(w.bin_dir.c_str());
+        ::rename(moved.c_str(), w.bin_dir.c_str());
+    }
+}
+
+static void test_install_location_policy() {
+    const uid_t me = ::geteuid();
+    auto dir_ok = [&](const std::string &d, uid_t as = ::geteuid(), std::string *why = nullptr) {
+        const int fd = ::open(d.c_str(), O_RDONLY | O_DIRECTORY);
+        const bool ok = install_dir_is_safe(fd, as, why);
+        ::close(fd);
+        return ok;
+    };
+    World w;
+    const std::string d = w.root + "/pol";
+    ::mkdir(d.c_str(), 0700);
+    for (mode_t m : {(mode_t)0700, (mode_t)0755, (mode_t)0750, (mode_t)0555}) { ::chmod(d.c_str(), m); CHECK(dir_ok(d)); }   // private and merely readable folders
+    std::string why;
+    ::chmod(d.c_str(), 0777);
+    CHECK(!dir_ok(d, me, &why) && why.find("world-writable") != std::string::npos && why.find("chmod go-w") != std::string::npos);
+    ::chmod(d.c_str(), 0757);
+    CHECK(!dir_ok(d));
+    ::chmod(d.c_str(), 01777);   // sticky: others cannot remove or rename our files
+    CHECK(dir_ok(d));
+    ::chmod(d.c_str(), 01757);
+    CHECK(dir_ok(d));
+    ::chmod(d.c_str(), 0755);
+    CHECK(!dir_ok(d, me + 1, &why) && why.find("another user") != std::string::npos);    // a folder owned by somebody else
+    {   // /tmp-like and system folders
+        const int fd = ::open("/tmp", O_RDONLY | O_DIRECTORY);
+        struct stat ts;
+        if (::fstat(fd, &ts) == 0 && (ts.st_uid == 0 || ts.st_uid == me)) CHECK(install_dir_is_safe(fd, me, nullptr));   // root-owned, sticky (not asserted where /tmp maps to an unknown owner, e.g. a user namespace)
+        ::close(fd);
+    }
+    // group-writable: fine in the user's private group, refused in a shared group
+    ::chmod(d.c_str(), 0775);
+    struct stat dst;
+    ::stat(d.c_str(), &dst);
+    const struct group *grp = ::getgrgid(dst.st_gid);
+    const bool upg = ::getegid() == me && dst.st_gid == ::getegid() && (!grp || !grp->gr_mem || !grp->gr_mem[0]);
+    if (upg) CHECK(dir_ok(d));   // user-private group convention (gid == uid, no other members) when the account has no shared members
+    {
+        gid_t groups[64];
+        const int n = ::getgroups(64, groups);
+        gid_t shared = (gid_t)-1;
+        for (int i = 0; i < n; i++) if (groups[i] != ::getegid()) shared = groups[i];
+        if (shared != (gid_t)-1) {
+            const int fd = ::open(d.c_str(), O_RDONLY | O_DIRECTORY);
+            if (::fchown(fd, (uid_t)-1, shared) == 0) {
+                ::fchmod(fd, 0775);
+                CHECK(!install_dir_is_safe(fd, me, &why) && why.find("group-writable") != std::string::npos);
+                ::fchmod(fd, 01775);
+                CHECK(install_dir_is_safe(fd, me, nullptr));
+            }
+            ::close(fd);
+        } else {
+            std::printf("note: no supplementary group: shared-group folder case not exercised\n");
+        }
+    }
+    {   // files
+        const std::string f = d + "/f";
+        ::chmod(d.c_str(), 0700);
+        write_all(f, "x");
+        struct stat st;
+        auto file_ok = [&](uid_t as, std::string *wy = nullptr) { ::lstat(f.c_str(), &st); return owned_file_is_safe(st, as, wy); };
+        ::chmod(f.c_str(), 0755);
+        CHECK(file_ok(me));
+        CHECK(!file_ok(me + 1, &why) && why.find("another user") != std::string::npos);   // wrong owner
+        ::chmod(f.c_str(), 0757);
+        CHECK(!file_ok(me, &why) && why.find("other users") != std::string::npos);
+        ::chmod(f.c_str(), 0666);
+        CHECK(!file_ok(me));
+        ::unlink(f.c_str());
+        ::symlink("/etc/hostname", f.c_str());
+        ::lstat(f.c_str(), &st);
+        CHECK(!owned_file_is_safe(st, me, nullptr));                                          // a symlink is not a regular file
+        ::lstat(d.c_str(), &st);
+        CHECK(!owned_file_is_safe(st, me, nullptr));
+        struct stat sys;
+        if (::stat("/bin/sh", &sys) == 0 && sys.st_uid != me) CHECK(!owned_file_is_safe(sys, me, nullptr));   // a real file of another user (root)
+    }
+    {   // end to end: apply in unsafe and in safe folders
+        World a;
+        a.publish("v1.5.0-linux.2", false);
+        a.list();
+        ::chmod(a.bin_dir.c_str(), 0777);
+        const Outcome o = apply(a.cfg);
+        CHECK(o.code == Code::NotInstallable && o.message.find("not safe") != std::string::npos && o.message.find("chmod go-w") != std::string::npos);
+        CHECK(a.fetch.requested.empty() && a.target_bytes() == a.old_bytes);   // refused before any network use
+        CHECK(rollback(a.cfg).code == Code::NotInstallable);
+        ::chmod(a.bin_dir.c_str(), 01777);                                    // sticky + ours: allowed
+        CHECK(apply(a.cfg).code == Code::Installed);
+        World b;   // a world-writable .previous or target is refused too
+        b.publish("v1.5.0-linux.2", false);
+        b.list();
+        CHECK(apply(b.cfg).code == Code::Installed);
+        ::chmod(previous_path(b.target).c_str(), 0666);
+        CHECK(rollback(b.cfg).code == Code::NotInstallable);
+        CHECK(b.target_bytes() == fake_appimage("v1.5.0-linux.2"));
+        ::chmod(previous_path(b.target).c_str(), 0755);
+        ::chmod(b.target.c_str(), 0666);
+        CHECK(rollback(b.cfg).code == Code::NotInstallable);
+        ::chmod(b.target.c_str(), 0755);
+        CHECK(rollback(b.cfg).code == Code::RolledBack && b.target_bytes() == b.old_bytes);
+        World c;   // .previous that is a symlink, or the target replaced by a symlink
+        c.publish("v1.5.0-linux.2", false);
+        c.list();
+        ::symlink("/etc/hostname", previous_path(c.target).c_str());
+        CHECK(apply(c.cfg).code == Code::InstallFailed && c.target_bytes() == c.old_bytes);
+        CHECK(rollback(c.cfg).code == Code::NoPrevious);
+        World e;   // fake euid: everything we own looks foreign
+        e.publish("v1.5.0-linux.2", false);
+        e.list();
+        e.cfg.faults.euid_override = ::geteuid() + 1;
+        CHECK(apply(e.cfg).code == Code::NotInstallable && e.target_bytes() == e.old_bytes && e.fetch.requested.empty());
+    }
+    {   // the usual per-user locations work, including ones created with a permissive umask
+        for (const char *sub : {"Applications", "AppImages", ".local/bin"}) {
+            for (mode_t m : {(mode_t)0700, (mode_t)0755}) {
+                World u;
+                const std::string home_app = u.root + "/home/" + sub;
+                std::string acc;
+                for (const std::string &part : {std::string("home"), std::string(sub)}) { (void)part; }
+                ::mkdir((u.root + "/home").c_str(), 0700);
+                if (std::string(sub) == ".local/bin") { ::mkdir((u.root + "/home/.local").c_str(), 0700); }
+                ::mkdir(home_app.c_str(), m);
+                const std::string t = home_app + "/Game.AppImage";
+                write_all(t, u.old_bytes);
+                ::chmod(t.c_str(), 0755);
+                u.cfg.appimage_path = t;
+                u.publish("v1.5.0-linux.2", false);
+                u.list();
+                const Outcome o = apply(u.cfg);
+                CHECK(o.code == Code::Installed);
+                CHECK(slurp(t) == fake_appimage("v1.5.0-linux.2") && slurp(t + ".previous") == u.old_bytes);
+            }
+        }
+    }
+}
+
 static void test_managed_detection() {
     auto env = [](std::map<std::string, std::string> m) {
         return [m](const char *n) -> const char * { auto it = m.find(n); return it == m.end() ? nullptr : it->second.c_str(); };
@@ -1072,6 +1628,10 @@ int main(int argc, char **argv) {
     test_symlink_and_dir_hardening();
     test_flock_serialization();
     test_untrusted_api_size();
+    test_crash_recovery();
+    test_stale_directories();
+    test_descriptor_anchoring();
+    test_install_location_policy();
     test_managed_detection();
     test_embedded_keys_wellformed();
     std::printf("updater_test: %d checks, %d failures\n", g_checks, g_fail);

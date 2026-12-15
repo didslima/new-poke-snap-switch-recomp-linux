@@ -58,7 +58,7 @@ int run_update_command(const std::string &cmd, std::FILE *out, std::FILE *err) {
             const InstallState s = read_install_state(cfg.appimage_path);
             std::fprintf(out, "previous:     %s\n", s.has_previous ? previous_path(cfg.appimage_path).c_str() : "none");
             if (s.pending) std::fprintf(out, "pending:      update to %s installed, not run yet\n", s.pending_tag.c_str());
-            else if (s.pending_unsafe) std::fprintf(out, "pending:      unsafe (symlink or non-regular file; updates blocked)\n");
+            else if (s.pending_unsafe) std::fprintf(out, "pending:      unsafe (symlink, other owner, writable by others, or damaged; updates blocked)\n");
         }
         return 0;
     }

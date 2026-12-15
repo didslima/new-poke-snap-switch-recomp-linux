@@ -2,6 +2,7 @@
 #include "updater.h"
 
 #include <fcntl.h>
+#include <signal.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -80,6 +81,8 @@ bool sha256_fd(int fd, std::string *hex, uint64_t *size) {
 struct ScopedPrivateDir {
     std::string path;
     int fd = -1;
+    int parent = -1;       // set by create_at(): the parent fd (owned by the caller) and our name inside it
+    std::string name;
 
     bool create(const std::string &parent, const std::string &prefix, std::string *err_out) {
         reset();
@@ -107,9 +110,38 @@ struct ScopedPrivateDir {
         return true;
     }
 
+    // Creates the directory with mkdirat(2) relative to an already-open parent fd. `path` then names it through /proc/self/fd (so a later rename of the
+    // parent path cannot redirect the download); it falls back to the plain path when /proc is unavailable.
+    bool create_at(int parent_fd, const std::string &parent_path, const std::string &prefix, std::string *err_out) {
+        reset();
+        std::string n;
+        if (!make_stage_dir_at(parent_fd, prefix, &n)) {
+            if (err_out) *err_out = std::strerror(errno);
+            return false;
+        }
+        parent = parent_fd;
+        name = n;
+        fd = ::openat(parent_fd, n.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (fd < 0) {
+            if (err_out) *err_out = std::strerror(errno);
+            reset();
+            return false;
+        }
+        struct stat st;
+        if (::fstat(fd, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != ::geteuid() || (st.st_mode & 0077) != 0) {
+            if (err_out) *err_out = "private staging directory failed ownership or permission check";
+            reset();
+            return false;
+        }
+        const std::string via_fd = "/proc/self/fd/" + std::to_string(fd);
+        path = (::access(via_fd.c_str(), F_OK) == 0) ? via_fd : parent_path + "/" + n;
+        return true;
+    }
+
     void reset() {
         if (fd >= 0) { ::close(fd); fd = -1; }
-        if (!path.empty()) { remove_temp_dir(path); path.clear(); }
+        if (parent >= 0) { remove_temp_dir_at(parent, name); parent = -1; name.clear(); path.clear(); }
+        else if (!path.empty()) { remove_temp_dir(path); path.clear(); }
     }
 
     ~ScopedPrivateDir() { reset(); }
@@ -154,6 +186,7 @@ bool prepare_work_dir(const Config &cfg, const DirLock *existing_lock, DirLock *
     if (existing_lock && existing_lock->held()) {
         struct stat wst;
         if (::lstat(cfg.work_dir.c_str(), &wst) == 0 && wst.st_dev == existing_lock->dev && wst.st_ino == existing_lock->ino) {
+            cleanup_stale_dirs_locked(existing_lock->fd, ".run.", false, -1, ::geteuid());   // we hold this folder's lock: nothing else can be using a .run.* in it
             return true;
         }
     }
@@ -167,6 +200,14 @@ bool prepare_work_dir(const Config &cfg, const DirLock *existing_lock, DirLock *
         *answer = fail(Code::DownloadFailed, "Cannot lock the update work folder (" + lerr + ").");
         return false;
     }
+    // The locked fd, not the path, is what is checked from here on: it must be the private folder just ensured.
+    struct stat lst;
+    if (::fstat(work_lock->fd, &lst) != 0 || !S_ISDIR(lst.st_mode) || lst.st_uid != ::geteuid() || (lst.st_mode & 0077) != 0) {
+        work_lock->release();
+        *answer = fail(Code::DownloadFailed, "The update work folder is not a private folder owned by you.");
+        return false;
+    }
+    cleanup_stale_dirs_locked(work_lock->fd, ".run.", false, -1, ::geteuid());   // abandoned by a killed run; the lock proves nobody is using them
     return true;
 }
 
@@ -269,8 +310,29 @@ Outcome apply(const Config &cfg) {
     if (tls != LockStatus::Ok) {
         return fail(Code::NotInstallable, "Cannot access the AppImage folder (" + lerr + "). Nothing was changed.");
     }
-    if (::access(target_dir.c_str(), W_OK | X_OK) != 0) {
-        return fail(Code::NotInstallable, "cannot write to " + target_dir + ". Nothing was changed.");
+    const uid_t euid = cfg.faults.euid_override == (uid_t)-1 ? ::geteuid() : cfg.faults.euid_override;
+    const std::string target_base = base_of(cfg.appimage_path);
+    {
+        // Decisions are made on the locked fd (fstat/fstatat), never on the path again.
+        std::string why;
+        if (!install_dir_is_safe(target_lock.fd, euid, &why)) {
+            return fail(Code::NotInstallable, "The folder " + target_dir + " is not safe to update in: " + why + ". Nothing was changed.");
+        }
+        struct stat tst;
+        if (::fstatat(target_lock.fd, target_base.c_str(), &tst, AT_SYMLINK_NOFOLLOW) != 0 || !S_ISREG(tst.st_mode)) {
+            return fail(Code::NotInstallable, cfg.appimage_path + " is not a regular file. Nothing was changed.");
+        }
+        if (!owned_file_is_safe(tst, euid, &why)) {
+            return fail(Code::NotInstallable, cfg.appimage_path + " " + why + ", so it is not updated. Nothing was changed.");
+        }
+        if (::faccessat(target_lock.fd, ".", W_OK | X_OK, AT_EACCESS) != 0) {
+            return fail(Code::NotInstallable, "cannot write to " + target_dir + ". Nothing was changed.");
+        }
+        // Finish or undo an update that a crash or power loss interrupted, THEN remove abandoned staging folders.
+        const InstallResult rr = recover_and_cleanup_locked(target_lock.fd, target_base, euid);
+        if (rr.status != InstallStatus::Ok) {
+            return fail(Code::InstallFailed, "An earlier update was interrupted and could not be sorted out automatically: " + rr.detail);
+        }
     }
 
     DirLock work_lock;
@@ -289,9 +351,10 @@ Outcome apply(const Config &cfg) {
     // untrusted local users cannot swap or tamper with the file between verification and installation.
     ScopedPrivateDir stage_dir;
     std::string serr;
-    if (!stage_dir.create(target_dir, "." + base_of(cfg.appimage_path) + ".stage.", &serr)) {
+    if (!stage_dir.create_at(target_lock.fd, target_dir, "." + base_of(cfg.appimage_path) + ".stage.", &serr)) {
         return fail(Code::InstallFailed, "Cannot create the staging folder (" + serr + "). Nothing was changed.");
     }
+    if (cfg.faults.crash_at == 1) ::raise(SIGKILL);   // tests only: killed right after the staging folder was created
 
     const std::string staged_path = stage_dir.path + "/appimage";
     // Always use the strict hard maximum kMaxAppImageBytes instead of trusting the unsigned GitHub API `size` field.
@@ -335,18 +398,21 @@ Outcome apply(const Config &cfg) {
         case InstallStatus::Unconfirmed: return fail(Code::Unconfirmed, ir.detail);
         case InstallStatus::Busy: return fail(Code::Busy, "Another update operation is already running. Wait for it to finish and try again.");
         case InstallStatus::NotWritable:
+        case InstallStatus::UnsafeLocation:
         case InstallStatus::NotRegularFile: return fail(Code::NotInstallable, ir.detail + ". Nothing was changed.");
+        case InstallStatus::NeedsRecovery: return fail(Code::InstallFailed, "An earlier update was interrupted and could not be sorted out automatically: " + ir.detail);
         default: return fail(Code::InstallFailed, "The update could not be installed (" + ir.detail + "). The installed version was left as it was.");
     }
 }
 
 Outcome rollback(const Config &cfg) {
     if (cfg.appimage_path.empty()) return fail(Code::NotInstallable, "This copy of the game is not running from an AppImage file, so there is nothing to roll back.");
-    const InstallResult ir = rollback_update(cfg.appimage_path);
+    const InstallResult ir = rollback_update(cfg.appimage_path, cfg.faults);
     if (ir.status == InstallStatus::Ok) { Outcome o; o.code = Code::RolledBack; o.message = "Went back to the previous version. Restart the game to use it."; return o; }
     if (ir.status == InstallStatus::NoPrevious) return fail(Code::NoPrevious, ir.detail + ".");
     if (ir.status == InstallStatus::Busy) return fail(Code::Busy, "Another update operation is already running. Wait for it to finish and try again.");
-    if (ir.status == InstallStatus::NotWritable || ir.status == InstallStatus::NotRegularFile) return fail(Code::NotInstallable, ir.detail + ".");
+    if (ir.status == InstallStatus::NotWritable || ir.status == InstallStatus::NotRegularFile || ir.status == InstallStatus::UnsafeLocation) return fail(Code::NotInstallable, ir.detail + ".");
+    if (ir.status == InstallStatus::NeedsRecovery) return fail(Code::InstallFailed, "An earlier update was interrupted and could not be sorted out automatically: " + ir.detail);
     return fail(Code::InstallFailed, "Could not go back (" + ir.detail + "). The installed version was left as it was.");
 }
 
