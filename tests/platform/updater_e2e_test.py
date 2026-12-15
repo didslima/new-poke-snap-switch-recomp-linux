@@ -3,8 +3,10 @@ HTTP server, and the `snap_boot_linux update-*` commands. All keys are generated
 import http.server
 import os
 import shutil
+import signal
 import socketserver
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -168,10 +170,14 @@ class SigningInterop(unittest.TestCase):
 
 
 class QuietHandler(http.server.BaseHTTPRequestHandler):
+    saw_curlrc_header = False
+
     def log_message(self, *a):
         pass
 
     def do_GET(self):
+        if self.headers.get('X-Curlrc-Leaked'):
+            QuietHandler.saw_curlrc_header = True
         if self.path == '/ok':
             body = b'hello world' * 100
             self.send_response(200); self.send_header('Content-Length', str(len(body))); self.end_headers(); self.wfile.write(body)
@@ -182,7 +188,8 @@ class QuietHandler(http.server.BaseHTTPRequestHandler):
             import time
             self.send_response(200); self.send_header('Content-Length', '10'); self.end_headers(); self.wfile.flush(); time.sleep(5)
         elif self.path == '/redirect':
-            self.send_response(302); self.send_header('Location', '/ok'); self.end_headers()
+            body = b'redirect-body-must-not-appear'
+            self.send_response(302); self.send_header('Location', '/ok'); self.send_header('Content-Length', str(len(body))); self.end_headers(); self.wfile.write(body)
         else:
             self.send_response(404); self.end_headers()
 
@@ -204,11 +211,11 @@ class RealCurl(unittest.TestCase):
     def tearDownClass(cls):
         cls.srv.shutdown()
 
-    def get(self, path, maxb=1 << 20, curl=None, allow_http='1'):
+    def get(self, path, maxb=1 << 20, curl=None, allow_http='1', env=None):
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d, True)
         dest = Path(d) / 'out.bin'
-        r = run(UT, 'curl-get', curl if curl is not None else shutil.which('curl'), allow_http, f'http://127.0.0.1:{self.port}{path}', dest, maxb)
+        r = run(UT, 'curl-get', curl if curl is not None else shutil.which('curl'), allow_http, f'http://127.0.0.1:{self.port}{path}', dest, maxb, env=env)
         status = int(r.stdout.split()[0]) if r.stdout.split() else -1
         return status, dest, sorted(p.name for p in Path(d).iterdir())
 
@@ -218,8 +225,11 @@ class RealCurl(unittest.TestCase):
         self.assertEqual(dest.read_bytes(), b'hello world' * 100)
         self.assertEqual(files, ['out.bin'])
 
-    def test_redirect_followed(self):
-        self.assertEqual(self.get('/redirect')[0], OK)
+    def test_redirect_followed_without_leaking_redirect_body(self):
+        st, dest, files = self.get('/redirect')
+        self.assertEqual(st, OK)
+        self.assertEqual(dest.read_bytes(), b'hello world' * 100)
+        self.assertEqual(files, ['out.bin'])
 
     def test_http_error(self):
         st, dest, files = self.get('/nope')
@@ -262,6 +272,79 @@ class RealCurl(unittest.TestCase):
         f.write_text('x')
         st, _, _ = self.get('/ok', curl=str(f))
         self.assertEqual(st, NOCURL)
+
+    def test_curlrc_cannot_weaken_tls_or_redirect_output(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        hijack = Path(d) / 'hijacked.bin'
+        curlrc = Path(d) / '.curlrc'
+        curlrc.write_text(f'output = "{hijack}"\ninsecure\nproto = +http\nheader = "X-Curlrc-Leaked: 1"\n')
+        env = dict(os.environ, HOME=d, CURL_HOME=d, XDG_CONFIG_HOME=d)
+        QuietHandler.saw_curlrc_header = False
+        # Even with hostile .curlrc, download writes to dest (not hijack) and never sends .curlrc headers.
+        st, dest, files = self.get('/ok', allow_http='1', env=env)
+        self.assertEqual(st, OK)
+        self.assertEqual(dest.read_bytes(), b'hello world' * 100)
+        self.assertEqual(files, ['out.bin'])
+        self.assertFalse(hijack.exists())
+        self.assertFalse(QuietHandler.saw_curlrc_header)
+        # Hostile .curlrc `proto = +http` still cannot bypass HTTPS-only mode (allow_http=0).
+        st2, _, files2 = self.get('/ok', allow_http='0', env=env)
+        self.assertNotEqual(st2, OK)
+        self.assertEqual(files2, [])
+        self.assertFalse(hijack.exists())
+
+    def test_ld_library_path_isolated_and_q_is_first_arg(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        probe = Path(d) / 'probe.txt'
+        wrapper = Path(d) / 'curl_wrap.sh'
+        real_curl = shutil.which('curl')
+        wrapper.write_text(
+            f'#!/usr/bin/env bash\n'
+            f'printf "arg1=%s\\nld=%s\\n" "$1" "${{LD_LIBRARY_PATH-<unset>}}" > "{probe}"\n'
+            f'exec "{real_curl}" "$@"\n'
+        )
+        wrapper.chmod(0o755)
+        # Case 1: APPDIR set, no saved orig -> APPDIR/usr/lib stripped, unrelated path preserved.
+        env1 = dict(os.environ, APPDIR='/fake/appdir', LD_LIBRARY_PATH='/fake/appdir/usr/lib:/opt/keep')
+        env1.pop('SNAP_ORIG_LD_LIBRARY_PATH_SET', None)
+        env1.pop('SNAP_ORIG_LD_LIBRARY_PATH', None)
+        st, dest, _ = self.get('/ok', curl=str(wrapper), env=env1)
+        self.assertEqual(st, OK)
+        self.assertEqual(dest.read_bytes(), b'hello world' * 100)
+        lines = dict(l.split('=', 1) for l in probe.read_text().splitlines())
+        self.assertEqual(lines['arg1'], '-q')
+        self.assertEqual(lines['ld'], '/opt/keep')
+        # Case 2: AppRun saved empty original LD_LIBRARY_PATH -> LD_LIBRARY_PATH unset in child curl.
+        env2 = dict(os.environ, APPDIR='/fake/appdir', LD_LIBRARY_PATH='/fake/appdir/usr/lib',
+                    SNAP_ORIG_LD_LIBRARY_PATH_SET='1', SNAP_ORIG_LD_LIBRARY_PATH='')
+        st, dest, _ = self.get('/ok', curl=str(wrapper), env=env2)
+        self.assertEqual(st, OK)
+        lines2 = dict(l.split('=', 1) for l in probe.read_text().splitlines())
+        self.assertEqual(lines2['arg1'], '-q')
+        self.assertEqual(lines2['ld'], '<unset>')
+
+    def test_symlinks_never_followed_by_curl_fetcher(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        victim = Path(d) / 'victim.txt'
+        victim.write_text('UNTOUCHED')
+        dest = Path(d) / 'out.bin'
+        # Symlink at legacy dest.part is ignored because mkstemp uses an unpredictable exclusive file.
+        part_sym = Path(d) / 'out.bin.part'
+        part_sym.symlink_to(victim)
+        r = run(UT, 'curl-get', shutil.which('curl'), '1', f'http://127.0.0.1:{self.port}/ok', dest, 1 << 20)
+        self.assertEqual(int(r.stdout.split()[0]), OK)
+        self.assertEqual(dest.read_bytes(), b'hello world' * 100)
+        self.assertEqual(victim.read_text(), 'UNTOUCHED')
+        # Symlink at dest itself is refused; victim untouched and no leftover temp files.
+        dest_sym = Path(d) / 'sym_dest.bin'
+        dest_sym.symlink_to(victim)
+        r2 = run(UT, 'curl-get', shutil.which('curl'), '1', f'http://127.0.0.1:{self.port}/ok', dest_sym, 1 << 20)
+        self.assertEqual(int(r2.stdout.split()[0]), IO)
+        self.assertEqual(victim.read_text(), 'UNTOUCHED')
+        self.assertFalse([p for p in Path(d).iterdir() if '.part.' in p.name])
 
 
 @unittest.skipUnless(BOOT and Path(BOOT).is_file(), 'SNAP_BOOT_LINUX_BIN not set')
@@ -324,6 +407,63 @@ class Cli(unittest.TestCase):
         self.assertEqual(save.read_text(), 'SAVE')
         r = run(BOOT, 'update-rollback', env=self.env(APPIMAGE=str(app)))
         self.assertEqual(r.returncode, 1)   # nothing to go back to
+
+    def test_concurrent_rollback_busy_and_recovers_after_crash(self):
+        app = self.fake(body=b'\x7fELF\x02\x01\x01\x00AI\x02\x00\x00\x00\x00\x00NEW')
+        prev = Path(str(app) + '.previous')
+        prev.write_bytes(b'\x7fELF\x02\x01\x01\x00AI\x02\x00\x00\x00\x00\x00OLD')
+        # Hold an exclusive flock on self.td in a separate process, then kill -9 it.
+        holder = subprocess.Popen(
+            [sys.executable, '-I', '-c',
+             'import fcntl, os, sys, time; fd = os.open(sys.argv[1], os.O_RDONLY | os.O_DIRECTORY); '
+             'fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB); print("LOCKED", flush=True); time.sleep(60)',
+             str(self.td)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            self.assertEqual(holder.stdout.readline().strip(), 'LOCKED')
+            r = run(BOOT, 'update-rollback', env=self.env(APPIMAGE=str(app)))
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            self.assertIn('already running', r.stderr)
+            self.assertTrue(app.read_bytes().endswith(b'NEW'))
+        finally:
+            holder.send_signal(signal.SIGKILL)
+            holder.wait()
+            if holder.stdout:
+                holder.stdout.close()
+            if holder.stderr:
+                holder.stderr.close()
+        # After holder crashes (SIGKILL), flock is released and rollback succeeds.
+        r2 = run(BOOT, 'update-rollback', env=self.env(APPIMAGE=str(app)))
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertTrue(app.read_bytes().endswith(b'OLD'))
+
+    def test_symlink_pending_refused_by_cli(self):
+        app = self.fake(body=b'\x7fELF\x02\x01\x01\x00AI\x02\x00\x00\x00\x00\x00NEW')
+        prev = Path(str(app) + '.previous')
+        prev.write_bytes(b'\x7fELF\x02\x01\x01\x00AI\x02\x00\x00\x00\x00\x00OLD')
+        victim = self.home / 'secret.txt'
+        victim.write_text('SECRET_DATA')
+        Path(str(app) + '.pending').symlink_to(victim)
+        r_st = run(BOOT, 'update-status', env=self.env(APPIMAGE=str(app)))
+        self.assertEqual(r_st.returncode, 0, r_st.stderr)
+        self.assertNotIn('SECRET_DATA', r_st.stdout)
+        self.assertIn('unsafe', r_st.stdout)
+        r_rb = run(BOOT, 'update-rollback', env=self.env(APPIMAGE=str(app)))
+        self.assertEqual(r_rb.returncode, 1)
+        self.assertEqual(victim.read_text(), 'SECRET_DATA')
+        self.assertTrue(app.read_bytes().endswith(b'NEW'))
+
+    def test_rollback_from_previous_appimage(self):
+        app = self.fake(body=b'broken-binary')
+        prev = Path(str(app) + '.previous')
+        prev.write_bytes(b'\x7fELF\x02\x01\x01\x00AI\x02\x00\x00\x00\x00\x00OLD')
+        prev.chmod(0o755)
+        Path(str(app) + '.pending').write_text('v1.5.0-linux.2\n')
+        r = run(BOOT, 'update-rollback', env=self.env(APPIMAGE=str(prev)))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(app.read_bytes().endswith(b'OLD'))
+        self.assertFalse(prev.exists())
+        self.assertFalse(Path(str(app) + '.pending').exists())
 
 
 if __name__ == '__main__':

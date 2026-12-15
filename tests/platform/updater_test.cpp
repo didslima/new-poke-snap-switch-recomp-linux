@@ -4,7 +4,9 @@
 // Every key here is a disposable TEST key derived from a fixed string in this file. None of them is, or protects, anything real.
 // Modes for the Python end-to-end test (tests/platform/updater_e2e_test.py): `verify-files` and `curl-get`.
 #include <dirent.h>
+#include <signal.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -135,8 +137,10 @@ struct Resp {
 struct FakeFetcher : Fetcher {
     std::map<std::string, Resp> routes;
     std::vector<std::string> requested;
+    std::map<std::string, uint64_t> max_bytes_seen;
     FetchResult get(const std::string &url, const std::string &dest, uint64_t max_bytes, bool) override {
         requested.push_back(url);
+        max_bytes_seen[url] = max_bytes;
         FetchResult r;
         auto it = routes.find(url);
         if (it == routes.end()) { r.status = FetchStatus::HttpError; r.http_code = 404; return r; }
@@ -497,6 +501,8 @@ static void test_flow_valid() {
 
     o = apply(w.cfg);
     CHECK(o.code == Code::Installed);
+    CHECK(o.message.find("`update-rollback`") != std::string::npos);
+    CHECK(o.message.find("--update-rollback") == std::string::npos);
     CHECK(w.target_bytes() == img);
     CHECK(slurp(previous_path(w.target)) == w.old_bytes);
     CHECK(slurp(pending_path(w.target)) == "v1.5.0-linux.2\n");
@@ -568,11 +574,11 @@ static void test_flow_rejections() {
         w.list();
         CHECK(apply(w.cfg).code == Code::ChecksumMismatch);
         CHECK(w.target_bytes() == w.old_bytes && w.bin_files() == std::vector<std::string>{"Game.AppImage"});
-        // different size
+        // different size: caught by cryptographic SHA-256 verification rather than untrusted API size
         w.fetch.routes[w.base("v1.5.0-linux.2") + name].body = img + "more";
         w.list();
         const Outcome o = apply(w.cfg);
-        CHECK(o.code == Code::SizeMismatch || o.code == Code::DownloadFailed);
+        CHECK(o.code == Code::ChecksumMismatch);
         CHECK(w.target_bytes() == w.old_bytes && w.bin_files() == std::vector<std::string>{"Game.AppImage"});
     }
     {   // tag mismatch: the signed files of 1.5.0-linux.1 replayed under 1.5.0-linux.2
@@ -714,8 +720,8 @@ static void test_flow_rejections() {
 }
 
 static void test_install_failures() {
-    // a failure at each step leaves the installed file exactly as it was and removes everything the attempt made
-    for (int step = 1; step <= 4; step++) {
+    // a failure at each step (1..5) leaves the installed file exactly as it was and removes all temporary staging files
+    for (int step = 1; step <= 5; step++) {
         World w;
         const std::string img = w.publish("v1.5.0-linux.2", false);
         w.list();
@@ -724,23 +730,52 @@ static void test_install_failures() {
         CHECK(o.code == Code::InstallFailed);
         CHECK(w.target_bytes() == w.old_bytes);
         CHECK(!exists(pending_path(w.target)));
-        CHECK(!exists(download_path(w.target)));
-        for (const std::string &f : w.bin_files()) CHECK(f == "Game.AppImage" || f == "Game.AppImage.previous");   // .previous (if any) equals the installed file
-        if (exists(previous_path(w.target))) CHECK(slurp(previous_path(w.target)) == w.old_bytes);
+        CHECK(!exists(previous_path(w.target)));
+        CHECK(w.bin_files() == std::vector<std::string>{"Game.AppImage"});
         CHECK(w.userdata_intact());
         // the same update then succeeds
         w.cfg.faults.fail_step = 0;
         CHECK(apply(w.cfg).code == Code::Installed);
         CHECK(w.target_bytes() == img);
     }
-    {   // unwritable folder
+    // P0.5: a failure at ANY step (1..5) preserves BOTH the currently installed AppImage (V2) AND any pre-existing .previous backup (V1)
+    for (int step = 1; step <= 5; step++) {
+        World w("1.5.0-linux.1");
+        const std::string v1 = w.old_bytes;
+        const std::string v2 = w.publish("v1.5.0-linux.2", false);
+        w.list();
+        CHECK(apply(w.cfg).code == Code::Installed);
+        CHECK(w.target_bytes() == v2 && slurp(previous_path(w.target)) == v1);
+
+        const std::string v3 = w.publish("v1.5.0-linux.3", false);
+        w.list();
+        w.cfg.current_version = "1.5.0-linux.2";   // V2 has run and is confirmed
+        w.cfg.faults.fail_step = step;
+        const Outcome o = apply(w.cfg);
+        CHECK(o.code == Code::InstallFailed);
+        CHECK(w.target_bytes() == v2);
+        CHECK(slurp(previous_path(w.target)) == v1);   // V1 backup MUST NOT be overwritten or lost!
+        for (const std::string &f : w.bin_files()) {
+            CHECK(f == "Game.AppImage" || f == "Game.AppImage.previous" || f == "Game.AppImage.pending");
+        }
+        CHECK(w.userdata_intact());
+
+        // retry without fault succeeds and promotes V2 to .previous
+        w.cfg.faults.fail_step = 0;
+        CHECK(apply(w.cfg).code == Code::Installed);
+        CHECK(w.target_bytes() == v3);
+        CHECK(slurp(previous_path(w.target)) == v2);
+        CHECK(slurp(pending_path(w.target)) == "v1.5.0-linux.3\n");
+    }
+    {   // unwritable folder fails fast with NotInstallable BEFORE touching the network
         World w;
         w.publish("v1.5.0-linux.2", false);
         w.list();
         ::chmod(w.bin_dir.c_str(), 0555);
         if (::access(w.bin_dir.c_str(), W_OK) != 0) {
             const Outcome o = apply(w.cfg);
-            CHECK(o.code == Code::NotInstallable || o.code == Code::DownloadFailed);
+            CHECK(o.code == Code::NotInstallable);
+            CHECK(w.fetch.requested.empty());
             CHECK(w.target_bytes() == w.old_bytes);
         }
         ::chmod(w.bin_dir.c_str(), 0755);
@@ -771,6 +806,218 @@ static void test_install_failures() {
         write_all(previous_path(w.target), "garbage");
         CHECK(rollback(w.cfg).code == Code::InstallFailed);
         CHECK(w.target_bytes() == installed);
+    }
+    {   // P0.5 broken-boot recovery: rollback invoked with APPIMAGE pointing to X.AppImage.previous restores X.AppImage
+        World w;
+        w.publish("v1.5.0-linux.2", false);
+        w.list();
+        CHECK(apply(w.cfg).code == Code::Installed);
+        write_all(w.target, "broken-new-appimage");
+        Config rc = w.cfg;
+        rc.appimage_path = previous_path(w.target);
+        CHECK(rollback(rc).code == Code::RolledBack);
+        CHECK(w.target_bytes() == w.old_bytes);
+        CHECK(!exists(previous_path(w.target)) && !exists(pending_path(w.target)));
+    }
+}
+
+static void test_ld_library_path_sanitization() {
+    CHECK_EQ(sanitize_ld_library_path("/tmp/mount/usr/lib:/usr/local/lib", "/tmp/mount", false, ""), std::string("/usr/local/lib"));
+    CHECK_EQ(sanitize_ld_library_path("/tmp/mount/usr/lib", "/tmp/mount/", false, ""), std::string(""));
+    CHECK_EQ(sanitize_ld_library_path("/tmp/mount:/opt/a:/tmp/mount/lib:/opt/b", "/tmp/mount", false, ""), std::string("/opt/a:/opt/b"));
+    // Similar prefix that is NOT inside appdir must be preserved
+    CHECK_EQ(sanitize_ld_library_path("/tmp/mount-other/lib:/tmp/mount/usr/lib", "/tmp/mount", false, ""), std::string("/tmp/mount-other/lib"));
+    // Saved original LD_LIBRARY_PATH from AppRun wins
+    CHECK_EQ(sanitize_ld_library_path("/tmp/mount/usr/lib:/opt/x", "/tmp/mount", true, ""), std::string(""));
+    CHECK_EQ(sanitize_ld_library_path("/tmp/mount/usr/lib:/opt/x", "/tmp/mount", true, "/opt/orig::/opt/two:"), std::string("/opt/orig:/opt/two"));
+}
+
+static void test_symlink_and_dir_hardening() {
+    {   // symlinked work_dir is refused by check() and apply() without touching target
+        World w;
+        w.publish("v1.5.0-linux.2", false);
+        w.list();
+        const std::string real_dir = w.root + "/real_dir";
+        ::mkdir(real_dir.c_str(), 0700);
+        const std::string sym_work = w.root + "/work_link";
+        CHECK(::symlink(real_dir.c_str(), sym_work.c_str()) == 0);
+        w.cfg.work_dir = sym_work;
+        CHECK(check(w.cfg).code == Code::DownloadFailed);
+        CHECK(apply(w.cfg).code == Code::DownloadFailed);
+        CHECK(list_dir(real_dir).empty());
+        CHECK(w.fetch.requested.empty());
+    }
+    {   // work_dir permissions are tightened to 0700
+        World w;
+        w.publish("v1.5.0-linux.2", false);
+        w.list();
+        ::mkdir((w.root + "/cache").c_str(), 0755);
+        ::mkdir(w.work_dir.c_str(), 0777);
+        ::chmod(w.work_dir.c_str(), 0777);
+        CHECK(check(w.cfg).code == Code::UpdateAvailable);
+        struct stat st;
+        CHECK(::lstat(w.work_dir.c_str(), &st) == 0 && (st.st_mode & 0777) == 0700);
+        // per-run temp directory inside work_dir is cleaned up after check()
+        CHECK(list_dir(w.work_dir).empty());
+    }
+    {   // pre-created .pending symlink is refused by apply() and rollback(); target file untouched
+        World w;
+        w.publish("v1.5.0-linux.2", false);
+        w.list();
+        const std::string victim = w.root + "/victim.txt";
+        write_all(victim, "DO NOT TOUCH");
+        CHECK(::symlink(victim.c_str(), pending_path(w.target).c_str()) == 0);
+        const InstallState st = read_install_state(w.target);
+        CHECK(st.pending_unsafe && !st.pending);
+        CHECK(apply(w.cfg).code == Code::InstallFailed);
+        CHECK(slurp(victim) == "DO NOT TOUCH");
+        CHECK(w.target_bytes() == w.old_bytes);
+        // rollback also refuses when .pending is a symlink
+        write_all(previous_path(w.target), fake_appimage("v1.4.0-linux.1"));
+        CHECK(rollback(w.cfg).code == Code::InstallFailed);
+        CHECK(slurp(victim) == "DO NOT TOUCH");
+        CHECK(w.target_bytes() == w.old_bytes);
+    }
+    {   // pre-created .previous symlink is refused by apply() without overwriting symlink target
+        World w;
+        w.publish("v1.5.0-linux.2", false);
+        w.list();
+        const std::string victim = w.root + "/victim_prev.txt";
+        write_all(victim, "SAFE");
+        CHECK(::symlink(victim.c_str(), previous_path(w.target).c_str()) == 0);
+        CHECK(apply(w.cfg).code == Code::InstallFailed);
+        CHECK(slurp(victim) == "SAFE");
+        CHECK(w.target_bytes() == w.old_bytes);
+    }
+    {   // pre-created symlink at legacy .Game.AppImage.download path is ignored and never followed
+        World w;
+        const std::string img = w.publish("v1.5.0-linux.2", false);
+        w.list();
+        const std::string victim = w.root + "/victim_dl.txt";
+        write_all(victim, "UNTOUCHED");
+        CHECK(::symlink(victim.c_str(), download_path(w.target).c_str()) == 0);
+        CHECK(apply(w.cfg).code == Code::Installed);
+        CHECK(w.target_bytes() == img);
+        CHECK(slurp(victim) == "UNTOUCHED");
+    }
+    {   // standalone install_update refuses a symlinked staged file without following it
+        World w;
+        const std::string victim = w.root + "/real_app.bin";
+        write_all(victim, fake_appimage("v1.5.0-linux.2"));
+        const std::string sym = w.bin_dir + "/staged_link";
+        CHECK(::symlink(victim.c_str(), sym.c_str()) == 0);
+        const InstallResult ir = install_update(w.target, sym, "v1.5.0-linux.2", "v1.5.0-linux.1");
+        CHECK(ir.status == InstallStatus::BadStaged);
+        CHECK(w.target_bytes() == w.old_bytes);
+        CHECK(slurp(victim) == fake_appimage("v1.5.0-linux.2"));
+    }
+}
+
+static void test_flock_serialization() {
+    auto spawn_lock_holder = [](const std::string &dir, int ready_fd) -> pid_t {
+        const pid_t pid = ::fork();
+        if (pid == 0) {
+            DirLock lk;
+            std::string e;
+            const LockStatus ls = acquire_dir_lock(dir, false, &lk, &e);
+            const char ok = ls == LockStatus::Ok ? '1' : '0';
+            (void)::write(ready_fd, &ok, 1);
+            ::close(ready_fd);
+            if (ls != LockStatus::Ok) ::_exit(2);
+            for (;;) ::pause();
+        }
+        return pid;
+    };
+
+    {   // holding lock on bin_dir blocks apply() and rollback(); SIGKILL releases lock immediately
+        World w;
+        const std::string img = w.publish("v1.5.0-linux.2", false);
+        w.list();
+        write_all(previous_path(w.target), fake_appimage("v1.4.0-linux.1"));
+        int pfd[2];
+        CHECK(::pipe(pfd) == 0);
+        const pid_t pid = spawn_lock_holder(w.bin_dir, pfd[1]);
+        ::close(pfd[1]);
+        char c = 0;
+        CHECK(::read(pfd[0], &c, 1) == 1 && c == '1');
+        ::close(pfd[0]);
+
+        CHECK(apply(w.cfg).code == Code::Busy);
+        CHECK(w.fetch.requested.empty());   // blocked before network
+        CHECK(rollback(w.cfg).code == Code::Busy);
+        CHECK(w.target_bytes() == w.old_bytes);
+
+        ::kill(pid, SIGKILL);
+        int st = 0;
+        while (::waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+
+        // After abrupt process termination, kernel released flock; apply() and rollback() succeed
+        ::unlink(previous_path(w.target).c_str());
+        CHECK(apply(w.cfg).code == Code::Installed);
+        CHECK(w.target_bytes() == img);
+        CHECK(rollback(w.cfg).code == Code::RolledBack);
+    }
+    {   // holding lock on work_dir blocks check() and apply(); SIGKILL releases it
+        World w;
+        w.publish("v1.5.0-linux.2", false);
+        w.list();
+        std::string werr;
+        CHECK(ensure_private_dir(w.work_dir, &werr));
+        int pfd[2];
+        CHECK(::pipe(pfd) == 0);
+        const pid_t pid = spawn_lock_holder(w.work_dir, pfd[1]);
+        ::close(pfd[1]);
+        char c = 0;
+        CHECK(::read(pfd[0], &c, 1) == 1 && c == '1');
+        ::close(pfd[0]);
+
+        CHECK(check(w.cfg).code == Code::Busy);
+        CHECK(apply(w.cfg).code == Code::Busy);
+        CHECK(w.fetch.requested.empty());
+
+        ::kill(pid, SIGKILL);
+        int st = 0;
+        while (::waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+
+        CHECK(check(w.cfg).code == Code::UpdateAvailable);
+    }
+    {   // same-process apply when work_dir == bin_dir does not self-deadlock
+        World w;
+        const std::string img = w.publish("v1.5.0-linux.2", false);
+        w.list();
+        ::chmod(w.bin_dir.c_str(), 0700);
+        w.cfg.work_dir = w.bin_dir;
+        CHECK(apply(w.cfg).code == Code::Installed);
+        CHECK(w.target_bytes() == img);
+    }
+}
+
+static void test_untrusted_api_size() {
+    // P0.6: bogus, zero, tiny, oversized, or missing GitHub API `size` values must NOT break a valid signed release
+    for (const std::string &size_json : {"0", "1", "10", "9999999999999", ""}) {
+        World w;
+        const std::string img = w.publish("v1.5.0-linux.2", false);
+        const std::string name = appimage_asset_name("v1.5.0-linux.2");
+        std::string size_field = size_json.empty() ? "" : (",\"size\":" + size_json);
+        std::string a = "{\"name\":\"" + name + "\"" + size_field + "}";
+        w.entries = {"{\"tag_name\":\"v1.5.0-linux.2\",\"prerelease\":false,\"draft\":false,\"assets\":[" + a +
+                     ",{\"name\":\"SHA256SUMS\",\"size\":0},{\"name\":\"SHA256SUMS.sig\",\"size\":0}]}"};
+        w.list();
+        const Outcome o = apply(w.cfg);
+        CHECK(o.code == Code::Installed);
+        CHECK_EQ(o.size, (uint64_t)img.size());
+        CHECK(w.target_bytes() == img);
+        CHECK_EQ(w.fetch.max_bytes_seen[w.base("v1.5.0-linux.2") + name], kMaxAppImageBytes);
+    }
+    {   // 0-byte downloaded AppImage is refused even if API size is 0
+        World w;
+        const std::string name = appimage_asset_name("v1.5.0-linux.2");
+        w.publish("v1.5.0-linux.2", false);
+        w.fetch.routes[w.base("v1.5.0-linux.2") + name].body = "";
+        w.list();
+        const Outcome o = apply(w.cfg);
+        CHECK(o.code == Code::DownloadFailed || o.code == Code::ChecksumMismatch);
+        CHECK(w.target_bytes() == w.old_bytes);
     }
 }
 
@@ -821,6 +1068,10 @@ int main(int argc, char **argv) {
     test_flow_valid();
     test_flow_rejections();
     test_install_failures();
+    test_ld_library_path_sanitization();
+    test_symlink_and_dir_hardening();
+    test_flock_serialization();
+    test_untrusted_api_size();
     test_managed_detection();
     test_embedded_keys_wellformed();
     std::printf("updater_test: %d checks, %d failures\n", g_checks, g_fail);

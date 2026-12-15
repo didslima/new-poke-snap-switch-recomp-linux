@@ -130,7 +130,7 @@ class AppRunTest(unittest.TestCase):
         shutil.copy(APPRUN, appdir / 'AppRun')
         fake = appdir / 'usr' / 'bin' / 'snap_boot_linux'
         fake.write_text('#!/usr/bin/env bash\n'
-                        'for v in XDG_DATA_HOME XDG_CONFIG_HOME XDG_CACHE_HOME NVN_CACHE_DIR SNAP_CUTSCENE_ULTRAWIDE APPIMAGE; do echo "$v=${!v-<unset>}"; done\n'
+                        'for v in XDG_DATA_HOME XDG_CONFIG_HOME XDG_CACHE_HOME NVN_CACHE_DIR SNAP_CUTSCENE_ULTRAWIDE APPIMAGE SNAP_ORIG_LD_LIBRARY_PATH_SET SNAP_ORIG_LD_LIBRARY_PATH; do echo "$v=${!v-<unset>}"; done\n'
                         'echo "LD=$LD_LIBRARY_PATH"\n'
                         'i=0; for a in "$@"; do echo "arg$i=$a"; i=$((i+1)); done\n')
         fake.chmod(fake.stat().st_mode | stat.S_IXUSR)
@@ -156,7 +156,18 @@ class AppRunTest(unittest.TestCase):
             self.assertEqual(out['NVN_CACHE_DIR'], f'{home}/.cache/SnapRecomp/nvn_cache')
             self.assertEqual(out['SNAP_CUTSCENE_ULTRAWIDE'], '1')
             self.assertTrue(out['LD'].startswith(f'{app}/usr/lib'))
+            self.assertEqual(out['SNAP_ORIG_LD_LIBRARY_PATH_SET'], '1')
+            self.assertEqual(out['SNAP_ORIG_LD_LIBRARY_PATH'], '')
             self.assertEqual(list(home.iterdir()), [])   # AppRun itself creates nothing
+
+    def test_apprun_preserves_existing_ld_library_path_for_host_tools(self):
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            app = self.make_appdir(td)
+            out = self.run_apprun(app, td, {'LD_LIBRARY_PATH': '/custom/lib:/other/lib'})
+            self.assertEqual(out['SNAP_ORIG_LD_LIBRARY_PATH_SET'], '1')
+            self.assertEqual(out['SNAP_ORIG_LD_LIBRARY_PATH'], '/custom/lib:/other/lib')
+            self.assertEqual(out['LD'], f'{app}/usr/lib:/custom/lib:/other/lib')
 
     def test_standalone_respects_the_users_xdg_settings(self):
         with tempfile.TemporaryDirectory() as td:

@@ -4,6 +4,12 @@
 # AppImage into a folder and runs this file with APPDIR set and APPIMAGE unset (docs/recomplauncher.md).
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
+# Save the caller's LD_LIBRARY_PATH before prepending the AppImage's usr/lib so child host tools (such as curl in runtime/updater/fetch.cpp)
+# can restore it and avoid loading bundled libraries with incompatible ABIs.
+if [[ -z "${SNAP_ORIG_LD_LIBRARY_PATH_SET:-}" ]]; then
+  export SNAP_ORIG_LD_LIBRARY_PATH_SET=1
+  export SNAP_ORIG_LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-}"
+fi
 export LD_LIBRARY_PATH="${HERE}/usr/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
 
 # RecompLauncher gives every game one data folder (RECOMPLAUNCHER_DATA) and expects saves, settings, caches and logs to stay in it. The game finds

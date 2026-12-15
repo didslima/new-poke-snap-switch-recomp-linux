@@ -1,13 +1,19 @@
 // SPDX-License-Identifier: MIT
 // HTTP through the system `curl` executable (the same approach as the other recomp ports), run directly with an argument vector, never through a shell.
-// HTTPS only (and HTTPS-only redirects) unless a test asks for http; a size cap; connection and total timeouts; the output is written to a ".part" file
-// and renamed into place only when curl reports success, so an interrupted download never leaves a file under the final name.
+// `-q` disables user `.curlrc` files; AppImage `LD_LIBRARY_PATH` entries are stripped/restored for the child curl process; HTTPS only (and HTTPS-only
+// redirects) unless a test asks for http; a size cap; connection and total timeouts; the output is written directly to an exclusive mkstemp(3) file
+// descriptor (mode 0600, never following symlinks) and renamed into place only when curl reports success.
 #pragma once
 
 #include <cstdint>
 #include <string>
 
 namespace snap_update {
+
+// Computes the sanitized LD_LIBRARY_PATH value for a child host tool (such as curl) so AppImage-bundled libraries never interfere with it.
+// If `has_orig` is true (saved by scripts/AppRun before prepending $APPDIR/usr/lib), restores `orig_ld_path`; otherwise starts from `ld_path`.
+// Any segment equal to or inside `appdir` (and any empty segment) is removed. An empty return string means LD_LIBRARY_PATH should be unset.
+std::string sanitize_ld_library_path(const std::string &ld_path, const std::string &appdir, bool has_orig, const std::string &orig_ld_path);
 
 enum class FetchStatus { Ok, NoCurl, Network, Timeout, HttpError, Interrupted, TooLarge, Io };
 
