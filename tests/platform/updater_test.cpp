@@ -1787,6 +1787,241 @@ static void test_group_is_private_fail_closed() {
     CHECK(!group_is_private_eval(g, g, u + 1, {GroupLookupStatus::Found, false}));
 }
 
+static void test_abort_pending_cleanup() {
+    const std::string tag_old = "v1.5.0-linux.1";
+    const std::string tag_new = "v1.5.0-linux.2";
+    const std::string new_bytes = fake_appimage(tag_new);
+
+    auto run_killed = [](std::function<void()> fn) {
+        const pid_t pid = ::fork();
+        CHECK(pid >= 0);
+        if (pid == 0) {
+            fn();
+            ::_exit(0);
+        }
+        int status = 0;
+        CHECK(::waitpid(pid, &status, 0) == pid);
+        CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
+    };
+
+    // 1. Abort before .pending promotion (fail_step=4)
+    {
+        World w;
+        const std::string staged = w.bin_dir + "/staged.AppImage";
+        write_all(staged, new_bytes);
+        InstallFaults f;
+        f.fail_step = 4;
+        CHECK(install_update(w.target, staged, tag_new, tag_old, f).status == InstallStatus::Io);
+        CHECK(w.target_bytes() == w.old_bytes);
+        CHECK(!exists(pending_path(w.target)) && !exists(w.target + ".txn") && !exists(w.target + ".saved"));
+    }
+
+    // 2. Abort after .pending promotion (fail_step=5)
+    {
+        World w;
+        const std::string staged = w.bin_dir + "/staged.AppImage";
+        write_all(staged, new_bytes);
+        InstallFaults f;
+        f.fail_step = 5;
+        CHECK(install_update(w.target, staged, tag_new, tag_old, f).status == InstallStatus::Io);
+        CHECK(w.target_bytes() == w.old_bytes);
+        CHECK(!exists(pending_path(w.target)) && !exists(w.target + ".txn") && !exists(w.target + ".saved"));
+    }
+
+    // 3. SIGKILL after target restoration but before .pending removal (fail_step=5, crash_at=9)
+    {
+        World w;
+        const std::string staged = w.bin_dir + "/staged.AppImage";
+        write_all(staged, new_bytes);
+        run_killed([&] {
+            InstallFaults f;
+            f.fail_step = 5;
+            f.crash_at = 9;
+            (void)install_update(w.target, staged, tag_new, tag_old, f);
+        });
+        // Target is restored, but .pending and .txn are still on disk!
+        CHECK(w.target_bytes() == w.old_bytes);
+        CHECK(exists(pending_path(w.target)) && slurp(pending_path(w.target)) == tag_new + "\n");
+        CHECK(exists(w.target + ".txn"));
+
+        // Recovery must remove the stale transaction-owned .pending and .txn
+        const std::string base = w.target.substr(w.target.rfind('/') + 1);
+        DirLock lock;
+        CHECK(acquire_dir_lock(w.bin_dir, false, &lock, nullptr) == LockStatus::Ok);
+        RecoveryAction act = RecoveryAction::None;
+        CHECK(recover_install_locked(lock.fd, base, ::geteuid(), &act).status == InstallStatus::Ok);
+        CHECK(act == RecoveryAction::RolledBack);
+        CHECK(w.target_bytes() == w.old_bytes);
+        CHECK(!exists(pending_path(w.target)) && !exists(w.target + ".txn") && !exists(w.target + ".saved"));
+
+        // 6. Repeated recovery after successful abort
+        act = RecoveryAction::RolledForward;
+        CHECK(recover_install_locked(lock.fd, base, ::geteuid(), &act).status == InstallStatus::Ok);
+        CHECK(act == RecoveryAction::None);
+    }
+
+    // 4. SIGKILL during marker cleanup (after .pending unlinked, before .txn unlinked: fail_step=5, crash_at=10)
+    {
+        World w;
+        const std::string staged = w.bin_dir + "/staged.AppImage";
+        write_all(staged, new_bytes);
+        run_killed([&] {
+            InstallFaults f;
+            f.fail_step = 5;
+            f.crash_at = 10;
+            (void)install_update(w.target, staged, tag_new, tag_old, f);
+        });
+        CHECK(w.target_bytes() == w.old_bytes && !exists(pending_path(w.target)) && exists(w.target + ".txn"));
+        CHECK(recover_install(w.target).status == InstallStatus::Ok);
+        CHECK(!exists(w.target + ".txn") && !exists(pending_path(w.target)) && w.target_bytes() == w.old_bytes);
+    }
+
+    // 5. Pre-existing legitimate .pending marker (belonging to tag_old) must NOT be removed on abort
+    {
+        World w;
+        write_all(pending_path(w.target), tag_old + "\n");
+        const std::string staged = w.bin_dir + "/staged.AppImage";
+        write_all(staged, new_bytes);
+        InstallFaults f;
+        f.fail_step = 3;
+        CHECK(install_update(w.target, staged, tag_new, tag_old, f).status == InstallStatus::Io);
+        CHECK(w.target_bytes() == w.old_bytes);
+        CHECK(exists(pending_path(w.target)) && slurp(pending_path(w.target)) == tag_old + "\n");
+        CHECK(!exists(w.target + ".txn") && !exists(w.target + ".saved"));
+    }
+
+    // 7. Unexpected / malformed .pending marker -> NeedsRecovery, .txn and .pending preserved
+    {
+        World w;
+        struct stat st{};
+        CHECK(::lstat(w.target.c_str(), &st) == 0);
+        char buf[400];
+        std::snprintf(buf, sizeof buf, "SNAPTXN 2\nop=update\ntag=%s\ndev=%llu\nold=%llu\nsaved=%llu\nnew=%llu\nend\n",
+                      tag_new.c_str(), (unsigned long long)st.st_dev, (unsigned long long)st.st_ino, (unsigned long long)st.st_ino, (unsigned long long)(st.st_ino + 99));
+        write_all(w.target + ".txn", buf);
+        write_all(pending_path(w.target), "!!!malformed!!!\n");
+
+        CHECK(recover_install(w.target).status == InstallStatus::NeedsRecovery);
+        CHECK(exists(w.target + ".txn") && exists(pending_path(w.target)));
+    }
+
+    // Unknown journal version -> NeedsRecovery, .txn preserved
+    {
+        World w;
+        write_all(w.target + ".txn", "SNAPTXN 99\nop=update\nend\n");
+        CHECK(recover_install(w.target).status == InstallStatus::NeedsRecovery);
+        CHECK(exists(w.target + ".txn"));
+    }
+}
+
+static void test_rollback_crash_recovery() {
+    const std::string tag_new = "v1.5.0-linux.2";
+    const std::string new_bytes = fake_appimage(tag_new);
+
+    auto setup_updated = [&](World &w, bool with_pending) {
+        write_all(previous_path(w.target), w.old_bytes);
+        write_all(w.target, new_bytes);
+        if (with_pending) write_all(pending_path(w.target), tag_new + "\n");
+    };
+
+    auto run_killed = [](std::function<void()> fn) {
+        const pid_t pid = ::fork();
+        CHECK(pid >= 0);
+        if (pid == 0) {
+            fn();
+            ::_exit(0);
+        }
+        int status = 0;
+        CHECK(::waitpid(pid, &status, 0) == pid);
+        CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
+    };
+
+    // SIGKILL at every rollback transaction boundary 1..8
+    for (int cp = 1; cp <= 8; cp++) {
+        World w;
+        setup_updated(w, true);
+        run_killed([&] {
+            InstallFaults f;
+            f.crash_at = cp;
+            (void)rollback_update(w.target, f);
+        });
+        const InstallResult rec = recover_install(w.target);
+        CHECK(rec.status == InstallStatus::Ok);
+        CHECK(!exists(w.target + ".txn") && !exists(w.target + ".saved"));
+        if (cp <= 3) {
+            // Interrupted before target replacement: rolled back to pre-rollback state
+            CHECK(w.target_bytes() == new_bytes);
+            CHECK(exists(previous_path(w.target)) && slurp(previous_path(w.target)) == w.old_bytes);
+            CHECK(exists(pending_path(w.target)) && slurp(pending_path(w.target)) == tag_new + "\n");
+        } else {
+            // Interrupted at/after target replacement: rolled forward to completed rollback
+            CHECK(w.target_bytes() == w.old_bytes);
+            CHECK(!exists(previous_path(w.target)) && !exists(pending_path(w.target)));
+        }
+        // Repeated recovery is idempotent
+        CHECK(recover_install(w.target).status == InstallStatus::Ok);
+    }
+
+    // Missing .previous
+    {
+        World w;
+        CHECK(rollback_update(w.target).status == InstallStatus::NoPrevious);
+    }
+
+    // Invalid .previous (not an AppImage)
+    {
+        World w;
+        write_all(previous_path(w.target), "not an appimage");
+        CHECK(rollback_update(w.target).status == InstallStatus::BadStaged);
+        CHECK(w.target_bytes() == w.old_bytes);
+    }
+
+    // Malformed .pending -> Io, target and .previous untouched
+    {
+        World w;
+        setup_updated(w, false);
+        write_all(pending_path(w.target), "bad tag!!\n");
+        CHECK(rollback_update(w.target).status == InstallStatus::Io);
+        CHECK(w.target_bytes() == new_bytes && slurp(previous_path(w.target)) == w.old_bytes);
+    }
+
+    // fsync() failures at each stage 1..7 + recovery
+    for (int fp = 1; fp <= 7; fp++) {
+        World w;
+        setup_updated(w, true);
+        InstallFaults f;
+        f.fail_fsync_at = fp;
+        const InstallResult r = rollback_update(w.target, f);
+        CHECK(r.status == InstallStatus::Io);
+        const InstallResult rec = recover_install(w.target);
+        CHECK(rec.status == InstallStatus::Ok);
+        CHECK(!exists(w.target + ".txn") && !exists(w.target + ".saved"));
+        if (fp <= 3) {
+            CHECK(w.target_bytes() == new_bytes && slurp(previous_path(w.target)) == w.old_bytes);
+        } else {
+            CHECK(w.target_bytes() == w.old_bytes && !exists(previous_path(w.target)) && !exists(pending_path(w.target)));
+        }
+    }
+
+    // Inconsistent rollback state: .previous still exists after target became prev_ino -> NeedsRecovery, preserves files
+    {
+        World w;
+        setup_updated(w, true);
+        struct stat pst{};
+        CHECK(::lstat(previous_path(w.target).c_str(), &pst) == 0);
+        // Make target a hard link to .previous so both exist with prev_ino
+        ::unlink(w.target.c_str());
+        CHECK(::link(previous_path(w.target).c_str(), w.target.c_str()) == 0);
+        char buf[400];
+        std::snprintf(buf, sizeof buf, "SNAPTXN 2\nop=rollback\ndev=%llu\ncur=%llu\nsaved=%llu\nprev=%llu\nhad_pending=1\nend\n",
+                      (unsigned long long)pst.st_dev, (unsigned long long)(pst.st_ino + 10), (unsigned long long)(pst.st_ino + 10), (unsigned long long)pst.st_ino);
+        write_all(w.target + ".txn", buf);
+
+        CHECK(recover_install(w.target).status == InstallStatus::NeedsRecovery);
+        CHECK(exists(w.target + ".txn") && exists(previous_path(w.target)) && exists(pending_path(w.target)));
+    }
+}
+
 static void test_managed_detection() {
     auto env = [](std::map<std::string, std::string> m) {
         return [m](const char *n) -> const char * { auto it = m.find(n); return it == m.end() ? nullptr : it->second.c_str(); };
@@ -1845,6 +2080,8 @@ int main(int argc, char **argv) {
     test_forward_recovery_inode_validation();
     test_fsync_fault_injection();
     test_group_is_private_fail_closed();
+    test_abort_pending_cleanup();
+    test_rollback_crash_recovery();
     test_managed_detection();
     test_embedded_keys_wellformed();
     std::printf("updater_test: %d checks, %d failures\n", g_checks, g_fail);

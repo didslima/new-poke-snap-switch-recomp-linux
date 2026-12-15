@@ -59,7 +59,7 @@ Files beside the AppImage:
 | --- | --- |
 | `X.AppImage.previous` | the version before the last update; kept until the next update commits |
 | `X.AppImage.pending` | the new version has not run yet (content: its tag). While it names a version other than the running one, another update is refused so the previous version cannot be buried |
-| `X.AppImage.txn` | journal of an update in progress: tag and the inode numbers of the old, saved and new file. Removed last |
+| `X.AppImage.txn` | journal of an update or rollback in progress (`SNAPTXN 2`, `op=update` or `op=rollback`, with tag/flags and inode numbers; existing `SNAPTXN 1` update journals are still accepted). Removed last |
 | `X.AppImage.saved` | the version being replaced, until it becomes `.previous` |
 | `.X.AppImage.stage.XXXXXX` | private (0700) staging folder for the download; removed on every normal exit |
 
@@ -77,10 +77,12 @@ Several renames are **not** one atomic operation, so the state is recognised aft
 | Found at the next update, rollback or start of recovery | Meaning | Recovery |
 | --- | --- | --- |
 | no journal, no `.saved` | nothing in progress | nothing |
-| journal, `X.AppImage` is the old file | S1: crash before the swap | roll **back**: delete the half-made `.saved` and the journal. The installed file was never touched |
-| journal, `X.AppImage` is the new file, `.saved` has the recorded `saved` inode | S2: crash after the swap | roll **forward**: write `.pending` if needed, `.saved` → `.previous`, delete the journal. `update-rollback` then returns the version you actually ran |
-| journal, `X.AppImage` is the new file, `.saved` already gone, `.previous` has the recorded `saved` inode | crash after promoting | ensure `.pending` if needed, delete the journal |
-| journal damaged, a symlink, owned by someone else, `X.AppImage` is neither version it names, `.saved`/`.previous` inode does not match the journal (or both are missing), or `.saved` without a journal | unknown | **nothing is changed**; the update or rollback stops and says so (see "Manual recovery") |
+| journal (`op=update`), `X.AppImage` is the old file | S1: crash before the swap, or during abort | roll **back**: delete the half-made `.saved`, remove `.pending` only if it matches the aborted journal's tag (preserving any pre-existing legitimate marker), and delete the journal |
+| journal (`op=update`), `X.AppImage` is the new file, `.saved` has the recorded `saved` inode | S2: crash after the swap | roll **forward**: write `.pending` if needed, `.saved` → `.previous`, delete the journal. `update-rollback` then returns the version you actually ran |
+| journal (`op=update`), `X.AppImage` is the new file, `.saved` already gone, `.previous` has the recorded `saved` inode | crash after promoting | ensure `.pending` if needed, delete the journal |
+| journal (`op=rollback`), `X.AppImage` is the current file | R1/R2: rollback interrupted before target replacement | roll **back**: verify `.previous` matches the journal, delete `.saved` and the journal |
+| journal (`op=rollback`), `X.AppImage` is the previous file | R3–R7: rollback interrupted after target replacement | roll **forward**: remove `.pending` (if recorded), delete `.saved` and the journal |
+| journal damaged, unknown version/op, a symlink, owned by someone else, `X.AppImage` is neither version it names, `.saved`/`.previous` inode does not match the journal (or both are missing), malformed/unsafe `.pending`, or `.saved` without a journal | unknown | **nothing is changed**; the update or rollback stops and says so (see "Manual recovery") |
 
 Recovery runs automatically at the start of `update-apply` and `update-rollback`, while the folder lock is held, before anything else. Running it again changes nothing. Every step is conditional, so a recovery that is itself killed resumes from the state it left (each of its steps is the same state a crashed update can leave).
 

@@ -38,12 +38,17 @@ struct InstallResult {
 
 // Test hook: fail at the Nth step (1 prepare backup in stage, 2 prepare .pending in stage, 3 atomic swap target,
 // 4 promote .pending (recovers target), 5 promote .previous (recovers target and removes new .pending)). 0 = never.
-// `crash_at` (tests only) raises SIGKILL right after transaction point N (2 previous saved in staging, 3 journal published, 4 saved copy published,
-// 5 target swapped, 6 .pending promoted, 7 .previous promoted, 8 journal removed), so a fresh process can be pointed at the exact on-disk state.
+// `crash_at` (tests only) raises SIGKILL right after transaction point N:
+//   update:   2 previous saved in staging, 3 journal published, 4 saved copy published, 5 target swapped,
+//             6 .pending promoted, 7 .previous promoted, 8 journal removed,
+//             9 inside abort_txn after restoring target (before removing .pending), 10 inside abort_txn after removing .pending (before removing .txn).
+//   rollback: 1 before journal creation, 2 after journal creation, 3 after preserving current in .saved,
+//             4 after replacing target (before dir fsync), 5 after dir fsync, 6 after .pending removal,
+//             7 before journal removal, 8 after journal removal (before final dir fsync).
 // `euid_override` (tests only) makes the ownership policy see a different effective uid.
 // `fail_fsync_at` (tests only) makes fsync fail with EIO at point N (1 journal file, 2 dir after journal rename,
-// 3 dir after .saved rename / before target swap, 4 dir after target swap, 5 dir after .pending promotion,
-// 6 dir after .previous promotion, 7 dir after .txn unlink). 0 = never.
+// 3 dir after .saved rename / before target swap, 4 dir after target swap, 5 dir after .pending promotion/removal,
+// 6 dir after .previous promotion / .saved removal, 7 dir after .txn unlink). 0 = never.
 struct InstallFaults {
     int fail_step = 0;
     int crash_at = 0;
