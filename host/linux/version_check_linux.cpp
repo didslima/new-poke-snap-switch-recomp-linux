@@ -3,7 +3,12 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <filesystem>
+#include <limits>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -17,6 +22,8 @@ namespace fs = std::filesystem;
 namespace snap_linux {
 namespace {
 
+constexpr size_t kRomfsHashChunkBytes = 4u << 20; // 4 MiB streaming chunks for responsive cancellation
+
 std::string to_lower_slashes(const std::string &s) {
     std::string out;
     out.reserve(s.size());
@@ -27,13 +34,43 @@ std::string to_lower_slashes(const std::string &s) {
     return out;
 }
 
+bool is_valid_sha256_hex_lower(const std::string &s) {
+    if (s.size() != 64) return false;
+    for (unsigned char c : s) {
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+    }
+    return true;
+}
+
+bool is_safe_manifest_rel_path(const std::string &rel) {
+    if (rel.empty() || rel[0] == '/' || rel[0] == '\\') return false;
+    size_t pos = 0;
+    while (pos < rel.size()) {
+        const size_t slash = rel.find('/', pos);
+        const std::string seg = (slash == std::string::npos) ? rel.substr(pos) : rel.substr(pos, slash - pos);
+        if (seg.empty() || seg == "." || seg == ".." || seg.size() > 255) return false;
+        for (unsigned char c : seg) {
+            if (c < 0x20 || c == 0x7F || c == '\\' || c == '\t' || c == '\r' || c == '\n') return false;
+        }
+        if (slash == std::string::npos) break;
+        pos = slash + 1;
+        if (pos == rel.size()) return false;
+    }
+    return true;
+}
+
 struct RomfsEntry {
+    fs::path full_path;
     std::string rel;
     uint64_t size = 0;
 };
 
-bool collect_romfs_listing(const fs::path &root, std::vector<RomfsEntry> &out, std::string &err) {
+bool collect_romfs_listing(const fs::path &root, std::vector<RomfsEntry> &out, uint64_t &total_bytes_out,
+                           bool reject_symlinks, std::string &err,
+                           const std::atomic<bool> *cancel_flag = nullptr, bool *cancelled_out = nullptr) {
     out.clear();
+    total_bytes_out = 0;
+    if (cancelled_out) *cancelled_out = false;
     std::error_code ec;
     struct DirWork {
         fs::path dir;
@@ -42,6 +79,11 @@ bool collect_romfs_listing(const fs::path &root, std::vector<RomfsEntry> &out, s
     std::vector<DirWork> stack;
     stack.push_back({root, ""});
     while (!stack.empty()) {
+        if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) {
+            if (cancelled_out) *cancelled_out = true;
+            err = "RomFS scan cancelled by user.";
+            return false;
+        }
         DirWork cur = std::move(stack.back());
         stack.pop_back();
         fs::directory_iterator it(cur.dir, ec);
@@ -58,20 +100,43 @@ bool collect_romfs_listing(const fs::path &root, std::vector<RomfsEntry> &out, s
             const std::string name_low = to_lower_slashes(entry.path().filename().string());
             const std::string r = cur.rel + name_low;
             const fs::file_status st = entry.symlink_status(ec);
-            if (ec) continue;
+            if (ec) {
+                err = "cannot stat RomFS entry \"" + r + "\": " + ec.message();
+                return false;
+            }
+            if (fs::is_symlink(st)) {
+                if (reject_symlinks) {
+                    err = "unexpected symlink inside RomFS at \"" + r + "\"";
+                    return false;
+                }
+                continue;
+            }
             if (fs::is_directory(st)) {
                 stack.push_back({entry.path(), r + "/"});
             } else if (fs::is_regular_file(st)) {
                 const uint64_t sz = entry.file_size(ec);
-                if (!ec) {
-                    out.push_back({r, sz});
+                if (ec) {
+                    err = "cannot read size of RomFS file \"" + r + "\": " + ec.message();
+                    return false;
                 }
+                if (sz > std::numeric_limits<uint64_t>::max() - total_bytes_out) {
+                    err = "RomFS total size overflowed";
+                    return false;
+                }
+                total_bytes_out += sz;
+                out.push_back({entry.path(), r, sz});
             }
         }
     }
     std::sort(out.begin(), out.end(), [](const RomfsEntry &a, const RomfsEntry &b) {
         return a.rel < b.rel;
     });
+    for (size_t i = 1; i < out.size(); ++i) {
+        if (out[i].rel == out[i - 1].rel) {
+            err = "RomFS contains case-colliding duplicate relative path \"" + out[i].rel + "\"";
+            return false;
+        }
+    }
     return true;
 }
 
@@ -82,6 +147,52 @@ std::string compute_listing_sha256(const std::vector<RomfsEntry> &listing) {
         h.update(line.data(), line.size());
     }
     return h.finish_hex();
+}
+
+bool hash_file_cancellable(const fs::path &p, uint64_t expected_size, std::vector<uint8_t> &buf,
+                           std::string &sha256_out, uint64_t &bytes_hashed_accum, uint64_t total_bytes,
+                           uint64_t done_files, uint64_t total_files,
+                           const std::function<void(uint64_t, uint64_t, uint64_t, uint64_t)> &progress,
+                           const std::atomic<bool> *cancel_flag, bool &cancelled_out, std::string &err) {
+    cancelled_out = false;
+    sha256_out.clear();
+    FILE *f = std::fopen(p.c_str(), "rb");
+    if (!f) {
+        err = "cannot open RomFS file \"" + p.filename().string() + "\": " + std::strerror(errno);
+        return false;
+    }
+    snap_util::Sha256 h;
+    uint64_t read_total = 0;
+    for (;;) {
+        if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) {
+            std::fclose(f);
+            cancelled_out = true;
+            err = "RomFS verification cancelled by user.";
+            return false;
+        }
+        const size_t n = std::fread(buf.data(), 1, buf.size(), f);
+        if (n > 0) {
+            h.update(buf.data(), n);
+            read_total += n;
+            bytes_hashed_accum += n;
+            if (progress) progress(bytes_hashed_accum, total_bytes, done_files, total_files);
+        }
+        if (n < buf.size()) {
+            if (std::ferror(f)) {
+                std::fclose(f);
+                err = "I/O error reading RomFS file \"" + p.filename().string() + "\"";
+                return false;
+            }
+            break;
+        }
+    }
+    std::fclose(f);
+    if (read_total != expected_size) {
+        err = "RomFS file \"" + p.filename().string() + "\" changed size while hashing";
+        return false;
+    }
+    sha256_out = h.finish_hex();
+    return true;
 }
 
 } // namespace
@@ -248,12 +359,14 @@ RomfsCheckResult check_romfs_version(const std::string &path, const VersionTable
 
     r.resolved_root = resolve_romfs_root(path);
     std::vector<RomfsEntry> listing;
+    uint64_t total_bytes = 0;
     std::string list_err;
-    if (!collect_romfs_listing(fs::path(r.resolved_root), listing, list_err)) {
+    if (!collect_romfs_listing(fs::path(r.resolved_root), listing, total_bytes, false, list_err)) {
         r.problems.push_back(list_err);
         return r;
     }
     r.file_count = listing.size();
+    r.total_bytes = total_bytes;
     if (listing.empty()) {
         r.problems.push_back("RomFS folder \"" + r.resolved_root + "\" contains no files.");
         return r;
@@ -292,6 +405,11 @@ RomfsCheckResult check_romfs_version(const std::string &path, const VersionTable
     }
 
     if (verify_full_listing) {
+        if (table.romfs_file_count > 0 && listing.size() != table.romfs_file_count) {
+            r.problems.push_back("RomFS file count mismatch (" + std::to_string(listing.size()) + " files found, " +
+                                 std::to_string(table.romfs_file_count) + " expected): extra or missing files.");
+            return r;
+        }
         r.listing_sha256 = compute_listing_sha256(listing);
         if (!table.romfs_listing_sha256.empty() && r.listing_sha256 != table.romfs_listing_sha256) {
             r.problems.push_back("RomFS has the 2.0.1 check files, but its complete file listing differs from 2.0.1 (" +
@@ -321,6 +439,8 @@ GameVersionCheckResult check_game_version_all(const std::string &main_nso_path,
     const bool main_2_0 = pm.ok && pm.matches_2_0_0;
     const RomfsCheckResult pr = check_romfs_version(romfs_path, table, main_2_0, true);
     res.resolved_romfs = pr.resolved_root;
+    res.romfs_file_count = pr.file_count;
+    res.romfs_total_bytes = pr.total_bytes;
     res.romfs_listing_sha256 = pr.listing_sha256;
     for (const auto &p : pr.problems) res.problems.push_back(p);
 
@@ -329,6 +449,229 @@ GameVersionCheckResult check_game_version_all(const std::string &main_nso_path,
     }
     res.ok = res.problems.empty();
     return res;
+}
+
+RomfsContentManifestResult compute_romfs_content_manifest(
+    const std::string &path,
+    const std::function<void(uint64_t done_bytes, uint64_t total_bytes, uint64_t done_files, uint64_t total_files)> &progress,
+    const std::atomic<bool> *cancel_flag) {
+    RomfsContentManifestResult r;
+    std::error_code ec;
+    const fs::path p(path);
+    if (!fs::exists(p, ec) || ec || !fs::is_directory(p, ec) || ec) {
+        r.problems.push_back("RomFS folder not found or not a directory at \"" + path + "\".");
+        return r;
+    }
+
+    r.resolved_root = resolve_romfs_root(path);
+    std::vector<RomfsEntry> listing;
+    uint64_t total_bytes = 0;
+    std::string list_err;
+    bool cancelled = false;
+    if (!collect_romfs_listing(fs::path(r.resolved_root), listing, total_bytes, true, list_err, cancel_flag, &cancelled)) {
+        r.cancelled = cancelled;
+        r.problems.push_back(list_err);
+        return r;
+    }
+    if (listing.empty()) {
+        r.problems.push_back("RomFS folder \"" + r.resolved_root + "\" contains no files.");
+        return r;
+    }
+
+    r.file_count = listing.size();
+    r.total_bytes = total_bytes;
+    r.listing_sha256 = compute_listing_sha256(listing);
+    r.entries.reserve(listing.size());
+
+    std::vector<uint8_t> buf(kRomfsHashChunkBytes);
+    snap_util::Sha256 manifest_hasher;
+    uint64_t bytes_done = 0;
+    const uint64_t total_files = listing.size();
+
+    for (uint64_t i = 0; i < total_files; ++i) {
+        const auto &e = listing[static_cast<size_t>(i)];
+        std::string file_sha, herr;
+        if (!hash_file_cancellable(e.full_path, e.size, buf, file_sha, bytes_done, total_bytes,
+                                   i, total_files, progress, cancel_flag, cancelled, herr)) {
+            r.cancelled = cancelled;
+            r.problems.push_back(herr);
+            return r;
+        }
+        std::string line = e.rel + "\t" + std::to_string(e.size) + "\t" + file_sha + "\n";
+        manifest_hasher.update(line.data(), line.size());
+        r.entries.push_back({e.rel, e.size, std::move(file_sha)});
+        if (progress) progress(bytes_done, total_bytes, i + 1, total_files);
+    }
+
+    r.content_sha256 = manifest_hasher.finish_hex();
+    r.ok = true;
+    return r;
+}
+
+std::string serialize_romfs_content_manifest(const std::vector<RomfsContentEntry> &entries) {
+    std::string out;
+    out.reserve(entries.size() * 96);
+    for (const auto &e : entries) {
+        out += e.rel_path;
+        out.push_back('\t');
+        out += std::to_string(e.size);
+        out.push_back('\t');
+        out += e.sha256;
+        out.push_back('\n');
+    }
+    return out;
+}
+
+bool parse_romfs_content_manifest(const std::string &text,
+                                  std::vector<RomfsContentEntry> &entries_out,
+                                  std::string &content_sha256_out,
+                                  std::string &err) {
+    entries_out.clear();
+    content_sha256_out.clear();
+    err.clear();
+
+    if (text.empty()) {
+        err = "RomFS content manifest is empty";
+        return false;
+    }
+
+    size_t pos = 0;
+    size_t line_no = 0;
+    std::string prev_rel;
+    while (pos < text.size()) {
+        ++line_no;
+        const size_t nl = text.find('\n', pos);
+        if (nl == std::string::npos) {
+            err = "RomFS content manifest is truncated (missing trailing newline at line " + std::to_string(line_no) + ")";
+            entries_out.clear();
+            return false;
+        }
+        const std::string line = text.substr(pos, nl - pos);
+        pos = nl + 1;
+
+        const size_t t1 = line.find('\t');
+        const size_t t2 = (t1 == std::string::npos) ? std::string::npos : line.find('\t', t1 + 1);
+        if (t1 == std::string::npos || t2 == std::string::npos || line.find('\t', t2 + 1) != std::string::npos) {
+            err = "RomFS content manifest has malformed record at line " + std::to_string(line_no);
+            entries_out.clear();
+            return false;
+        }
+        const std::string rel = line.substr(0, t1);
+        const std::string sz_s = line.substr(t1 + 1, t2 - t1 - 1);
+        const std::string sha = line.substr(t2 + 1);
+
+        if (!is_safe_manifest_rel_path(rel)) {
+            err = "RomFS content manifest contains unsafe path at line " + std::to_string(line_no);
+            entries_out.clear();
+            return false;
+        }
+        if (!prev_rel.empty() && rel <= prev_rel) {
+            err = "RomFS content manifest is unsorted or contains duplicate paths at line " + std::to_string(line_no);
+            entries_out.clear();
+            return false;
+        }
+        prev_rel = rel;
+
+        if (sz_s.empty()) {
+            err = "RomFS content manifest has missing size at line " + std::to_string(line_no);
+            entries_out.clear();
+            return false;
+        }
+        for (unsigned char c : sz_s) {
+            if (!std::isdigit(c)) {
+                err = "RomFS content manifest has invalid size at line " + std::to_string(line_no);
+                entries_out.clear();
+                return false;
+            }
+        }
+        errno = 0;
+        char *endp = nullptr;
+        const unsigned long long sz_val = std::strtoull(sz_s.c_str(), &endp, 10);
+        if (errno != 0 || !endp || *endp != '\0') {
+            err = "RomFS content manifest has out-of-range size at line " + std::to_string(line_no);
+            entries_out.clear();
+            return false;
+        }
+        if (!is_valid_sha256_hex_lower(sha)) {
+            err = "RomFS content manifest has invalid SHA-256 at line " + std::to_string(line_no);
+            entries_out.clear();
+            return false;
+        }
+        entries_out.push_back({rel, static_cast<uint64_t>(sz_val), sha});
+    }
+
+    if (entries_out.empty()) {
+        err = "RomFS content manifest contains no file records";
+        return false;
+    }
+    content_sha256_out = snap_util::sha256_hex(text.data(), text.size());
+    return true;
+}
+
+RomfsContentManifestResult verify_romfs_content_manifest(const std::string &path,
+                                                         const std::vector<RomfsContentEntry> &expected_entries,
+                                                         const std::string &expected_content_sha256,
+                                                         const std::atomic<bool> *cancel_flag) {
+    RomfsContentManifestResult r;
+    if (expected_entries.empty() || !is_valid_sha256_hex_lower(expected_content_sha256)) {
+        r.problems.push_back("Cached RomFS content manifest is missing or invalid.");
+        return r;
+    }
+
+    r = compute_romfs_content_manifest(path, nullptr, cancel_flag);
+    if (!r.ok) {
+        return r;
+    }
+    r.ok = false;
+
+    std::unordered_map<std::string, const RomfsContentEntry *> exp_map;
+    exp_map.reserve(expected_entries.size() * 2);
+    for (const auto &e : expected_entries) {
+        exp_map.emplace(e.rel_path, &e);
+    }
+
+    size_t missing = 0;
+    size_t extra = 0;
+    size_t resized = 0;
+    size_t content_mismatch = 0;
+
+    std::unordered_map<std::string, bool> seen;
+    seen.reserve(r.entries.size() * 2);
+    for (const auto &cur : r.entries) {
+        auto it = exp_map.find(cur.rel_path);
+        if (it == exp_map.end()) {
+            ++extra;
+        } else {
+            seen[cur.rel_path] = true;
+            if (cur.size != it->second->size) {
+                ++resized;
+            } else if (cur.sha256 != it->second->sha256) {
+                ++content_mismatch;
+            }
+        }
+    }
+    for (const auto &e : expected_entries) {
+        if (seen.find(e.rel_path) == seen.end()) ++missing;
+    }
+
+    if (missing > 0) {
+        r.problems.push_back("RomFS content verification failed: " + std::to_string(missing) + " expected file(s) are missing.");
+    }
+    if (extra > 0) {
+        r.problems.push_back("RomFS content verification failed: " + std::to_string(extra) + " unexpected extra file(s) were found.");
+    }
+    if (resized > 0) {
+        r.problems.push_back("RomFS content verification failed: " + std::to_string(resized) + " file(s) have a different size.");
+    }
+    if (content_mismatch > 0) {
+        r.problems.push_back("RomFS content verification failed: " + std::to_string(content_mismatch) +
+                             " file(s) failed SHA-256 content verification (same-size modification or corruption detected).");
+    }
+    if (r.problems.empty() && r.content_sha256 != expected_content_sha256) {
+        r.problems.push_back("RomFS content manifest digest mismatch.");
+    }
+    r.ok = r.problems.empty();
+    return r;
 }
 
 } // namespace snap_linux

@@ -5,6 +5,7 @@
 #include <poll.h>
 #include <signal.h>
 #include <strings.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -16,7 +17,6 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
-#include <regex>
 #include <set>
 #include <sstream>
 
@@ -27,11 +27,231 @@ namespace {
 
 constexpr int kScanMaxDepth = 3;
 constexpr uint64_t kKeysMaxBytes = 4ull << 20;
+constexpr size_t kMaxKeysLineBytes = 8192;
+constexpr size_t kMaxKeyNameBytes = 128;
+constexpr size_t kMaxKeyHexBytes = 4096;
 constexpr uint64_t kMaxCnmtNcaBytes = 64ull << 20;
 
 std::string to_lower(std::string s) {
     for (char &c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     return s;
+}
+
+bool is_hex_string(const std::string &s, size_t expected_len) {
+    if (s.size() != expected_len) return false;
+    for (unsigned char c : s) {
+        if (!std::isxdigit(c)) return false;
+    }
+    return true;
+}
+
+bool is_key_name_char(unsigned char c) {
+    return std::isalnum(c) || c == '_';
+}
+
+bool has_two_hex_suffix(const std::string &name, const char *prefix) {
+    const size_t plen = std::strlen(prefix);
+    return name.size() == plen + 2 &&
+           name.compare(0, plen, prefix) == 0 &&
+           std::isxdigit(static_cast<unsigned char>(name[plen])) &&
+           std::isxdigit(static_cast<unsigned char>(name[plen + 1]));
+}
+
+// Returns the exact hex digit length required by nstool v1.9.2 (KeyBag.cpp) for core decryption
+// keys, or 0 for optional/auxiliary/unknown entries dumped by tools like Lockpick_RCM.
+size_t required_key_expected_hex_len(const std::string &lower_name) {
+    if (lower_name == "header_key" || lower_name == "nca_header_key" ||
+        lower_name == "header_key_source" || lower_name == "nca_header_key_source") {
+        return 64; // AES-128-XTS (32 bytes)
+    }
+    if (lower_name == "header_kek_source" || lower_name == "nca_header_kek_source" ||
+        lower_name == "aes_kek_generation_source" || lower_name == "aes_key_generation_source" ||
+        lower_name == "titlekek_source" || lower_name == "ticket_commonkey_source" ||
+        lower_name == "key_area_key_application_source" || lower_name == "key_area_key_ocean_source" ||
+        lower_name == "key_area_key_system_source" ||
+        has_two_hex_suffix(lower_name, "master_key_") ||
+        has_two_hex_suffix(lower_name, "titlekek_") ||
+        has_two_hex_suffix(lower_name, "ticket_commonkey_") ||
+        has_two_hex_suffix(lower_name, "key_area_key_application_") ||
+        has_two_hex_suffix(lower_name, "key_area_key_ocean_") ||
+        has_two_hex_suffix(lower_name, "key_area_key_system_") ||
+        has_two_hex_suffix(lower_name, "nca_key_area_key_application_") ||
+        has_two_hex_suffix(lower_name, "nca_key_area_key_ocean_") ||
+        has_two_hex_suffix(lower_name, "nca_key_area_key_system_")) {
+        return 32; // AES-128 (16 bytes)
+    }
+    return 0;
+}
+
+// Strict RFC 3629 UTF-8 validator rejecting NUL bytes, control chars (except \t), DEL,
+// overlong encodings, surrogates, and out-of-range code points.
+bool is_valid_utf8_text_line(const std::string &s, size_t start, size_t end) {
+    size_t i = start;
+    while (i < end) {
+        const unsigned char b0 = static_cast<unsigned char>(s[i]);
+        if (b0 < 0x80) {
+            if (b0 == 0x00 || (b0 < 0x20 && b0 != '\t') || b0 == 0x7F) return false;
+            ++i;
+        } else if (b0 >= 0xC2 && b0 <= 0xDF) {
+            if (i + 1 >= end) return false;
+            const unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+            if ((b1 & 0xC0) != 0x80) return false;
+            i += 2;
+        } else if (b0 >= 0xE0 && b0 <= 0xEF) {
+            if (i + 2 >= end) return false;
+            const unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+            const unsigned char b2 = static_cast<unsigned char>(s[i + 2]);
+            if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80) return false;
+            if (b0 == 0xE0 && b1 < 0xA0) return false; // overlong
+            if (b0 == 0xED && b1 >= 0xA0) return false; // UTF-16 surrogate range
+            i += 3;
+        } else if (b0 >= 0xF0 && b0 <= 0xF4) {
+            if (i + 3 >= end) return false;
+            const unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+            const unsigned char b2 = static_cast<unsigned char>(s[i + 2]);
+            const unsigned char b3 = static_cast<unsigned char>(s[i + 3]);
+            if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80) return false;
+            if (b0 == 0xF0 && b1 < 0x90) return false; // overlong
+            if (b0 == 0xF4 && b1 > 0x8F) return false; // > U+10FFFF
+            i += 4;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+void append_utf8_cp(std::string &out, uint32_t cp) {
+    if (cp < 0x80) {
+        out.push_back(static_cast<char>(cp));
+    } else if (cp < 0x800) {
+        out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else if (cp < 0x10000) {
+        out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else {
+        out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    }
+}
+
+bool decode_utf16_to_utf8(const std::string &raw, bool little_endian, std::string &out) {
+    out.clear();
+    if (raw.size() < 2 || (raw.size() - 2) % 2 != 0) return false;
+    out.reserve(raw.size() / 2);
+    for (size_t i = 2; i + 1 < raw.size(); i += 2) {
+        const uint16_t lo = static_cast<unsigned char>(raw[i]);
+        const uint16_t hi = static_cast<unsigned char>(raw[i + 1]);
+        const uint16_t cu = little_endian ? static_cast<uint16_t>(lo | (hi << 8))
+                                          : static_cast<uint16_t>((lo << 8) | hi);
+        if (cu == 0) return false; // embedded NUL
+        if (cu >= 0xD800 && cu <= 0xDBFF) {
+            if (i + 3 >= raw.size()) return false;
+            const uint16_t lo2 = static_cast<unsigned char>(raw[i + 2]);
+            const uint16_t hi2 = static_cast<unsigned char>(raw[i + 3]);
+            const uint16_t cu2 = little_endian ? static_cast<uint16_t>(lo2 | (hi2 << 8))
+                                               : static_cast<uint16_t>((lo2 << 8) | hi2);
+            if (cu2 < 0xDC00 || cu2 > 0xDFFF) return false;
+            const uint32_t cp = 0x10000u + ((static_cast<uint32_t>(cu - 0xD800u) << 10) |
+                                            static_cast<uint32_t>(cu2 - 0xDC00u));
+            append_utf8_cp(out, cp);
+            i += 2;
+        } else if (cu >= 0xDC00 && cu <= 0xDFFF) {
+            return false; // lone low surrogate
+        } else {
+            append_utf8_cp(out, cu);
+        }
+    }
+    return true;
+}
+
+struct FileStatIdentity {
+    uint64_t dev = 0;
+    uint64_t ino = 0;
+    uint64_t size = 0;
+    int64_t mtime_sec = 0;
+    int64_t mtime_nsec = 0;
+
+    bool operator==(const FileStatIdentity &o) const {
+        return dev == o.dev && ino == o.ino && size == o.size &&
+               mtime_sec == o.mtime_sec && mtime_nsec == o.mtime_nsec;
+    }
+    bool operator!=(const FileStatIdentity &o) const { return !(*this == o); }
+};
+
+bool capture_file_stat(const std::string &path, FileStatIdentity &out, std::string &err) {
+    struct stat st{};
+    if (::stat(path.c_str(), &st) != 0) {
+        err = "cannot stat \"" + fs::path(path).filename().string() + "\": " + std::strerror(errno);
+        return false;
+    }
+    if (!S_ISREG(st.st_mode) || st.st_size < 0) {
+        err = "\"" + fs::path(path).filename().string() + "\" is not a regular file";
+        return false;
+    }
+    out.dev = static_cast<uint64_t>(st.st_dev);
+    out.ino = static_cast<uint64_t>(st.st_ino);
+    out.size = static_cast<uint64_t>(st.st_size);
+    out.mtime_sec = static_cast<int64_t>(st.st_mtim.tv_sec);
+    out.mtime_nsec = static_cast<int64_t>(st.st_mtim.tv_nsec);
+    return true;
+}
+
+bool validate_cnmt_program_entry(const CnmtContentEntry &entry, const char *label, std::string &err) {
+    if (!is_hex_string(entry.id, 32)) {
+        err = std::string(label) + " CNMT Program NCA has an invalid content ID (expected 32 hex chars).";
+        return false;
+    }
+    if (!is_hex_string(entry.sha256, 64)) {
+        err = std::string(label) + " CNMT Program NCA is missing a valid 64-char SHA-256 hash.";
+        return false;
+    }
+    if (to_lower(entry.sha256.substr(0, 32)) != to_lower(entry.id)) {
+        err = std::string(label) + " CNMT metadata is inconsistent: Program NCA ID does not match the first 16 bytes of its declared SHA-256 hash.";
+        return false;
+    }
+    if (entry.size == 0) {
+        err = std::string(label) + " CNMT Program NCA has an invalid zero byte size.";
+        return false;
+    }
+    return true;
+}
+
+bool revalidate_and_reparse_dump(const DumpFileInfo &plan_dump,
+                                 ContainerMemberMap &fresh_members,
+                                 FileStatIdentity &st_out,
+                                 std::string &err) {
+    if (!capture_file_stat(plan_dump.path, st_out, err)) {
+        return false;
+    }
+    if (plan_dump.has_stat) {
+        FileStatIdentity expected;
+        expected.dev = plan_dump.dev;
+        expected.ino = plan_dump.ino;
+        expected.size = plan_dump.size;
+        expected.mtime_sec = plan_dump.mtime_sec;
+        expected.mtime_nsec = plan_dump.mtime_nsec;
+        if (st_out != expected) {
+            err = "Source container \"" + plan_dump.name + "\" was modified or replaced after validation. Please re-validate your game folder before preparing.";
+            return false;
+        }
+    }
+    if (!read_container_members(plan_dump.path, fresh_members, err)) {
+        return false;
+    }
+    FileStatIdentity st_after;
+    if (!capture_file_stat(plan_dump.path, st_after, err)) {
+        return false;
+    }
+    if (st_after != st_out) {
+        err = "Source container \"" + plan_dump.name + "\" changed while reading its file table. Please try again after file transfers finish.";
+        return false;
+    }
+    return true;
 }
 
 bool is_safe_flat_filename(const std::string &name) {
@@ -228,14 +448,18 @@ bool KeysInspection::has(const std::string &name) const {
 }
 
 bool KeysInspection::has_header_key() const {
-    return has("header_key") || (has("header_kek_source") && has("header_key_source") && has("master_key_00"));
+    return has("header_key") || has("nca_header_key") ||
+           ((has("header_kek_source") || has("nca_header_kek_source")) &&
+            (has("header_key_source") || has("nca_header_key_source")) &&
+            has("master_key_00"));
 }
 
 bool KeysInspection::has_generation(int index, bool titlekey) const {
     char hex[8];
     std::snprintf(hex, sizeof(hex), "%02x", index);
     return has(std::string("master_key_") + hex) ||
-           has(std::string(titlekey ? "titlekek_" : "key_area_key_application_") + hex);
+           has(std::string(titlekey ? "titlekek_" : "key_area_key_application_") + hex) ||
+           has(std::string(titlekey ? "ticket_commonkey_" : "nca_key_area_key_application_") + hex);
 }
 
 std::string KeysInspection::summary() const {
@@ -428,32 +652,67 @@ KeysInspection inspect_prod_keys(const std::string &keys_path) {
         info.problem = "\"" + nm + "\" is a folder, not a keys file. Choose your prod.keys file.";
         return info;
     }
+    if (!fs::is_regular_file(keys_path, ec) || ec) {
+        info.code = "keys_unreadable";
+        info.problem = "\"" + nm + "\" is not a regular file. Choose your prod.keys file.";
+        return info;
+    }
     const uint64_t sz = fs::file_size(keys_path, ec);
     if (ec || sz > kKeysMaxBytes) {
         info.code = "keys_not_keys";
         info.problem = "\"" + nm + "\" is too large to be a prod.keys file (expected a few KiB of text).";
         return info;
     }
+    if (sz == 0) {
+        info.code = "keys_not_keys";
+        info.problem = "\"" + nm + "\" is empty. Choose a complete prod.keys file.";
+        return info;
+    }
+
     std::ifstream in(keys_path, std::ios::binary);
     if (!in.is_open()) {
         info.code = "keys_unreadable";
         info.problem = "the keys file \"" + nm + "\" cannot be opened.";
         return info;
     }
-    std::string raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    in.close();
 
-    // Strip UTF-8 BOM if present; handle simple UTF-16LE/BE ASCII text cleanly too.
+    struct SecureStringGuard {
+        std::string &ref;
+        ~SecureStringGuard() { secure_zero_string(ref); }
+    };
+
+    std::string raw;
+    SecureStringGuard raw_guard{raw};
+    raw.resize(static_cast<size_t>(sz) + 1);
+    in.read(raw.data(), static_cast<std::streamsize>(raw.size()));
+    const std::streamsize got = in.gcount();
+    in.close();
+    if (got < 0) {
+        info.code = "keys_unreadable";
+        info.problem = "the keys file \"" + nm + "\" could not be read.";
+        return info;
+    }
+    if (static_cast<uint64_t>(got) > kKeysMaxBytes) {
+        info.code = "keys_not_keys";
+        info.problem = "\"" + nm + "\" is too large to be a prod.keys file (expected a few KiB of text).";
+        return info;
+    }
+    raw.resize(static_cast<size_t>(got));
+
+    // Decode UTF-8 (with optional BOM) or UTF-16LE/BE with BOM without retaining secrets.
     std::string text;
+    SecureStringGuard text_guard{text};
     if (raw.size() >= 2 && static_cast<unsigned char>(raw[0]) == 0xFF && static_cast<unsigned char>(raw[1]) == 0xFE) {
-        text.reserve(raw.size() / 2);
-        for (size_t i = 2; i + 1 < raw.size(); i += 2) {
-            if (raw[i + 1] == 0) text.push_back(raw[i]);
+        if (!decode_utf16_to_utf8(raw, true, text)) {
+            info.code = "keys_bad_line";
+            info.problem = "\"" + nm + "\" contains invalid or truncated UTF-16 data and is not a valid prod.keys file.";
+            return info;
         }
     } else if (raw.size() >= 2 && static_cast<unsigned char>(raw[0]) == 0xFE && static_cast<unsigned char>(raw[1]) == 0xFF) {
-        text.reserve(raw.size() / 2);
-        for (size_t i = 2; i + 1 < raw.size(); i += 2) {
-            if (raw[i] == 0) text.push_back(raw[i + 1]);
+        if (!decode_utf16_to_utf8(raw, false, text)) {
+            info.code = "keys_bad_line";
+            info.problem = "\"" + nm + "\" contains invalid or truncated UTF-16 data and is not a valid prod.keys file.";
+            return info;
         }
     } else {
         size_t start = 0;
@@ -465,32 +724,154 @@ KeysInspection inspect_prod_keys(const std::string &keys_path) {
         }
         text.assign(raw, start, std::string::npos);
     }
-    // Zero out raw key buffer immediately without dead-store elimination.
     secure_zero_string(raw);
 
-    static const std::regex kKeyLine(R"(^\s*([A-Za-z0-9_]+)\s*[=,]\s*([0-9A-Fa-f]*)\s*$)");
-    static const std::regex kTitleLine(R"(^\s*[0-9A-Fa-f]{32}\s*[=,|])");
-
+    // Bounded, linear-time O(N), zero-recursion parser (never uses std::regex on untrusted input).
+    // Allows valid UTF-8 in comments (# or ;) and long legitimate auxiliary hex values (<=4096 hex),
+    // while strictly validating required nstool keys and never logging or returning key contents.
     int title_lines = 0;
     size_t pos = 0;
+    size_t line_no = 0;
     while (pos <= text.size()) {
+        ++line_no;
         const size_t nl = text.find('\n', pos);
-        const size_t end = (nl == std::string::npos) ? text.size() : nl;
-        std::string line(text, pos, end - pos);
-        if (!line.empty() && line.back() == '\r') line.pop_back();
-        if (std::regex_search(line, kTitleLine)) {
-            ++title_lines;
-        } else {
-            std::smatch m;
-            if (std::regex_match(line, m, kKeyLine)) {
-                info.key_hex_lengths[to_lower(m[1].str())] = m[2].str().size();
+        size_t end = (nl == std::string::npos) ? text.size() : nl;
+        if (end > pos && text[end - 1] == '\r') --end;
+
+        const size_t line_len = end - pos;
+        if (line_len > kMaxKeysLineBytes) {
+            info.key_hex_lengths.clear();
+            info.code = "keys_bad_line";
+            info.problem = "Line " + std::to_string(line_no) + " of \"" + nm +
+                           "\" exceeds the maximum allowed length (" + std::to_string(kMaxKeysLineBytes) +
+                           " bytes). Choose a valid prod.keys text file.";
+            return info;
+        }
+
+        // Validate UTF-8 and reject NUL/control bytes across the whole line (including comments).
+        if (!is_valid_utf8_text_line(text, pos, end)) {
+            info.key_hex_lengths.clear();
+            info.code = "keys_bad_line";
+            info.problem = "Line " + std::to_string(line_no) + " of \"" + nm +
+                           "\" contains invalid UTF-8, NUL, or control characters. Choose a valid plain-text prod.keys file.";
+            return info;
+        }
+
+        size_t l = pos;
+        size_t r = end;
+        while (l < r && (text[l] == ' ' || text[l] == '\t')) ++l;
+        // Full-line '#' or ';' comments (may contain valid non-ASCII UTF-8) are safely ignored.
+        if (l < r && (text[l] == '#' || text[l] == ';')) {
+            if (nl == std::string::npos) break;
+            pos = nl + 1;
+            continue;
+        }
+        // Strip inline ';' comments (matching nstool's processResFile behavior).
+        const size_t semi = text.find(';', l);
+        if (semi != std::string::npos && semi < r) {
+            r = semi;
+        }
+        while (r > l && (text[r - 1] == ' ' || text[r - 1] == '\t')) --r;
+
+        if (l < r) {
+            // Check if this is a 32-hex title key entry (title.keys): <32hex> [=|,|'|'] <hex>
+            bool is_title = false;
+            if (r - l > 32) {
+                bool hex32 = true;
+                for (size_t i = 0; i < 32; ++i) {
+                    if (!std::isxdigit(static_cast<unsigned char>(text[l + i]))) {
+                        hex32 = false;
+                        break;
+                    }
+                }
+                if (hex32) {
+                    size_t p = l + 32;
+                    while (p < r && (text[p] == ' ' || text[p] == '\t')) ++p;
+                    if (p < r && (text[p] == '=' || text[p] == ',' || text[p] == '|')) {
+                        ++p;
+                        while (p < r && (text[p] == ' ' || text[p] == '\t')) ++p;
+                        bool val_ok = true;
+                        for (size_t q = p; q < r; ++q) {
+                            if (!std::isxdigit(static_cast<unsigned char>(text[q]))) {
+                                val_ok = false;
+                                break;
+                            }
+                        }
+                        if (val_ok) {
+                            is_title = true;
+                        }
+                    }
+                }
+            }
+
+            if (is_title) {
+                ++title_lines;
+            } else {
+                // Parse "<key_name> [=,] <hex_value>" (strictly ASCII key name and hex digits)
+                size_t p = l;
+                while (p < r && is_key_name_char(static_cast<unsigned char>(text[p]))) ++p;
+                const size_t name_len = p - l;
+                if (name_len == 0 || name_len > kMaxKeyNameBytes) {
+                    info.key_hex_lengths.clear();
+                    info.code = "keys_bad_line";
+                    info.problem = "Line " + std::to_string(line_no) + " of \"" + nm +
+                                   "\" is malformed (invalid key name). Use a clean prod.keys file.";
+                    return info;
+                }
+                size_t sep = p;
+                while (sep < r && (text[sep] == ' ' || text[sep] == '\t')) ++sep;
+                if (sep >= r || (text[sep] != '=' && text[sep] != ',')) {
+                    info.key_hex_lengths.clear();
+                    info.code = "keys_bad_line";
+                    info.problem = "Line " + std::to_string(line_no) + " of \"" + nm +
+                                   "\" is malformed (expected \"key_name = hex\"). Use a clean prod.keys file.";
+                    return info;
+                }
+                size_t val_start = sep + 1;
+                while (val_start < r && (text[val_start] == ' ' || text[val_start] == '\t')) ++val_start;
+                const size_t val_len = r - val_start;
+                if (val_len > kMaxKeyHexBytes) {
+                    info.key_hex_lengths.clear();
+                    info.code = "keys_bad_line";
+                    info.problem = "Line " + std::to_string(line_no) + " of \"" + nm +
+                                   "\" has an implausibly long key value. Use a clean prod.keys file.";
+                    return info;
+                }
+                for (size_t q = val_start; q < r; ++q) {
+                    if (!std::isxdigit(static_cast<unsigned char>(text[q]))) {
+                        info.key_hex_lengths.clear();
+                        info.code = "keys_bad_line";
+                        info.problem = "Line " + std::to_string(line_no) + " of \"" + nm +
+                                       "\" contains non-hexadecimal characters in a key value. Use a clean prod.keys file.";
+                        return info;
+                    }
+                }
+                std::string kname = to_lower(text.substr(l, name_len));
+                const size_t req_len = required_key_expected_hex_len(kname);
+                if (req_len > 0) {
+                    if (val_len != req_len) {
+                        info.key_hex_lengths.clear();
+                        info.code = "keys_bad_line";
+                        info.problem = "Line " + std::to_string(line_no) + " of \"" + nm +
+                                       "\": required key \"" + kname + "\" has invalid length (expected " +
+                                       std::to_string(req_len) + " hex characters).";
+                        return info;
+                    }
+                    if (info.key_hex_lengths.find(kname) != info.key_hex_lengths.end()) {
+                        info.key_hex_lengths.clear();
+                        info.code = "keys_bad_line";
+                        info.problem = "Line " + std::to_string(line_no) + " of \"" + nm +
+                                       "\": duplicate definition for required key \"" + kname + "\".";
+                        return info;
+                    }
+                }
+                info.key_hex_lengths[std::move(kname)] = val_len;
             }
         }
-        secure_zero_string(line);
+
         if (nl == std::string::npos) break;
         pos = nl + 1;
     }
-    secure_zero_string(text);
 
     if (info.key_hex_lengths.empty()) {
         info.code = "keys_not_keys";
@@ -523,12 +904,32 @@ NstoolDiagnosis diagnose_nstool_error(const std::string &output, const std::stri
     d.scrubbed_reason = scrub_tool_output(output, 360);
     const std::string kn = keys ? ("\"" + fs::path(keys->path).filename().string() + "\"") : "you chose";
 
-    std::smatch m;
-    if (std::regex_search(output, m, std::regex(R"re(Key:\s*"([A-Za-z0-9_]+)"\s*has incorrect length)re"))) {
-        d.code = "keys_bad_line";
-        d.user_message = "One line of " + kn + " has an invalid key length (\"" + m[1].str() +
-                         "\"). Fix that entry or use a clean copy of your own prod.keys.";
-        return d;
+    // Parse: Key: "<name>" has incorrect length (linear scan, no regex)
+    {
+        const size_t kp = output.find("Key:");
+        if (kp != std::string::npos) {
+            size_t p = kp + 4;
+            while (p < output.size() && std::isspace(static_cast<unsigned char>(output[p]))) ++p;
+            if (p < output.size() && output[p] == '"') {
+                ++p;
+                const size_t name_start = p;
+                while (p < output.size() && is_key_name_char(static_cast<unsigned char>(output[p])) &&
+                       (p - name_start) <= kMaxKeyNameBytes) {
+                    ++p;
+                }
+                if (p > name_start && p < output.size() && output[p] == '"') {
+                    const std::string bad_key = output.substr(name_start, p - name_start);
+                    size_t q = p + 1;
+                    while (q < output.size() && std::isspace(static_cast<unsigned char>(output[q]))) ++q;
+                    if (output.compare(q, 20, "has incorrect length") == 0) {
+                        d.code = "keys_bad_line";
+                        d.user_message = "One line of " + kn + " has an invalid key length (\"" + bad_key +
+                                         "\"). Fix that entry or use a clean copy of your own prod.keys.";
+                        return d;
+                    }
+                }
+            }
+        }
     }
     if (output.find("Failed to load NCA Header Key") != std::string::npos) {
         if (keys && !keys->ok()) {
@@ -546,9 +947,16 @@ NstoolDiagnosis diagnose_nstool_error(const std::string &output, const std::stri
         return d;
     }
     int key_idx = -1;
-    if (std::regex_search(output, m, std::regex(R"(Key Generation:\s*(\d+))"))) {
-        const int gen = std::atoi(m[1].str().c_str());
-        key_idx = std::max(0, gen - 1);
+    {
+        const size_t gp = output.find("Key Generation:");
+        if (gp != std::string::npos) {
+            size_t p = gp + 15;
+            while (p < output.size() && std::isspace(static_cast<unsigned char>(output[p]))) ++p;
+            if (p < output.size() && std::isdigit(static_cast<unsigned char>(output[p]))) {
+                const int gen = std::atoi(output.c_str() + p);
+                key_idx = std::max(0, gen - 1);
+            }
+        }
     }
     const bool rights = output.find("RightsId:") != std::string::npos;
     if (output.find("Key was not determined") != std::string::npos) {
@@ -598,29 +1006,128 @@ NstoolDiagnosis diagnose_nstool_error(const std::string &output, const std::stri
 
 CnmtTitleInfo parse_cnmt_text(const std::string &text) {
     CnmtTitleInfo info;
-    std::smatch m;
-    if (std::regex_search(text, m, std::regex(R"(Version:\s+\S+\s+\(v(\d+)\))"))) {
-        info.version = static_cast<uint32_t>(std::strtoul(m[1].str().c_str(), nullptr, 10));
-        info.has_version = true;
+    auto skip_ws = [&](size_t &p) {
+        while (p < text.size() && std::isspace(static_cast<unsigned char>(text[p]))) ++p;
+    };
+    auto skip_hws = [&](size_t &p) {
+        while (p < text.size() && (text[p] == ' ' || text[p] == '\t')) ++p;
+    };
+    auto read_word = [&](size_t &p) -> std::string {
+        const size_t s = p;
+        while (p < text.size() && is_key_name_char(static_cast<unsigned char>(text[p]))) ++p;
+        return text.substr(s, p - s);
+    };
+    auto read_hex = [&](size_t &p) -> std::string {
+        const size_t s = p;
+        while (p < text.size() && std::isxdigit(static_cast<unsigned char>(text[p]))) ++p;
+        return text.substr(s, p - s);
+    };
+    auto read_digits = [&](size_t &p) -> std::string {
+        const size_t s = p;
+        while (p < text.size() && std::isdigit(static_cast<unsigned char>(text[p]))) ++p;
+        return text.substr(s, p - s);
+    };
+
+    // Version: <tok> (v<digits>)
+    {
+        size_t pos = 0;
+        while ((pos = text.find("Version:", pos)) != std::string::npos) {
+            size_t p = pos + 8;
+            skip_hws(p);
+            while (p < text.size() && !std::isspace(static_cast<unsigned char>(text[p]))) ++p;
+            skip_hws(p);
+            if (p + 2 < text.size() && text[p] == '(' && text[p + 1] == 'v') {
+                p += 2;
+                const std::string digs = read_digits(p);
+                if (!digs.empty() && p < text.size() && text[p] == ')') {
+                    info.version = static_cast<uint32_t>(std::strtoul(digs.c_str(), nullptr, 10));
+                    info.has_version = true;
+                    break;
+                }
+            }
+            pos += 8;
+        }
     }
-    if (std::regex_search(text, m, std::regex(R"(TitleId:\s+0x([0-9a-fA-F]+))"))) {
-        info.title_id = to_lower(m[1].str());
+
+    // TitleId: 0x<hex>
+    {
+        size_t pos = 0;
+        while ((pos = text.find("TitleId:", pos)) != std::string::npos) {
+            size_t p = pos + 8;
+            skip_hws(p);
+            if (p + 2 < text.size() && text[p] == '0' && (text[p + 1] == 'x' || text[p + 1] == 'X')) {
+                p += 2;
+                const std::string hex = read_hex(p);
+                if (!hex.empty()) {
+                    info.title_id = to_lower(hex);
+                    break;
+                }
+            }
+            pos += 8;
+        }
     }
-    if (std::regex_search(text, m, std::regex(R"(Type:\s+(\w+)\s*\(\d+\)\s*\n\s*Attributes)"))) {
-        info.meta_type = m[1].str();
+
+    // Type: <word> (<digits>) -> either meta_type (followed by Attributes) or content entry (Id/Size/Hash)
+    {
+        size_t pos = 0;
+        while ((pos = text.find("Type:", pos)) != std::string::npos) {
+            size_t p = pos + 5;
+            skip_hws(p);
+            const std::string kind = read_word(p);
+            skip_hws(p);
+            if (kind.empty() || p >= text.size() || text[p] != '(') {
+                pos += 5;
+                continue;
+            }
+            ++p;
+            const std::string num = read_digits(p);
+            if (num.empty() || p >= text.size() || text[p] != ')') {
+                pos += 5;
+                continue;
+            }
+            ++p;
+            skip_ws(p);
+
+            if (info.meta_type.empty() && text.compare(p, 10, "Attributes") == 0) {
+                info.meta_type = kind;
+                pos = p;
+                continue;
+            }
+
+            if (text.compare(p, 3, "Id:") == 0) {
+                p += 3;
+                skip_ws(p);
+                const std::string cid = read_hex(p);
+                skip_ws(p);
+                if (cid.size() == 32 && text.compare(p, 5, "Size:") == 0) {
+                    p += 5;
+                    skip_ws(p);
+                    if (p + 2 < text.size() && text[p] == '0' && (text[p + 1] == 'x' || text[p + 1] == 'X')) {
+                        p += 2;
+                        const std::string sz_hex = read_hex(p);
+                        skip_ws(p);
+                        if (!sz_hex.empty() && text.compare(p, 5, "Hash:") == 0) {
+                            p += 5;
+                            skip_ws(p);
+                            const std::string sha = read_hex(p);
+                            if (sha.size() == 64) {
+                                CnmtContentEntry ce;
+                                ce.type = kind;
+                                ce.id = to_lower(cid);
+                                ce.size = std::strtoull(sz_hex.c_str(), nullptr, 16);
+                                ce.sha256 = to_lower(sha);
+                                info.contents.push_back(std::move(ce));
+                                pos = p;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+            pos += 5;
+        }
     }
-    const std::regex content_re(
-        R"(Type:\s+(\w+)\s*\(\d+\)\s+Id:\s+([0-9a-fA-F]{32})\s+Size:\s+0x([0-9a-fA-F]+)\s+Hash:\s+([0-9a-fA-F]{64}))");
-    auto it = std::sregex_iterator(text.begin(), text.end(), content_re);
-    auto end = std::sregex_iterator();
-    for (; it != end; ++it) {
-        CnmtContentEntry ce;
-        ce.type = (*it)[1].str();
-        ce.id = to_lower((*it)[2].str());
-        ce.size = std::strtoull((*it)[3].str().c_str(), nullptr, 16);
-        ce.sha256 = to_lower((*it)[4].str());
-        info.contents.push_back(std::move(ce));
-    }
+
     return info;
 }
 
@@ -809,12 +1316,31 @@ bool identify_dump_files(GameSourceScan &scan,
         dump.scrubbed_reason.clear();
 
         std::string cerr;
+        FileStatIdentity st_before, st_after;
+        if (!capture_file_stat(dump.path, st_before, cerr)) {
+            dump.error = cerr;
+            dump.error_code = "container";
+            if (log) log(dump.name + ": " + cerr);
+            continue;
+        }
         if (!read_container_members(dump.path, dump.members, cerr)) {
             dump.error = cerr;
             dump.error_code = "container";
             if (log) log(dump.name + ": " + cerr);
             continue;
         }
+        if (!capture_file_stat(dump.path, st_after, cerr) || st_after != st_before) {
+            dump.error = dump.name + " changed on disk while scanning its file table.";
+            dump.error_code = "container";
+            if (log) log(dump.error);
+            continue;
+        }
+        dump.dev = st_before.dev;
+        dump.ino = st_before.ino;
+        dump.size = st_before.size;
+        dump.mtime_sec = st_before.mtime_sec;
+        dump.mtime_nsec = st_before.mtime_nsec;
+        dump.has_stat = true;
 
         fs::remove_all(work, ec);
         fs::create_directories(work, ec);
@@ -881,6 +1407,7 @@ bool identify_dump_files(GameSourceScan &scan,
             const fs::path part0 = work / (cname + ".d");
             fs::remove_all(part0, ec);
             std::vector<std::string> args;
+            args.push_back("--verify");
             if (!tik_path.empty()) {
                 args.push_back("--tik");
                 args.push_back(tik_path);
@@ -898,6 +1425,9 @@ bool identify_dump_files(GameSourceScan &scan,
                 dump.error_code = "nstool";
                 return false;
             }
+            if (out_txt.find("Signature: FAIL") != std::string::npos && log) {
+                log(dump.name + ": nstool reported NCA header signature warning (" + scrub_tool_output(out_txt, 220) + ")");
+            }
 
             fs::path cnmt_file;
             if (fs::is_directory(part0, ec)) {
@@ -908,7 +1438,7 @@ bool identify_dump_files(GameSourceScan &scan,
                     }
                 }
             }
-            if (rc != 0 || cnmt_file.empty()) {
+            if (rc != 0 || cnmt_file.empty() || out_txt.find("failed hash verification") != std::string::npos) {
                 const auto diag = diagnose_nstool_error(out_txt, dump.name, &keys, !tik_path.empty());
                 dump.error = diag.user_message;
                 dump.error_code = diag.code;
@@ -1021,6 +1551,13 @@ bool pick_v201_dump_plan(const GameSourceScan &scan, DumpExtractionPlan &plan_ou
     if (!bprog || !pprog) {
         return fail("The selected game dumps are missing their Program NCA entries.", "damaged");
     }
+    std::string cnmt_err;
+    if (!validate_cnmt_program_entry(*bprog, "Base game", cnmt_err)) {
+        return fail(cnmt_err, "damaged");
+    }
+    if (!validate_cnmt_program_entry(*pprog, "Update 2.0.1", cnmt_err)) {
+        return fail(cnmt_err, "damaged");
+    }
 
     plan_out = DumpExtractionPlan{};
     plan_out.base_dump = *chosen_base->dump;
@@ -1045,6 +1582,26 @@ bool extract_dump_plan(const DumpExtractionPlan &plan,
                        bool *cancelled_out) {
     out = DumpExtractOutput{};
     if (cancelled_out) *cancelled_out = false;
+
+    if (!validate_cnmt_program_entry(plan.base_program_nca, "Base game", err)) {
+        return false;
+    }
+    if (!validate_cnmt_program_entry(plan.patch_program_nca, "Update 2.0.1", err)) {
+        return false;
+    }
+
+    // Revalidate source container file identities and reparse tables fresh so stale offsets are never used.
+    ContainerMemberMap fresh_patch_members;
+    FileStatIdentity patch_stat;
+    if (!revalidate_and_reparse_dump(plan.patch_dump, fresh_patch_members, patch_stat, err)) {
+        return false;
+    }
+    ContainerMemberMap fresh_base_members;
+    FileStatIdentity base_stat;
+    if (!revalidate_and_reparse_dump(plan.base_dump, fresh_base_members, base_stat, err)) {
+        return false;
+    }
+
     std::error_code ec;
     const fs::path dst(dest_stage_dir);
     const fs::path scratch(scratch_dir);
@@ -1073,10 +1630,20 @@ bool extract_dump_plan(const DumpExtractionPlan &plan,
         err = "update dump has an unsafe Program NCA name";
         return false;
     }
-    const ContainerMember *pmem = find_member_ci(plan.patch_dump.members, pnca_name);
+    const ContainerMember *pmem = find_member_ci(fresh_patch_members, pnca_name);
     if (!pmem) {
         err = "update dump is missing Program NCA \"" + pnca_name + "\"";
         return false;
+    }
+    if (pmem->size != plan.patch_program_nca.size) {
+        err = "update dump Program NCA \"" + pnca_name + "\" size does not match CNMT metadata (damaged or modified dump).";
+        return false;
+    }
+    if (const ContainerMember *orig_pmem = find_member_ci(plan.patch_dump.members, pnca_name)) {
+        if (orig_pmem->offset != pmem->offset || orig_pmem->size != pmem->size) {
+            err = "update dump file table changed since validation; please re-validate before preparing.";
+            return false;
+        }
     }
     if (log) log("Copying update program data (" + pnca_name + ")...");
     const fs::path pnca_dst = scratch / pnca_name;
@@ -1090,6 +1657,21 @@ bool extract_dump_plan(const DumpExtractionPlan &plan,
             cancel_flag, cancelled_out)) {
         return false;
     }
+    {
+        FileStatIdentity patch_after;
+        if (!capture_file_stat(plan.patch_dump.path, patch_after, err) || patch_after != patch_stat) {
+            err = "Source container \"" + plan.patch_dump.name + "\" changed during extraction; please re-validate and retry.";
+            return false;
+        }
+    }
+    const std::string got_patch_sha = to_lower(out.update_program_nca_sha256);
+    const std::string want_patch_sha = to_lower(plan.patch_program_nca.sha256);
+    const std::string want_patch_id = to_lower(plan.patch_program_nca.id);
+    if (got_patch_sha != want_patch_sha || got_patch_sha.compare(0, 32, want_patch_id) != 0) {
+        err = "Update Program NCA \"" + pnca_name + "\" failed SHA-256 verification against CNMT metadata (damaged or modified dump).";
+        if (log) log(err);
+        return false;
+    }
 
     std::string ptik_dst, btik_dst;
     if (!plan.patch_title.tik_name.empty()) {
@@ -1097,7 +1679,7 @@ bool extract_dump_plan(const DumpExtractionPlan &plan,
             err = "update dump has an unsafe ticket filename";
             return false;
         }
-        if (const ContainerMember *tm = find_member_ci(plan.patch_dump.members, plan.patch_title.tik_name)) {
+        if (const ContainerMember *tm = find_member_ci(fresh_patch_members, plan.patch_title.tik_name)) {
             ptik_dst = (scratch / ("patch_" + plan.patch_title.tik_name)).string();
             if (!copy_container_member(plan.patch_dump.path, tm->offset, tm->size, ptik_dst,
                                        err, false, nullptr, nullptr, cancel_flag, cancelled_out)) {
@@ -1110,7 +1692,7 @@ bool extract_dump_plan(const DumpExtractionPlan &plan,
             err = "base dump has an unsafe ticket filename";
             return false;
         }
-        if (const ContainerMember *tm = find_member_ci(plan.base_dump.members, plan.base_title.tik_name)) {
+        if (const ContainerMember *tm = find_member_ci(fresh_base_members, plan.base_title.tik_name)) {
             btik_dst = (scratch / ("base_" + plan.base_title.tik_name)).string();
             if (!copy_container_member(plan.base_dump.path, tm->offset, tm->size, btik_dst,
                                        err, false, nullptr, nullptr, cancel_flag, cancelled_out)) {
@@ -1125,6 +1707,7 @@ bool extract_dump_plan(const DumpExtractionPlan &plan,
     fs::remove_all(exefs, ec);
     {
         std::vector<std::string> args;
+        args.push_back("--verify");
         if (!ptik_dst.empty()) { args.push_back("--tik"); args.push_back(ptik_dst); }
         args.push_back("--part0");
         args.push_back(exefs.string());
@@ -1134,7 +1717,11 @@ bool extract_dump_plan(const DumpExtractionPlan &plan,
         if (!run_nstool_cancellable(nstool_bin, keys.path, args, rc, n_out, err, cancel_flag, cancelled_out)) {
             return false;
         }
-        if (rc != 0 || !fs::is_regular_file(exefs / "main", ec) || !fs::is_regular_file(exefs / "sdk", ec)) {
+        if (n_out.find("Signature: FAIL") != std::string::npos && log) {
+            log("Note: nstool reported NCA header signature warning on update NCA (" + scrub_tool_output(n_out, 220) + ")");
+        }
+        if (rc != 0 || n_out.find("failed hash verification") != std::string::npos ||
+            !fs::is_regular_file(exefs / "main", ec) || !fs::is_regular_file(exefs / "sdk", ec)) {
             const auto diag = diagnose_nstool_error(n_out, plan.patch_dump.name, &keys, !ptik_dst.empty());
             err = diag.user_message;
             if (log) log("ExeFS extraction failed: " + diag.scrubbed_reason);
@@ -1149,10 +1736,20 @@ bool extract_dump_plan(const DumpExtractionPlan &plan,
         err = "base dump has an unsafe Program NCA name";
         return false;
     }
-    const ContainerMember *bmem = find_member_ci(plan.base_dump.members, bnca_name);
+    const ContainerMember *bmem = find_member_ci(fresh_base_members, bnca_name);
     if (!bmem) {
         err = "base dump is missing Program NCA \"" + bnca_name + "\"";
         return false;
+    }
+    if (bmem->size != plan.base_program_nca.size) {
+        err = "base dump Program NCA \"" + bnca_name + "\" size does not match CNMT metadata (damaged or modified dump).";
+        return false;
+    }
+    if (const ContainerMember *orig_bmem = find_member_ci(plan.base_dump.members, bnca_name)) {
+        if (orig_bmem->offset != bmem->offset || orig_bmem->size != bmem->size) {
+            err = "base dump file table changed since validation; please re-validate before preparing.";
+            return false;
+        }
     }
     if (log) log("Copying base game data (" + bnca_name + ")...");
     const fs::path bnca_dst = scratch / bnca_name;
@@ -1166,6 +1763,21 @@ bool extract_dump_plan(const DumpExtractionPlan &plan,
             cancel_flag, cancelled_out)) {
         return false;
     }
+    {
+        FileStatIdentity base_after;
+        if (!capture_file_stat(plan.base_dump.path, base_after, err) || base_after != base_stat) {
+            err = "Source container \"" + plan.base_dump.name + "\" changed during extraction; please re-validate and retry.";
+            return false;
+        }
+    }
+    const std::string got_base_sha = to_lower(out.base_program_nca_sha256);
+    const std::string want_base_sha = to_lower(plan.base_program_nca.sha256);
+    const std::string want_base_id = to_lower(plan.base_program_nca.id);
+    if (got_base_sha != want_base_sha || got_base_sha.compare(0, 32, want_base_id) != 0) {
+        err = "Base Program NCA \"" + bnca_name + "\" failed SHA-256 verification against CNMT metadata (damaged or modified dump).";
+        if (log) log(err);
+        return false;
+    }
 
     // 4. Extract BKTR-patched RomFS (65% -> 100%)
     report(0.68, "Extracting patched game assets (RomFS)");
@@ -1173,6 +1785,7 @@ bool extract_dump_plan(const DumpExtractionPlan &plan,
     fs::remove_all(romfs, ec);
     {
         std::vector<std::string> args;
+        args.push_back("--verify");
         if (!ptik_dst.empty()) { args.push_back("--tik"); args.push_back(ptik_dst); }
         if (!btik_dst.empty()) { args.push_back("--tik"); args.push_back(btik_dst); }
         args.push_back("--basenca");
@@ -1185,7 +1798,10 @@ bool extract_dump_plan(const DumpExtractionPlan &plan,
         if (!run_nstool_cancellable(nstool_bin, keys.path, args, rc, n_out, err, cancel_flag, cancelled_out)) {
             return false;
         }
-        if (rc != 0 || !dir_has_any_entry(romfs)) {
+        if (n_out.find("Signature: FAIL") != std::string::npos && log) {
+            log("Note: nstool reported NCA header signature warning during RomFS extraction (" + scrub_tool_output(n_out, 220) + ")");
+        }
+        if (rc != 0 || n_out.find("failed hash verification") != std::string::npos || !dir_has_any_entry(romfs)) {
             const auto diag = diagnose_nstool_error(n_out, plan.base_dump.name + " / " + plan.patch_dump.name,
                                                     &keys, !ptik_dst.empty() || !btik_dst.empty());
             err = diag.user_message;

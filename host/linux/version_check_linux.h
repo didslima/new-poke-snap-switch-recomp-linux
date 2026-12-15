@@ -4,7 +4,9 @@
 // Build IDs, SHA-256 digests, and hashed RomFS sentinel paths (never game asset names or content).
 #pragma once
 
+#include <atomic>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -50,7 +52,26 @@ struct RomfsCheckResult {
     bool ok = false;
     std::string resolved_root;
     uint64_t file_count = 0;
+    uint64_t total_bytes = 0;
     std::string listing_sha256;
+    std::vector<std::string> problems;
+};
+
+struct RomfsContentEntry {
+    std::string rel_path;
+    uint64_t size = 0;
+    std::string sha256;
+};
+
+struct RomfsContentManifestResult {
+    bool ok = false;
+    bool cancelled = false;
+    std::string resolved_root;
+    uint64_t file_count = 0;
+    uint64_t total_bytes = 0;
+    std::string listing_sha256;
+    std::string content_sha256;
+    std::vector<RomfsContentEntry> entries;
     std::vector<std::string> problems;
 };
 
@@ -58,6 +79,8 @@ struct GameVersionCheckResult {
     bool ok = false;
     std::string game_version;
     std::string resolved_romfs;
+    uint64_t romfs_file_count = 0;
+    uint64_t romfs_total_bytes = 0;
     std::string main_image_sha256;
     std::string sdk_image_sha256;
     std::string romfs_listing_sha256;
@@ -88,5 +111,29 @@ GameVersionCheckResult check_game_version_all(const std::string &main_nso_path,
                                               const std::string &sdk_nso_path,
                                               const std::string &romfs_path,
                                               const VersionTable &table = default_v201_version_table());
+
+// Computes a full content-integrity manifest (sorted rel_path + size + per-file SHA-256)
+// across every regular file in the RomFS tree, supporting progress reporting and cancellation.
+RomfsContentManifestResult compute_romfs_content_manifest(
+    const std::string &path,
+    const std::function<void(uint64_t done_bytes, uint64_t total_bytes, uint64_t done_files, uint64_t total_files)> &progress = nullptr,
+    const std::atomic<bool> *cancel_flag = nullptr);
+
+// Serializes sorted RomfsContentEntry records to deterministic TSV ("rel_path\tsize\tsha256\n").
+// The SHA-256 of the returned string equals the manifest's `content_sha256`.
+std::string serialize_romfs_content_manifest(const std::vector<RomfsContentEntry> &entries);
+
+// Parses and validates a serialized RomFS content manifest TSV, also returning its SHA-256 digest.
+bool parse_romfs_content_manifest(const std::string &text,
+                                  std::vector<RomfsContentEntry> &entries_out,
+                                  std::string &content_sha256_out,
+                                  std::string &err);
+
+// Verifies every file in `path` against `expected_entries` and `expected_content_sha256`,
+// detecting missing files, extra files, resized files, and same-size content modifications.
+RomfsContentManifestResult verify_romfs_content_manifest(const std::string &path,
+                                                         const std::vector<RomfsContentEntry> &expected_entries,
+                                                         const std::string &expected_content_sha256,
+                                                         const std::atomic<bool> *cancel_flag = nullptr);
 
 } // namespace snap_linux

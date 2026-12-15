@@ -492,41 +492,51 @@ int main() {
     }
 
     // -------------------------------------------------------------------------
-    // 5. End-to-end mock nstool dump extraction + cancellation + resume from cache
+    // 5. End-to-end mock nstool dump extraction + cancellation + resume from cache + F1 integrity checks
     // -------------------------------------------------------------------------
     {
         const fs::path dump_dir = base / "dump_folder";
-        const std::string base_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-        const std::string patch_id = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        const std::vector<uint8_t> base_nca_bytes(4096, 0x42);
+        const std::vector<uint8_t> patch_nca_bytes(2048, 0x55);
+        const std::string base_nca_sha = snap_util::sha256_hex(base_nca_bytes.data(), base_nca_bytes.size());
+        const std::string patch_nca_sha = snap_util::sha256_hex(patch_nca_bytes.data(), patch_nca_bytes.size());
+        const std::string base_id = base_nca_sha.substr(0, 32);
+        const std::string patch_id = patch_nca_sha.substr(0, 32);
         write_bytes(dump_dir / "base.xci", make_xci({
             {"base.cnmt.nca", {'B', 'C', 'N', 'M', 'T'}},
-            {base_id + ".nca", std::vector<uint8_t>(4096, 0x42)},
+            {base_id + ".nca", base_nca_bytes},
         }, {}));
         write_bytes(dump_dir / "update_201.nsp", make_pfs0({
             {"patch.cnmt.nca", {'P', 'C', 'N', 'M', 'T'}},
-            {patch_id + ".nca", std::vector<uint8_t>(2048, 0x55)},
+            {patch_id + ".nca", patch_nca_bytes},
             {"0100f4300bf2c800.tik", {'T', 'I', 'K'}},
         }));
         write_text(dump_dir / "prod.keys",
                    "header_key = 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"
                    "master_key_00 = 0123456789abcdef0123456789abcdef\n");
 
-        // Create mock nstool script that speaks nstool's CLI for CNMT, --part0, and --basenca/--part1
+        // Create mock nstool script that speaks nstool's CLI for CNMT, --verify, --part0, and --basenca/--part1
         const fs::path mock_nstool = base / "mock_nstool.sh";
+        const fs::path verify_marker = base / "nstool_saw_verify.txt";
         std::string script = "#!/usr/bin/env bash\nset -euo pipefail\n";
         script += "MAIN_SRC='" + main_nso.string() + "'\n";
         script += "SDK_SRC='" + sdk_nso.string() + "'\n";
         script += "ROMFS_SRC='" + romfs_dir.string() + "'\n";
         script += "BASE_ID='" + base_id + "'\n";
+        script += "BASE_SHA='" + base_nca_sha + "'\n";
         script += "PATCH_ID='" + patch_id + "'\n";
+        script += "PATCH_SHA='" + patch_nca_sha + "'\n";
+        script += "VERIFY_MARKER='" + verify_marker.string() + "'\n";
         script += R"(
 PART0=""
 PART1=""
 TYPE=""
 BASENCA=""
 INPUT=""
+SAW_VERIFY=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    -y|--verify) SAW_VERIFY=1; shift ;;
     -k|--tik) shift 2 ;;
     --part0) PART0="$2"; shift 2 ;;
     --part1) PART1="$2"; shift 2 ;;
@@ -535,6 +545,9 @@ while [[ $# -gt 0 ]]; do
     *) INPUT="$1"; shift ;;
   esac
 done
+if [[ "$SAW_VERIFY" == "1" ]]; then
+  echo "verified" >> "$VERIFY_MARKER"
+fi
 if [[ "$TYPE" == "cnmt" ]]; then
   cat "$INPUT"
   exit 0
@@ -550,7 +563,7 @@ Type: Application (128)
 Type: Program (1)
   Id: ${BASE_ID}
   Size: 0x1000
-  Hash: 1111111111111111111111111111111111111111111111111111111111111111
+  Hash: ${BASE_SHA}
 EOF
     exit 0
   elif [[ "$INPUT" == *"patch.cnmt.nca" ]]; then
@@ -562,7 +575,7 @@ Type: Patch (129)
 Type: Program (1)
   Id: ${PATCH_ID}
   Size: 0x800
-  Hash: 2222222222222222222222222222222222222222222222222222222222222222
+  Hash: ${PATCH_SHA}
 EOF
     exit 0
   else
@@ -589,6 +602,7 @@ exit 1
         CHECK(val.has_dump_plan);
         CHECK(val.base_dump_name == "base.xci");
         CHECK(val.patch_dump_name == "update_201.nsp");
+        CHECK(fs::exists(verify_marker));
 
         // Cancel immediately before starting -> must fail cleanly as Cancelled and NOT create active.json
         std::atomic<bool> cancel_now{true};
@@ -614,15 +628,17 @@ exit 1
         // M5: Uppercase NCA filenames inside NSP/XCI must still resolve cleanly (case-insensitive NCA lookup)
         {
             const fs::path upper_dir = base / "dump_upper";
-            const std::string up_base = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
-            const std::string up_patch = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
+            std::string up_base = base_id;
+            std::string up_patch = patch_id;
+            for (char &c : up_base) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+            for (char &c : up_patch) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
             write_bytes(upper_dir / "base.xci", make_xci({
                 {"BASE.CNMT.NCA", {'B', 'C', 'N', 'M', 'T'}},
-                {up_base + ".NCA", std::vector<uint8_t>(4096, 0x42)},
+                {up_base + ".NCA", base_nca_bytes},
             }, {}));
             write_bytes(upper_dir / "update_201.nsp", make_pfs0({
                 {"PATCH.CNMT.NCA", {'P', 'C', 'N', 'M', 'T'}},
-                {up_patch + ".NCA", std::vector<uint8_t>(2048, 0x55)},
+                {up_patch + ".NCA", patch_nca_bytes},
                 {"0100F4300BF2C800.TIK", {'T', 'I', 'K'}},
             }));
             write_text(upper_dir / "prod.keys",
@@ -850,6 +866,654 @@ exit 1
             bad_path_m.main_elf = rogue_elf.string();
             CHECK(snap_linux::write_active_cache_manifest(m2_cache.string(), bad_path_m, werr));
             CHECK(!snap_linux::fast_check_active_cache(m2_cache.string(), vtable).ok);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 7. Audit Remediation Regression Tests (F1, F2, F4)
+    // -------------------------------------------------------------------------
+
+    // F1: CNMT/NCA hash & ID prefix verification, TOCTOU container replacement, RomFS same-size & missing/extra checks
+    {
+        const std::vector<uint8_t> base_nca(4096, 0x42);
+        const std::vector<uint8_t> patch_nca(2048, 0x55);
+        const std::string base_sha = snap_util::sha256_hex(base_nca.data(), base_nca.size());
+        const std::string patch_sha = snap_util::sha256_hex(patch_nca.data(), patch_nca.size());
+        const std::string base_id = base_sha.substr(0, 32);
+        const std::string patch_id = patch_sha.substr(0, 32);
+
+        auto write_mock_nstool = [&](const fs::path &p, const std::string &cnmt_base_id, const std::string &cnmt_base_sha,
+                                     const std::string &cnmt_patch_id, const std::string &cnmt_patch_sha) {
+            std::string s = "#!/usr/bin/env bash\nset -euo pipefail\n";
+            s += "MAIN_SRC='" + main_nso.string() + "'\n";
+            s += "SDK_SRC='" + sdk_nso.string() + "'\n";
+            s += "ROMFS_SRC='" + romfs_dir.string() + "'\n";
+            s += "B_ID='" + cnmt_base_id + "'\nB_SHA='" + cnmt_base_sha + "'\n";
+            s += "P_ID='" + cnmt_patch_id + "'\nP_SHA='" + cnmt_patch_sha + "'\n";
+            s += R"(
+PART0=""; PART1=""; TYPE=""; BASENCA=""; INPUT=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -y|--verify) shift ;;
+    -k|--tik) shift 2 ;;
+    --part0) PART0="$2"; shift 2 ;;
+    --part1) PART1="$2"; shift 2 ;;
+    --basenca) BASENCA="$2"; shift 2 ;;
+    -t) TYPE="$2"; shift 2 ;;
+    *) INPUT="$1"; shift ;;
+  esac
+done
+if [[ "$TYPE" == "cnmt" ]]; then cat "$INPUT"; exit 0; fi
+if [[ -n "$PART0" ]]; then
+  mkdir -p "$PART0"
+  if [[ "$INPUT" == *"base.cnmt.nca" ]]; then
+    printf 'TitleId: 0x0100f4300bf2c000\nVersion: 1.0.0 (v0)\nType: Application (128)\n  Attributes: 0\nType: Program (1)\n  Id: %s\n  Size: 0x1000\n  Hash: %s\n' "$B_ID" "$B_SHA" > "$PART0/base.cnmt"
+    exit 0
+  elif [[ "$INPUT" == *"patch.cnmt.nca" ]]; then
+    printf 'TitleId: 0x0100f4300bf2c800\nVersion: 2.0.1 (v262144)\nType: Patch (129)\n  Attributes: 0\nType: Program (1)\n  Id: %s\n  Size: 0x800\n  Hash: %s\n' "$P_ID" "$P_SHA" > "$PART0/patch.cnmt"
+    exit 0
+  else
+    cp "$MAIN_SRC" "$PART0/main"; cp "$SDK_SRC" "$PART0/sdk"; exit 0
+  fi
+fi
+if [[ -n "$PART1" && -n "$BASENCA" ]]; then mkdir -p "$PART1"; cp -a "$ROMFS_SRC/." "$PART1/"; exit 0; fi
+exit 1
+)";
+            write_text(p, s);
+            ::chmod(p.c_str(), 0755);
+        };
+
+        // F1a: Incorrect NCA ID / CNMT hash prefix relationship MUST fail validation & extraction
+        {
+            const fs::path bad_id_dir = base / "f1_bad_id";
+            write_bytes(bad_id_dir / "base.xci", make_xci({{"base.cnmt.nca", {'B'}}, {base_id + ".nca", base_nca}}, {}));
+            write_bytes(bad_id_dir / "update.nsp", make_pfs0({{"patch.cnmt.nca", {'P'}}, {patch_id + ".nca", patch_nca}}));
+            write_text(bad_id_dir / "prod.keys", "header_key = 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n");
+            const fs::path mock_bad_id = base / "f1_mock_bad_id.sh";
+            // Hash does NOT start with patch_id!
+            std::string mismatched_sha = patch_sha;
+            mismatched_sha[0] = (mismatched_sha[0] == 'a') ? 'b' : 'a';
+            write_mock_nstool(mock_bad_id, base_id, base_sha, patch_id, mismatched_sha);
+            setenv("SNAP_NSTOOL", mock_bad_id.c_str(), 1);
+            auto v = snap_linux::validate_game_source_sync(bad_id_dir.string(), "", (base / "f1_c1").string(), "", vtable);
+            CHECK(!v.ok);
+            CHECK(v.error_code == "damaged");
+        }
+
+        // F1b: Incorrect Program NCA bytes vs CNMT-declared SHA-256 MUST fail extraction
+        {
+            const fs::path bad_hash_dir = base / "f1_bad_hash";
+            std::vector<uint8_t> corrupted_patch = patch_nca;
+            corrupted_patch[17] ^= 0xFFu; // same size, different content!
+            write_bytes(bad_hash_dir / "base.xci", make_xci({{"base.cnmt.nca", {'B'}}, {base_id + ".nca", base_nca}}, {}));
+            write_bytes(bad_hash_dir / "update.nsp", make_pfs0({{"patch.cnmt.nca", {'P'}}, {patch_id + ".nca", corrupted_patch}}));
+            write_text(bad_hash_dir / "prod.keys", "header_key = 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n");
+            const fs::path mock_ok = base / "f1_mock_ok.sh";
+            write_mock_nstool(mock_ok, base_id, base_sha, patch_id, patch_sha);
+            setenv("SNAP_NSTOOL", mock_ok.c_str(), 1);
+
+            const fs::path c2 = base / "f1_c2";
+            auto v = snap_linux::validate_game_source_sync(bad_hash_dir.string(), "", c2.string(), "", vtable);
+            CHECK(v.ok);
+            snap_linux::PrepRunRequest req;
+            req.cache_root = c2.string();
+            req.validated = v;
+            req.version_table = vtable;
+            snap_linux::PrepProgressSnapshot snap;
+            CHECK(!snap_linux::run_game_preparation_sync(req, snap));
+            CHECK(snap.state == snap_linux::PrepJobState::Failed);
+            CHECK(snap.error_message.find("SHA-256") != std::string::npos);
+            CHECK(!fs::exists(c2 / "active.json"));
+
+            // Base Program NCA hash mismatch MUST also fail extraction
+            const fs::path bad_base_dir = base / "f1_bad_base_hash";
+            std::vector<uint8_t> corrupted_base = base_nca;
+            corrupted_base[31] ^= 0xFFu;
+            write_bytes(bad_base_dir / "base.xci", make_xci({{"base.cnmt.nca", {'B'}}, {base_id + ".nca", corrupted_base}}, {}));
+            write_bytes(bad_base_dir / "update.nsp", make_pfs0({{"patch.cnmt.nca", {'P'}}, {patch_id + ".nca", patch_nca}}));
+            write_text(bad_base_dir / "prod.keys", "header_key = 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n");
+            const fs::path c2b = base / "f1_c2b";
+            auto vb = snap_linux::validate_game_source_sync(bad_base_dir.string(), "", c2b.string(), "", vtable);
+            CHECK(vb.ok);
+            snap_linux::PrepRunRequest reqb;
+            reqb.cache_root = c2b.string();
+            reqb.validated = vb;
+            reqb.version_table = vtable;
+            snap_linux::PrepProgressSnapshot snapb;
+            CHECK(!snap_linux::run_game_preparation_sync(reqb, snapb));
+            CHECK(snapb.state == snap_linux::PrepJobState::Failed);
+            CHECK(snapb.error_message.find("SHA-256") != std::string::npos);
+            CHECK(!fs::exists(c2b / "active.json"));
+        }
+
+        // F1c: Replacing/modifying source container after validation MUST fail (never use stale offsets)
+        {
+            const fs::path toctou_dir = base / "f1_toctou";
+            write_bytes(toctou_dir / "base.xci", make_xci({{"base.cnmt.nca", {'B'}}, {base_id + ".nca", base_nca}}, {}));
+            write_bytes(toctou_dir / "update.nsp", make_pfs0({{"patch.cnmt.nca", {'P'}}, {patch_id + ".nca", patch_nca}}));
+            write_text(toctou_dir / "prod.keys", "header_key = 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n");
+            const fs::path mock_ok = base / "f1_mock_ok.sh";
+            setenv("SNAP_NSTOOL", mock_ok.c_str(), 1);
+
+            const fs::path c3 = base / "f1_c3";
+            auto v = snap_linux::validate_game_source_sync(toctou_dir.string(), "", c3.string(), "", vtable);
+            CHECK(v.ok && v.has_dump_plan);
+
+            // Replace update.nsp with a differently-ordered PFS0 (shifting NCA offset!) via rename (new inode + offsets)
+            const fs::path replacement = toctou_dir / "update.nsp.new";
+            write_bytes(replacement, make_pfs0({{"padding.bin", std::vector<uint8_t>(512, 0xAA)},
+                                                {"patch.cnmt.nca", {'P'}},
+                                                {patch_id + ".nca", patch_nca}}));
+            fs::rename(replacement, toctou_dir / "update.nsp");
+
+            snap_linux::PrepRunRequest req;
+            req.cache_root = c3.string();
+            req.validated = v;
+            req.version_table = vtable;
+            snap_linux::PrepProgressSnapshot snap;
+            CHECK(!snap_linux::run_game_preparation_sync(req, snap));
+            CHECK(snap.state == snap_linux::PrepJobState::Failed);
+            CHECK(!fs::exists(c3 / "active.json"));
+        }
+
+        // F1d: Same-size RomFS content modification, missing file, extra file, and corrupted manifest checks
+        {
+            const fs::path f1_ext = base / "f1_romfs_ext";
+            write_bytes(f1_ext / "exefs" / "main", main_nso_bytes);
+            write_bytes(f1_ext / "exefs" / "sdk", sdk_nso_bytes);
+            write_text(f1_ext / "romfs" / "common" / "a.bin", "1234");
+            write_text(f1_ext / "romfs" / "nx" / "b.bin", "567890");
+            const fs::path c4 = base / "f1_c4";
+
+            auto v = snap_linux::validate_game_source_sync(f1_ext.string(), "", c4.string(), "", vtable);
+            CHECK(v.ok);
+            snap_linux::PrepRunRequest req;
+            req.cache_root = c4.string();
+            req.validated = v;
+            req.version_table = vtable;
+            snap_linux::PrepProgressSnapshot snap;
+            CHECK(snap_linux::run_game_preparation_sync(req, snap));
+
+            // Fast vs Full distinction
+            auto fast_ok = snap_linux::fast_check_active_cache(c4.string(), vtable);
+            CHECK(fast_ok.ok && !fast_ok.full_content_verified);
+            auto pre_ok = snap_linux::prelaunch_check_active_cache(c4.string(), vtable);
+            CHECK(pre_ok.ok && !pre_ok.full_content_verified);
+            auto full_ok = snap_linux::verify_active_cache(c4.string(), vtable);
+            CHECK(full_ok.ok && full_ok.full_content_verified);
+            CHECK(full_ok.active.romfs_file_count == 2);
+            CHECK(full_ok.active.romfs_content_sha256.size() == 64);
+
+            // Same-size modification of RomFS file ("1234" -> "9876"): MUST FAIL full verify_active_cache()!
+            write_text(f1_ext / "romfs" / "common" / "a.bin", "9876");
+            auto full_same_sz = snap_linux::verify_active_cache(c4.string(), vtable);
+            CHECK(!full_same_sz.ok);
+            CHECK(!full_same_sz.full_content_verified);
+            CHECK(!full_same_sz.problems.empty());
+
+            // Restore original content -> full verification passes again
+            write_text(f1_ext / "romfs" / "common" / "a.bin", "1234");
+            CHECK(snap_linux::verify_active_cache(c4.string(), vtable).ok);
+
+            // Extra file added to RomFS -> both fast & full MUST fail!
+            write_text(f1_ext / "romfs" / "nx" / "extra.bin", "EXTRA");
+            CHECK(!snap_linux::fast_check_active_cache(c4.string(), vtable).ok);
+            CHECK(!snap_linux::verify_active_cache(c4.string(), vtable).ok);
+            fs::remove(f1_ext / "romfs" / "nx" / "extra.bin");
+
+            // Missing file in RomFS -> both fast & full MUST fail!
+            fs::remove(f1_ext / "romfs" / "nx" / "b.bin");
+            CHECK(!snap_linux::fast_check_active_cache(c4.string(), vtable).ok);
+            CHECK(!snap_linux::verify_active_cache(c4.string(), vtable).ok);
+            write_text(f1_ext / "romfs" / "nx" / "b.bin", "567890");
+            CHECK(snap_linux::verify_active_cache(c4.string(), vtable).ok);
+
+            // Corrupted romfs_manifest.tsv -> prelaunch & full MUST fail!
+            const fs::path man_path = fs::path(snap_linux::prep_stage_dir(c4.string(), "verify", full_ok.active.verify_key)) /
+                                      snap_linux::kRomfsManifestFilename;
+            {
+                std::ofstream mf(man_path, std::ios::binary | std::ios::in | std::ios::out);
+                mf.seekp(0);
+                mf.put('Z');
+            }
+            CHECK(!snap_linux::prelaunch_check_active_cache(c4.string(), vtable).ok);
+            CHECK(!snap_linux::verify_active_cache(c4.string(), vtable).ok);
+        }
+        unsetenv("SNAP_NSTOOL");
+    }
+
+    // F2: Malformed prod.keys parser hardening (no std::regex stack overflow / SIGSEGV)
+    {
+        // 1. ~80,000-char alphanumeric line (tested on a worker thread as well as main thread)
+        const fs::path long_line_keys = base / "f2_long_line.keys";
+        write_text(long_line_keys, std::string(80000, 'A') + "\n");
+        std::atomic<bool> thread_done{false};
+        snap_linux::KeysInspection thread_res;
+        std::thread worker([&]() {
+            thread_res = snap_linux::inspect_prod_keys(long_line_keys.string());
+            thread_done.store(true, std::memory_order_release);
+        });
+        worker.join();
+        CHECK(thread_done.load());
+        CHECK(!thread_res.ok());
+        CHECK(thread_res.code == "keys_bad_line");
+
+        // 2a. Multi-megabyte file without newlines (2 MiB, under 4 MiB file-size cap)
+        const fs::path mb2_keys = base / "f2_2mb_nonl.keys";
+        write_text(mb2_keys, std::string(2u << 20, 'a'));
+        const auto r_2mb = snap_linux::inspect_prod_keys(mb2_keys.string());
+        CHECK(!r_2mb.ok());
+        CHECK(r_2mb.code == "keys_bad_line");
+
+        // 2b. Multi-megabyte file without newlines (5 MiB, above 4 MiB file-size cap)
+        const fs::path mb5_keys = base / "f2_5mb_nonl.keys";
+        write_text(mb5_keys, std::string(5u << 20, 'b'));
+        const auto r_5mb = snap_linux::inspect_prod_keys(mb5_keys.string());
+        CHECK(!r_5mb.ok());
+        CHECK(r_5mb.code == "keys_not_keys");
+
+        // 3. Empty file
+        const fs::path empty_keys = base / "f2_empty.keys";
+        write_text(empty_keys, "");
+        const auto r_empty = snap_linux::inspect_prod_keys(empty_keys.string());
+        CHECK(!r_empty.ok());
+        CHECK(r_empty.code == "keys_not_keys");
+
+        // 4. Invalid characters (embedded NUL + non-hex values + control bytes)
+        const fs::path nul_keys = base / "f2_nul.keys";
+        {
+            std::string bin = "header_key = 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n";
+            bin.push_back('\0');
+            bin += "master_key_00 = 0123456789abcdef0123456789abcdef\n";
+            write_text(nul_keys, bin);
+        }
+        const auto r_nul = snap_linux::inspect_prod_keys(nul_keys.string());
+        CHECK(!r_nul.ok());
+        CHECK(r_nul.code == "keys_bad_line");
+
+        const fs::path nonhex_keys = base / "f2_nonhex.keys";
+        write_text(nonhex_keys, "header_key = NOT_HEX_ZZZZ\n");
+        const auto r_nonhex = snap_linux::inspect_prod_keys(nonhex_keys.string());
+        CHECK(!r_nonhex.ok());
+        CHECK(r_nonhex.code == "keys_bad_line");
+
+        // 5. Valid keys files (UTF-8 with comments/blanks + UTF-8 BOM + UTF-16LE BOM)
+        const std::string secret_val = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        const fs::path valid_utf8 = base / "f2_valid.keys";
+        write_text(valid_utf8,
+                   "\xEF\xBB\xBF# comment line\n\n"
+                   "header_key = " + secret_val + "\r\n"
+                   "; semicolon comment\n"
+                   "master_key_00 = 0123456789abcdef0123456789abcdef\n");
+        const auto r_valid = snap_linux::inspect_prod_keys(valid_utf8.string());
+        CHECK(r_valid.ok());
+        CHECK(r_valid.has_header_key());
+        CHECK(r_valid.has("master_key_00"));
+        CHECK(r_valid.summary().find(secret_val) == std::string::npos);
+
+        const fs::path valid_utf16 = base / "f2_valid_utf16.keys";
+        {
+            const std::string ascii = "header_key = " + secret_val + "\n";
+            std::vector<uint8_t> u16 = {0xFF, 0xFE};
+            for (char c : ascii) {
+                u16.push_back(static_cast<uint8_t>(c));
+                u16.push_back(0);
+            }
+            write_bytes(valid_utf16, u16);
+        }
+        const auto r_u16 = snap_linux::inspect_prod_keys(valid_utf16.string());
+        CHECK(r_u16.ok());
+        CHECK(r_u16.has_header_key());
+
+        // 6. Mixed valid and invalid lines -> MUST fail safely and never leak key values
+        const fs::path mixed_keys = base / "f2_mixed.keys";
+        write_text(mixed_keys,
+                   "header_key = " + secret_val + "\n"
+                   "bad line without equals @@@\n");
+        const auto r_mixed = snap_linux::inspect_prod_keys(mixed_keys.string());
+        CHECK(!r_mixed.ok());
+        CHECK(r_mixed.code == "keys_bad_line");
+        CHECK(r_mixed.problem.find(secret_val) == std::string::npos);
+        CHECK(r_mixed.summary().find(secret_val) == std::string::npos);
+
+        // N2: Compatibility with legitimate Lockpick_RCM / nstool prod.keys entries + strict hardening
+        // 7a. Long legitimate hex values (RSA-2048 512-hex, RSA-4096 1024-hex, 4096-hex auxiliary blob),
+        //     unknown keys, nca_header_key alias, and valid non-ASCII UTF-8 in '#' and inline ';' comments
+        {
+            const std::string rsa2048(512, 'a');
+            const std::string rsa4096(1024, 'b');
+            const std::string aux4096(4096, 'c');
+            const std::string mk0(32, '1');
+            const fs::path n2_compat = base / "n2_compat.keys";
+            write_text(n2_compat,
+                       "# \xE9\x8D\xB5\xE3\x83\x95\xE3\x82\xA1\xE3\x82\xA4\xE3\x83\xAB \xE2\x80\x94 espa\xC3\xB1ol caf\xC3\xA9\n"
+                       "; Lockpick_RCM dump comment (\xF0\x9F\x94\x91)\n"
+                       "nca_header_key = " + secret_val + " ; inline \xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E comment\n"
+                       "ticket_commonkey_00 = " + mk0 + "\n"
+                       "nca_key_area_key_application_00 = " + mk0 + "\n"
+                       "pki_root_sign_key_modulus = " + rsa4096 + "\n"
+                       "custom_rsa2048_key = " + rsa2048 + "\n"
+                       "lockpick_aux_keypair_blob = " + aux4096 + "\n");
+            const auto r_compat = snap_linux::inspect_prod_keys(n2_compat.string());
+            CHECK(r_compat.ok());
+            CHECK(r_compat.has_header_key());
+            CHECK(r_compat.has_generation(0, true));
+            CHECK(r_compat.has_generation(0, false));
+            CHECK(r_compat.key_hex_lengths.at("pki_root_sign_key_modulus") == 1024);
+            CHECK(r_compat.key_hex_lengths.at("custom_rsa2048_key") == 512);
+            CHECK(r_compat.key_hex_lengths.at("lockpick_aux_keypair_blob") == 4096);
+            CHECK(r_compat.summary().find(secret_val) == std::string::npos);
+            CHECK(r_compat.summary().find(rsa4096) == std::string::npos);
+        }
+
+        // 7b. UTF-16LE with non-ASCII BMP + surrogate-pair comment -> PASSES
+        {
+            const fs::path n2_u16_utf = base / "n2_u16_comment.keys";
+            std::vector<uint8_t> u16 = {0xFF, 0xFE};
+            auto push_u16 = [&](uint16_t u) {
+                u16.push_back(static_cast<uint8_t>(u & 0xFFu));
+                u16.push_back(static_cast<uint8_t>((u >> 8) & 0xFFu));
+            };
+            push_u16('#'); push_u16(' ');
+            push_u16(0x9375); // U+9375
+            push_u16(' ');
+            push_u16(0xD83D); push_u16(0xDD11); // U+1F511
+            push_u16('\n');
+            const std::string body = "header_key = " + secret_val + "\n";
+            for (char c : body) push_u16(static_cast<unsigned char>(c));
+            write_bytes(n2_u16_utf, u16);
+            const auto r_u16_utf = snap_linux::inspect_prod_keys(n2_u16_utf.string());
+            CHECK(r_u16_utf.ok());
+            CHECK(r_u16_utf.has_header_key());
+        }
+
+        // 7c. Value exceeding bounded 4096-hex cap (4097 hex chars) -> FAILS safely
+        {
+            const fs::path n2_over_hex = base / "n2_over_hex.keys";
+            write_text(n2_over_hex,
+                       "header_key = " + secret_val + "\n"
+                       "too_long_aux = " + std::string(4097, 'd') + "\n");
+            const auto r_over = snap_linux::inspect_prod_keys(n2_over_hex.string());
+            CHECK(!r_over.ok());
+            CHECK(r_over.code == "keys_bad_line");
+        }
+
+        // 7d. Oversized line (> 8192 bytes) -> FAILS safely
+        {
+            const fs::path n2_over_line = base / "n2_over_line.keys";
+            write_text(n2_over_line,
+                       "# " + std::string(8200, 'x') + "\n"
+                       "header_key = " + secret_val + "\n");
+            const auto r_over_line = snap_linux::inspect_prod_keys(n2_over_line.string());
+            CHECK(!r_over_line.ok());
+            CHECK(r_over_line.code == "keys_bad_line");
+        }
+
+        // 7e. Invalid UTF-8 sequences in comments (overlong, truncated, lone continuation, surrogate) -> FAIL safely
+        const std::vector<std::string> bad_utf8_samples = {
+            std::string("# overlong \xC0\xAF\nheader_key = ") + secret_val + "\n",
+            std::string("# truncated \xE2\x82\nheader_key = ") + secret_val + "\n",
+            std::string("# lone cont \x80\nheader_key = ") + secret_val + "\n",
+            std::string("# surrogate \xED\xA0\x80\nheader_key = ") + secret_val + "\n",
+        };
+        for (size_t idx = 0; idx < bad_utf8_samples.size(); ++idx) {
+            const fs::path p = base / ("n2_bad_utf8_" + std::to_string(idx) + ".keys");
+            write_text(p, bad_utf8_samples[idx]);
+            const auto r = snap_linux::inspect_prod_keys(p.string());
+            CHECK(!r.ok());
+            CHECK(r.code == "keys_bad_line");
+            CHECK(r.problem.find(secret_val) == std::string::npos);
+        }
+
+        // 7f. UTF-16LE embedded NUL and lone surrogate -> FAIL safely
+        {
+            const fs::path p_nul16 = base / "n2_u16_nul.keys";
+            write_bytes(p_nul16, {0xFF, 0xFE, '#', 0x00, 0x00, 0x00, '\n', 0x00});
+            const auto r_nul16 = snap_linux::inspect_prod_keys(p_nul16.string());
+            CHECK(!r_nul16.ok());
+            CHECK(r_nul16.code == "keys_bad_line");
+
+            const fs::path p_sur16 = base / "n2_u16_lone_sur.keys";
+            write_bytes(p_sur16, {0xFF, 0xFE, '#', 0x00, 0x00, 0xD8, '\n', 0x00});
+            const auto r_sur16 = snap_linux::inspect_prod_keys(p_sur16.string());
+            CHECK(!r_sur16.ok());
+            CHECK(r_sur16.code == "keys_bad_line");
+        }
+
+        // 7g. Duplicate required keys -> FAIL safely without leaking values
+        {
+            const fs::path p_dup = base / "n2_dup_req.keys";
+            write_text(p_dup,
+                       "header_key = " + secret_val + "\n"
+                       "header_key = " + secret_val + "\n");
+            const auto r_dup = snap_linux::inspect_prod_keys(p_dup.string());
+            CHECK(!r_dup.ok());
+            CHECK(r_dup.code == "keys_bad_line");
+            CHECK(r_dup.problem.find(secret_val) == std::string::npos);
+        }
+
+        // 7h. Wrong-length required key and missing required header_key -> FAIL safely
+        {
+            const fs::path p_short_req = base / "n2_short_req.keys";
+            write_text(p_short_req, "header_key = 0123456789abcdef\n");
+            const auto r_short = snap_linux::inspect_prod_keys(p_short_req.string());
+            CHECK(!r_short.ok());
+            CHECK(r_short.code == "keys_bad_line");
+
+            const fs::path p_missing_req = base / "n2_missing_req.keys";
+            write_text(p_missing_req, "master_key_00 = 0123456789abcdef0123456789abcdef\n");
+            const auto r_missing = snap_linux::inspect_prod_keys(p_missing_req.string());
+            CHECK(!r_missing.ok());
+            CHECK(r_missing.code == "keys_not_keys");
+        }
+    }
+
+    // F4: Cancel interrupts cache lock acquisition promptly across real processes without corrupting cache
+    {
+        const fs::path lock_cache = base / "f4_lock_cache";
+        std::string err;
+        CHECK(snap_linux::open_prep_cache_root(lock_cache.string(), err));
+
+        int ready_pipe[2]{-1, -1};
+        int release_pipe[2]{-1, -1};
+        CHECK(::pipe(ready_pipe) == 0);
+        CHECK(::pipe(release_pipe) == 0);
+
+        // Process A acquires cache lock and holds it until parent writes to release_pipe
+        const pid_t child_a = ::fork();
+        CHECK(child_a >= 0);
+        if (child_a == 0) {
+            ::close(ready_pipe[0]);
+            ::close(release_pipe[1]);
+            snap_linux::PrepCacheLock child_lock;
+            std::string cerr;
+            const bool ok = child_lock.acquire(lock_cache.string(), cerr);
+            const char msg = ok ? '1' : '0';
+            (void)::write(ready_pipe[1], &msg, 1);
+            ::close(ready_pipe[1]);
+            char wait_ch = 0;
+            (void)::read(release_pipe[0], &wait_ch, 1);
+            ::close(release_pipe[0]);
+            child_lock.release();
+            _exit(ok ? 0 : 1);
+        }
+        ::close(ready_pipe[1]);
+        ::close(release_pipe[0]);
+
+        char ready_ch = 0;
+        CHECK(::read(ready_pipe[0], &ready_ch, 1) == 1 && ready_ch == '1');
+        ::close(ready_pipe[0]);
+
+        // Process B starts preparation against the locked cache and is cancelled after ~150 ms
+        auto val = snap_linux::validate_game_source_sync(ext_dir.string(), "", lock_cache.string(), "", vtable);
+        CHECK(val.ok);
+        snap_linux::PrepRunRequest req;
+        req.cache_root = lock_cache.string();
+        req.validated = val;
+        req.version_table = vtable;
+
+        std::atomic<bool> cancel_b{false};
+        std::thread canceller([&]() {
+            std::this_thread::sleep_for(std::chrono::milliseconds(150));
+            cancel_b.store(true, std::memory_order_release);
+        });
+
+        const auto t0 = std::chrono::steady_clock::now();
+        snap_linux::PrepProgressSnapshot b_snap;
+        const bool b_ok = snap_linux::run_game_preparation_sync(req, b_snap, nullptr, &cancel_b);
+        canceller.join();
+        const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                    std::chrono::steady_clock::now() - t0)
+                                    .count();
+
+        // 4. B exited promptly with Cancelled without waiting for A
+        CHECK(!b_ok);
+        CHECK(b_snap.state == snap_linux::PrepJobState::Cancelled);
+        CHECK(elapsed_ms < 2000);
+
+        // 5. Process A's lock is still held (instant cancel check proves lock is still contended)
+        {
+            snap_linux::PrepCacheLock probe_lock;
+            std::string perr;
+            std::atomic<bool> probe_cancel{false};
+            std::thread pc([&]() {
+                std::this_thread::sleep_for(std::chrono::milliseconds(60));
+                probe_cancel.store(true, std::memory_order_release);
+            });
+            const auto lres = probe_lock.acquire_cancellable(lock_cache.string(), perr, &probe_cancel, 15);
+            pc.join();
+            CHECK(lres == snap_linux::CacheLockResult::Cancelled);
+        }
+
+        // 5b. AsyncPrepWorker destructor (simulating window close) must NOT hang while Process A holds the lock
+        {
+            const auto wt0 = std::chrono::steady_clock::now();
+            {
+                snap_linux::AsyncPrepWorker worker_b;
+                worker_b.start_preparation(req);
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                // Leaving scope invokes ~AsyncPrepWorker() -> request_cancel() + wait()
+            }
+            const auto wms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 std::chrono::steady_clock::now() - wt0)
+                                 .count();
+            CHECK(wms < 2000);
+        }
+
+        // 6. No partial stage or active.json was created by B
+        CHECK(!fs::exists(lock_cache / "active.json"));
+        CHECK(!fs::exists(lock_cache / "stages"));
+
+        // Release Process A's lock and wait for A to exit
+        const char go = 'G';
+        (void)::write(release_pipe[1], &go, 1);
+        ::close(release_pipe[1]);
+        int ast = 0;
+        CHECK(::waitpid(child_a, &ast, 0) == child_a && WIFEXITED(ast) && WEXITSTATUS(ast) == 0);
+
+        // 7. B retries successfully now that the lock is available
+        snap_linux::PrepProgressSnapshot retry_snap;
+        CHECK(snap_linux::run_game_preparation_sync(req, retry_snap));
+        CHECK(retry_snap.state == snap_linux::PrepJobState::Succeeded);
+        CHECK(snap_linux::verify_active_cache(lock_cache.string(), vtable).ok);
+    }
+
+    // N4: Concurrent multi-process first-use cache-root initialization must be race-free
+    // while strictly preserving symlink and non-empty unmarked directory refusal.
+    {
+        const fs::path n4_base = base / "n4_concurrent_init";
+        fs::create_directories(n4_base);
+
+        auto run_concurrent_init_rounds = [&](const std::string &prefix, int rounds, int workers, bool precreate_empty) {
+            int failures = 0;
+            for (int r = 0; r < rounds; ++r) {
+                const fs::path rroot = n4_base / (prefix + "_" + std::to_string(r));
+                if (precreate_empty) {
+                    fs::create_directories(rroot);
+                }
+                int start_pipe[2]{-1, -1};
+                CHECK(::pipe(start_pipe) == 0);
+
+                std::vector<pid_t> pids;
+                pids.reserve(static_cast<size_t>(workers));
+                for (int w = 0; w < workers; ++w) {
+                    const pid_t pid = ::fork();
+                    if (pid == 0) {
+                        ::close(start_pipe[1]);
+                        char go = 0;
+                        (void)::read(start_pipe[0], &go, 1);
+                        ::close(start_pipe[0]);
+                        snap_linux::PrepCacheLock lk;
+                        std::string lerr;
+                        const bool ok = lk.acquire(rroot.string(), lerr);
+                        if (ok) lk.release();
+                        _exit(ok ? 0 : 1);
+                    }
+                    pids.push_back(pid);
+                }
+                ::close(start_pipe[0]);
+                const std::string go_bytes(static_cast<size_t>(workers), 'G');
+                (void)::write(start_pipe[1], go_bytes.data(), go_bytes.size());
+                ::close(start_pipe[1]);
+
+                for (pid_t pid : pids) {
+                    int st = 0;
+                    if (::waitpid(pid, &st, 0) != pid || !WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+                        ++failures;
+                    }
+                }
+
+                // Marker must exist as a non-symlink regular file
+                std::error_code lec;
+                const fs::path marker = rroot / snap_linux::kPrepCacheMarker;
+                const auto mst = fs::symlink_status(marker, lec);
+                CHECK(!lec && fs::is_regular_file(mst) && !fs::is_symlink(mst));
+            }
+            CHECK(failures == 0);
+
+            // Confirm zero leftover temporary staging directories or marker temp files in n4_base
+            for (const auto &entry : fs::directory_iterator(n4_base)) {
+                const std::string fn = entry.path().filename().string();
+                CHECK(fn.rfind(".snap_prep_init.", 0) != 0);
+                CHECK(fn.rfind(".snap_prep_marker.", 0) != 0);
+            }
+        };
+
+        // 1. Nonexistent cache root (20 rounds x 6 processes)
+        run_concurrent_init_rounds("nonexistent", 20, 6, false);
+
+        // 2. Pre-created empty cache root (10 rounds x 6 processes)
+        run_concurrent_init_rounds("empty_precreated", 10, 6, true);
+
+        // 3. Safety invariants: symlink root, symlink marker, and non-empty unmarked dir MUST still be refused
+        {
+            const fs::path real_target = n4_base / "real_target_dir";
+            fs::create_directories(real_target);
+            const fs::path sym_root = n4_base / "symlink_cache_root";
+            fs::create_directory_symlink(real_target, sym_root);
+            std::string serr;
+            CHECK(!snap_linux::open_prep_cache_root(sym_root.string(), serr));
+            CHECK(!fs::exists(real_target / snap_linux::kPrepCacheMarker));
+        }
+        {
+            const fs::path sym_marker_root = n4_base / "symlink_marker_root";
+            fs::create_directories(sym_marker_root);
+            const fs::path dec = n4_base / "decoy_marker.txt";
+            write_text(dec, "decoy\n");
+            fs::create_symlink(dec, sym_marker_root / snap_linux::kPrepCacheMarker);
+            std::string serr;
+            CHECK(!snap_linux::open_prep_cache_root(sym_marker_root.string(), serr));
+        }
+        {
+            const fs::path user_dir = n4_base / "non_empty_user_dir";
+            write_text(user_dir / "precious_save.dat", "USER_DATA_KEEP");
+            std::string serr;
+            CHECK(!snap_linux::open_prep_cache_root(user_dir.string(), serr));
+            CHECK(!fs::exists(user_dir / snap_linux::kPrepCacheMarker));
+            std::ifstream in(user_dir / "precious_save.dat");
+            std::string content;
+            std::getline(in, content);
+            CHECK(content == "USER_DATA_KEEP");
         }
     }
 

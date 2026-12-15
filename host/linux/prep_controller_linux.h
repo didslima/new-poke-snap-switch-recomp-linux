@@ -98,6 +98,7 @@ struct PrepProgressSnapshot {
     std::vector<PrepStageRow> stages;
     std::vector<std::string> log_lines;
     ActiveCacheManifest result_manifest;
+    bool full_content_hashed = false; // True only when Stage 2 freshly hashed all RomFS contents in this run
 };
 
 // Synchronously scans and validates a user source folder (extracted folder OR dump folder + prod.keys),
@@ -180,6 +181,7 @@ public:
     void start(const std::string &cache_root,
                bool full_hash = true,
                const VersionTable &table = default_v201_version_table());
+    void request_cancel();
     void wait();
     bool take_completed(CacheVerifyReport &out);
 
@@ -187,6 +189,7 @@ private:
     mutable std::mutex mu_;
     std::thread worker_;
     std::atomic<bool> running_{false};
+    std::atomic<bool> cancel_{false};
     bool has_result_ = false;
     CacheVerifyReport result_;
 };

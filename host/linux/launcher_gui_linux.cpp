@@ -547,9 +547,12 @@ LauncherHealthSummary evaluate_launcher_health(const LauncherConfig &cfg,
     out.romfs    = check_romfs_health(cfg.romfs);
     out.data_dir = check_data_dir_health(cfg.data_dir);
 
-    const bool cache_ready = (cache_status && cache_status->ok) ||
-                             (cfg.setup_mode == "cache" && validate_cached_launch_paths(cfg));
-    if (cache_ready) {
+    const bool managed_cache_mode = (cfg.setup_mode == "cache");
+    const bool explicit_cache_ok = (cache_status != nullptr && cache_status->ok && cfg.setup_mode != "legacy");
+    const bool explicit_cache_failed = (cache_status != nullptr && !cache_status->ok &&
+                                        (managed_cache_mode || (cache_status->has_active && cfg.setup_mode != "legacy")));
+
+    if (managed_cache_mode || explicit_cache_ok || explicit_cache_failed) {
         out.using_managed_cache = true;
         out.total_count = 3;
         int ok_cnt = 0;
@@ -557,6 +560,27 @@ LauncherHealthSummary evaluate_launcher_health(const LauncherConfig &cfg,
         if (out.sdk_elf == ComponentHealth::Valid) ++ok_cnt;
         if (out.romfs == ComponentHealth::Valid) ++ok_cnt;
         out.configured_count = ok_cnt;
+
+        // An explicit cache verification failure is authoritative and must never be
+        // overridden by file-path existence alone.
+        if (cache_status && !cache_status->ok) {
+            out.cache_verification_failed = true;
+            out.ready_to_launch = false;
+            if (!cache_status->summary.empty()) {
+                out.summary_error = cache_status->summary;
+            } else if (!cache_status->problems.empty()) {
+                out.summary_error = cache_status->problems.front();
+            } else {
+                out.summary_error = "Preparation cache verification failed. Verify or rebuild the cache before launching.";
+            }
+            return out;
+        }
+        if (!cache_status) {
+            out.cache_verification_failed = true;
+            out.ready_to_launch = false;
+            out.summary_error = "Preparation cache has not been verified yet.";
+            return out;
+        }
         out.ready_to_launch = validate_cached_launch_paths(cfg, &out.summary_error);
         return out;
     }
@@ -592,16 +616,69 @@ LauncherHealthSummary evaluate_launcher_health(const LauncherConfig &cfg,
 LauncherScreen determine_initial_screen(const LauncherConfig &cfg,
                                         const CacheVerifyReport &cache_status,
                                         bool builtin_aot_linked) {
-    if (cache_status.ok && validate_cached_launch_paths(cfg)) {
+    const LauncherHealthSummary h = evaluate_launcher_health(cfg, &cache_status, builtin_aot_linked);
+    if (h.ready_to_launch) {
         return LauncherScreen::Ready;
     }
-    if (validate_launcher_config(cfg).all_ok()) {
-        return LauncherScreen::Ready;
-    }
-    if (builtin_aot_linked && evaluate_launcher_health(cfg, &cache_status, true).ready_to_launch) {
-        return LauncherScreen::Ready;
+    if (h.cache_verification_failed && (cache_status.has_active || cfg.setup_mode == "cache")) {
+        return LauncherScreen::CacheManager;
     }
     return LauncherScreen::Welcome;
+}
+
+static bool same_active_cache_identity(const ActiveCacheManifest &a, const ActiveCacheManifest &b) {
+    return !a.verify_key.empty() &&
+           a.verify_key == b.verify_key &&
+           a.elf_key == b.elf_key &&
+           a.extract_key == b.extract_key &&
+           a.romfs_content_sha256 == b.romfs_content_sha256 &&
+           a.main_elf_sha256 == b.main_elf_sha256 &&
+           a.sdk_elf_sha256 == b.sdk_elf_sha256;
+}
+
+CacheVerifyReport resolve_post_prep_cache_status(const std::string &cache_root,
+                                                 const PrepProgressSnapshot &prep,
+                                                 const VersionTable &table) {
+    CacheVerifyReport rep = prelaunch_check_active_cache(cache_root, table);
+    if (rep.ok && prep.full_content_hashed) {
+        rep.full_content_verified = true;
+        rep.summary = std::string("Full content integrity verified during preparation (") +
+                      rep.active.game_version + ", " +
+                      std::to_string(rep.active.romfs_file_count) + " RomFS files hashed, " +
+                      format_bytes_human(rep.total_cache_bytes) + ").";
+    } else if (rep.ok) {
+        rep.full_content_verified = false;
+        rep.summary = std::string("Matches manifest recorded at preparation (") +
+                      rep.active.game_version + ", cached verification stage reused, " +
+                      format_bytes_human(rep.total_cache_bytes) + ").";
+    }
+    return rep;
+}
+
+void apply_cache_verify_result(LauncherUiModel &model, CacheVerifyReport crep) {
+    if (crep.cancelled) {
+        model.status_msg = "Full content check cancelled.";
+        model.status_is_error = false;
+        return;
+    }
+    model.cache_status = std::move(crep);
+    model.status_msg = model.cache_status.summary;
+    model.status_is_error = !model.cache_status.ok;
+}
+
+void refresh_cache_status_after_navigation(LauncherUiModel &model, const VersionTable &table) {
+    // Preserve an explicit cache verification failure rather than masking it with a quick metadata check.
+    if (model.cache_status.has_active && !model.cache_status.ok) {
+        return;
+    }
+    const CacheVerifyReport prev = model.cache_status;
+    CacheVerifyReport fresh = fast_check_active_cache(model.cache_root, table);
+    if (fresh.ok && prev.ok && prev.full_content_verified &&
+        same_active_cache_identity(prev.active, fresh.active)) {
+        fresh.full_content_verified = true;
+        fresh.summary = prev.summary;
+    }
+    model.cache_status = std::move(fresh);
 }
 
 std::string shorten_path_for_display(const std::string &path, size_t max_chars) {
@@ -858,8 +935,13 @@ LauncherActionKind draw_launcher_frame(LauncherUiModel &model, const LauncherFon
         } else if (model.screen == LauncherScreen::Interrupted) {
             badge_lbl = "Paused";
             b_txt = kColInvalidText; b_bg = kColInvalidBg; b_brd = kColInvalidBorder;
+        } else if (health.cache_verification_failed) {
+            badge_lbl = "Cache Error";
+            b_txt = kColInvalidText; b_bg = kColInvalidBg; b_brd = kColInvalidBorder;
         } else if (health.ready_to_launch) {
-            badge_lbl = health.using_managed_cache ? "v2.0.1 Cached" : "Ready (Legacy)";
+            badge_lbl = health.using_managed_cache
+                            ? (model.cache_status.full_content_verified ? "v2.0.1 Verified" : "v2.0.1 Cached")
+                            : "Ready (Legacy)";
             b_txt = kColValidText; b_bg = kColValidBg; b_brd = kColValidBorder;
         }
         const float pill_w = calc_status_pill_width(badge_lbl, fonts.small);
@@ -1545,9 +1627,27 @@ LauncherActionKind draw_launcher_frame(LauncherUiModel &model, const LauncherFon
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", model.cache_root.c_str());
                 ImGui::TextColored(kColTextSecondary, "Disk Usage: %s",
                                    format_bytes_human(model.cache_status.total_cache_bytes).c_str());
-                ImGui::TextColored(model.cache_status.ok ? kColValidText : kColMissingText,
+                const ImVec4 status_col = model.cache_status.ok
+                                              ? kColValidText
+                                              : (model.cache_status.has_active ? kColInvalidText : kColMissingText);
+                ImGui::TextColored(status_col,
                                    "Status: %s",
                                    model.cache_status.summary.empty() ? "Not verified" : model.cache_status.summary.c_str());
+                if (model.cache_status.ok) {
+                    ImGui::TextColored(model.cache_status.full_content_verified ? kColValidText : kColAccentTealHov,
+                                       "Verification Level: %s",
+                                       model.cache_status.full_content_verified
+                                           ? "Full Content Verified (SHA-256 of ELFs + all RomFS files)"
+                                           : "Quick Metadata Check \xE2\x80\x94 matches recorded manifest (run Full Content Check to hash all RomFS files)");
+                } else if (model.cache_status.has_active) {
+                    ImGui::TextColored(kColInvalidText,
+                                       "Verification Level: Failed \xE2\x80\x94 Play is disabled until the cache is repaired or rebuilt.");
+                    for (size_t i = 0; i < std::min<size_t>(3, model.cache_status.problems.size()); ++i) {
+                        ImGui::PushStyleColor(ImGuiCol_Text, kColInvalidText);
+                        ImGui::TextWrapped("\xE2\x80\xA2  %s", model.cache_status.problems[i].c_str());
+                        ImGui::PopStyleColor();
+                    }
+                }
                 if (model.cache_status.has_active) {
                     ImGui::TextColored(kColTextMuted, "Game Version: %s  |  Source: %s",
                                        model.cache_status.active.game_version.c_str(),
@@ -1561,8 +1661,17 @@ LauncherActionKind draw_launcher_frame(LauncherUiModel &model, const LauncherFon
 
             ImGui::Spacing();
             const bool cm_busy = model.verifying_cache || model.validating;
-            if (draw_teal_button(model.verifying_cache ? "Verifying..." : "Verify Cache Integrity", ImVec2(190.0f, 34.0f), !cm_busy, fonts.small)) {
-                action = LauncherActionKind::VerifyCache;
+            if (model.verifying_cache) {
+                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.35f, 0.16f, 0.16f, 1.00f));
+                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.48f, 0.20f, 0.20f, 1.00f));
+                if (ImGui::Button("Cancel Content Check", ImVec2(190.0f, 34.0f))) {
+                    action = LauncherActionKind::CancelCacheVerify;
+                }
+                ImGui::PopStyleColor(2);
+            } else {
+                if (draw_teal_button("Full Content Check (SHA-256)", ImVec2(218.0f, 34.0f), !cm_busy, fonts.small)) {
+                    action = LauncherActionKind::VerifyCache;
+                }
             }
             ImGui::SameLine(0.0f, 10.0f);
             ImGui::BeginDisabled(cm_busy);
@@ -1756,45 +1865,80 @@ LauncherActionKind draw_launcher_frame(LauncherUiModel &model, const LauncherFon
                 ImGui::Spacing();
 
                 // Clean hero status block
+                const ImVec4 hero_border = health.ready_to_launch
+                                               ? kColValidBorder
+                                               : (health.cache_verification_failed ? kColInvalidBorder : kColMissingBorder);
+                const ImVec4 hero_title_col = health.ready_to_launch
+                                                  ? kColValidText
+                                                  : (health.cache_verification_failed ? kColInvalidText : kColMissingText);
+                const char *hero_title = health.ready_to_launch
+                                             ? "New Pok\xC3\xA9mon Snap 2.0.1 is Ready"
+                                             : (health.cache_verification_failed
+                                                    ? "Cache Integrity Verification Failed"
+                                                    : "Game Setup Needs Attention");
                 ImGui::PushStyleColor(ImGuiCol_ChildBg, kColRowBg);
-                ImGui::PushStyleColor(ImGuiCol_Border, health.ready_to_launch ? kColValidBorder : kColMissingBorder);
+                ImGui::PushStyleColor(ImGuiCol_Border, hero_border);
                 ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 10.0f);
                 ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(16.0f, 14.0f));
                 ImGui::BeginChild("##ReadyHero", ImVec2(0.0f, 0.0f), ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY);
                 {
                     if (fonts.section) ImGui::PushFont(fonts.section);
-                    ImGui::TextColored(health.ready_to_launch ? kColValidText : kColMissingText,
-                                       health.ready_to_launch ? "New Pok\xC3\xA9mon Snap 2.0.1 is Ready"
-                                                              : "Game Setup Needs Attention");
+                    ImGui::TextColored(hero_title_col, "%s", hero_title);
                     if (fonts.section) ImGui::PopFont();
 
                     if (fonts.small) ImGui::PushFont(fonts.small);
-                    if (health.using_managed_cache) {
-                        ImGui::TextColored(kColTextSecondary, "Mode: Managed Persistent Cache (%s)",
-                                           format_bytes_human(model.cache_status.total_cache_bytes).c_str());
+                    if (health.using_managed_cache && health.ready_to_launch) {
+                        ImGui::TextColored(kColTextSecondary, "Mode: Managed Persistent Cache (%s)  \xE2\x80\xA2  %s",
+                                           format_bytes_human(model.cache_status.total_cache_bytes).c_str(),
+                                           model.cache_status.full_content_verified
+                                               ? "Full Content Verified (SHA-256)"
+                                               : "Matches Recorded Manifest (metadata only)");
                         if (!model.cache_status.active.source_dir.empty()) {
                             ImGui::TextColored(kColTextMuted, "Source: %s",
                                                shorten_path_for_display(model.cache_status.active.source_dir, 54).c_str());
                             if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", model.cache_status.active.source_dir.c_str());
                         }
+                    } else if (health.cache_verification_failed) {
+                        ImGui::PushStyleColor(ImGuiCol_Text, kColInvalidText);
+                        ImGui::TextWrapped("%s", health.summary_error.c_str());
+                        ImGui::PopStyleColor();
+                        ImGui::TextColored(kColTextMuted, "Rebuild or verify the cache to re-enable Play (your saves are unaffected).");
                     } else if (health.ready_to_launch) {
                         ImGui::TextColored(kColTextSecondary, "Mode: Existing Manual Configuration (Legacy 6-Path)");
                         ImGui::TextColored(kColTextMuted, "Your existing setup works seamlessly. You can migrate to managed cache anytime.");
                     } else {
-                        ImGui::TextColored(kColMissingText, "%s", health.summary_error.c_str());
+                        ImGui::PushStyleColor(ImGuiCol_Text, kColMissingText);
+                        ImGui::TextWrapped("%s", health.summary_error.c_str());
+                        ImGui::PopStyleColor();
                     }
                     if (fonts.small) ImGui::PopFont();
 
                     ImGui::Spacing();
-                    if (draw_teal_button("Manage Cache...", ImVec2(154.0f, 30.0f), true, fonts.small)) {
-                        action = LauncherActionKind::GoCacheManager;
+                    if (health.cache_verification_failed) {
+                        if (draw_teal_button("Rebuild Cache", ImVec2(140.0f, 30.0f), true, fonts.small)) {
+                            action = LauncherActionKind::RebuildCache;
+                        }
+                        ImGui::SameLine(0.0f, 10.0f);
+                        if (fonts.small) ImGui::PushFont(fonts.small);
+                        if (ImGui::Button("Manage Cache...", ImVec2(142.0f, 30.0f))) {
+                            action = LauncherActionKind::GoCacheManager;
+                        }
+                        ImGui::SameLine(0.0f, 10.0f);
+                        if (ImGui::Button("Change Source...", ImVec2(142.0f, 30.0f))) {
+                            action = LauncherActionKind::GoSourceSelect;
+                        }
+                        if (fonts.small) ImGui::PopFont();
+                    } else {
+                        if (draw_teal_button("Manage Cache...", ImVec2(154.0f, 30.0f), true, fonts.small)) {
+                            action = LauncherActionKind::GoCacheManager;
+                        }
+                        ImGui::SameLine(0.0f, 10.0f);
+                        if (fonts.small) ImGui::PushFont(fonts.small);
+                        if (ImGui::Button("Change Game Source...", ImVec2(174.0f, 30.0f))) {
+                            action = LauncherActionKind::GoSourceSelect;
+                        }
+                        if (fonts.small) ImGui::PopFont();
                     }
-                    ImGui::SameLine(0.0f, 10.0f);
-                    if (fonts.small) ImGui::PushFont(fonts.small);
-                    if (ImGui::Button("Change Game Source...", ImVec2(174.0f, 30.0f))) {
-                        action = LauncherActionKind::GoSourceSelect;
-                    }
-                    if (fonts.small) ImGui::PopFont();
                 }
                 ImGui::EndChild();
                 ImGui::PopStyleVar(2);
@@ -2263,16 +2407,22 @@ int run_launcher_gui(const std::string &argv0, const std::string &initial_error)
                     apply_active_cache_to_config(model.cfg, model.prep.result_manifest, model.cache_root);
                     model.cfg.keys_path = model.draft_keys_path;
                     model.sync_buffers_from_cfg();
-                    model.cache_status = fast_check_active_cache(model.cache_root);
-                    std::string save_err;
-                    if (save_launcher_config(model.cfg_path, model.cfg, save_err)) {
-                        model.status_msg = "Game cache ready — click Play to launch.";
-                        model.status_is_error = false;
+                    model.cache_status = resolve_post_prep_cache_status(model.cache_root, model.prep);
+                    if (model.cache_status.ok) {
+                        std::string save_err;
+                        if (save_launcher_config(model.cfg_path, model.cfg, save_err)) {
+                            model.status_msg = "Game cache ready — click Play to launch.";
+                            model.status_is_error = false;
+                        } else {
+                            model.status_msg = "Cache ready, but saving launcher config failed: " + save_err;
+                            model.status_is_error = true;
+                        }
+                        model.screen = LauncherScreen::Ready;
                     } else {
-                        model.status_msg = "Cache ready, but saving launcher config failed: " + save_err;
+                        model.status_msg = model.cache_status.summary;
                         model.status_is_error = true;
+                        model.screen = LauncherScreen::CacheManager;
                     }
-                    model.screen = LauncherScreen::Ready;
                 } else if (model.prep.state == PrepJobState::Failed || model.prep.state == PrepJobState::Cancelled) {
                     prep_worker.wait();
                     model.screen = LauncherScreen::Interrupted;
@@ -2306,9 +2456,7 @@ int run_launcher_gui(const std::string &argv0, const std::string &initial_error)
                 CacheVerifyReport crep;
                 if (cache_worker.take_completed(crep)) {
                     model.verifying_cache = false;
-                    model.cache_status = std::move(crep);
-                    model.status_msg = model.cache_status.summary;
-                    model.status_is_error = !model.cache_status.ok;
+                    apply_cache_verify_result(model, std::move(crep));
                 }
             }
 
@@ -2393,11 +2541,11 @@ int run_launcher_gui(const std::string &argv0, const std::string &initial_error)
                     model.screen = LauncherScreen::CachePlan;
                     break;
                 case LauncherActionKind::GoReady:
-                    model.cache_status = fast_check_active_cache(model.cache_root);
+                    refresh_cache_status_after_navigation(model);
                     model.screen = LauncherScreen::Ready;
                     break;
                 case LauncherActionKind::GoCacheManager:
-                    model.cache_status = fast_check_active_cache(model.cache_root);
+                    refresh_cache_status_after_navigation(model);
                     model.confirm_clear_cache = false;
                     model.screen = LauncherScreen::CacheManager;
                     break;
@@ -2431,10 +2579,13 @@ int run_launcher_gui(const std::string &argv0, const std::string &initial_error)
                 case LauncherActionKind::VerifyCache:
                     if (!model.verifying_cache) {
                         model.verifying_cache = true;
-                        model.status_msg = "Verifying cache integrity in background...";
+                        model.status_msg = "Running full SHA-256 content verification in background...";
                         model.status_is_error = false;
                         cache_worker.start(model.cache_root, true);
                     }
+                    break;
+                case LauncherActionKind::CancelCacheVerify:
+                    cache_worker.request_cancel();
                     break;
                 case LauncherActionKind::RebuildCache: {
                     const std::string src_dir = !model.draft_source_dir.empty()
@@ -2525,7 +2676,20 @@ int run_launcher_gui(const std::string &argv0, const std::string &initial_error)
                     break;
                 }
                 case LauncherActionKind::Play: {
-                    const LauncherHealthSummary hs = evaluate_launcher_health(model.cfg, &model.cache_status, model.builtin_aot_linked);
+                    LauncherHealthSummary hs = evaluate_launcher_health(model.cfg, &model.cache_status, model.builtin_aot_linked);
+                    if (hs.ready_to_launch && hs.using_managed_cache) {
+                        // Efficient pre-launch revalidation: verifies receipts, ELF SHA-256s, RomFS manifest & listing
+                        // without re-hashing the entire 6.9 GiB RomFS on every ordinary launch.
+                        const CacheVerifyReport prev = model.cache_status;
+                        CacheVerifyReport pre = prelaunch_check_active_cache(model.cache_root);
+                        if (pre.ok && prev.ok && prev.full_content_verified &&
+                            same_active_cache_identity(prev.active, pre.active)) {
+                            pre.full_content_verified = true;
+                            pre.summary = prev.summary;
+                        }
+                        model.cache_status = std::move(pre);
+                        hs = evaluate_launcher_health(model.cfg, &model.cache_status, model.builtin_aot_linked);
+                    }
                     if (!hs.ready_to_launch) {
                         model.status_msg = hs.summary_error;
                         model.status_is_error = true;
@@ -2547,6 +2711,7 @@ int run_launcher_gui(const std::string &argv0, const std::string &initial_error)
 
         val_worker.request_cancel();
         val_worker.wait();
+        cache_worker.request_cancel();
         cache_worker.wait();
         prep_worker.request_cancel();
         prep_worker.wait();

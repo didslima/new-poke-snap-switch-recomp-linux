@@ -318,11 +318,16 @@ bool run_game_preparation_sync(const PrepRunRequest &req,
         return false;
     };
 
+    snap.detail = "Waiting for preparation cache lock...";
     emit();
 
     std::string err;
     PrepCacheLock lock;
-    if (!lock.acquire(req.cache_root, err)) {
+    const CacheLockResult lock_res = lock.acquire_cancellable(req.cache_root, err, cancel_flag);
+    if (lock_res == CacheLockResult::Cancelled) {
+        return finish_error(snap.stages.front().id, err, true);
+    }
+    if (lock_res != CacheLockResult::Acquired) {
         return finish_error(snap.stages.front().id, err, false);
     }
     sweep_stale_prep_staging(req.cache_root);
@@ -438,17 +443,20 @@ bool run_game_preparation_sync(const PrepRunRequest &req,
     }
 
     // -------------------------------------------------------------------------
-    // Stage 2: Verify 2.0.1 integrity
+    // Stage 2: Verify 2.0.1 integrity + RomFS content manifest
     // -------------------------------------------------------------------------
     std::string main_img_sha;
     std::string sdk_img_sha;
     std::string romfs_list_sha;
+    std::string romfs_content_sha;
+    uint64_t romfs_file_count = 0;
+    uint64_t romfs_total_bytes = 0;
     std::string verify_key;
     {
         auto *sr = find_stage("verify");
         if (check_cancel()) return finish_error("verify", "Cancelled before verification.", true);
         sr->status = PrepStageStatus::Running;
-        sr->progress = 0.2;
+        sr->progress = 0.1;
         sr->detail = "Verifying main, sdk, and RomFS...";
         snap.detail = sr->detail;
         append_log("Stage verify: checking 2.0.1 hashes and RomFS listing...");
@@ -461,34 +469,96 @@ bool run_game_preparation_sync(const PrepRunRequest &req,
         main_img_sha = vr.main_image_sha256;
         sdk_img_sha = vr.sdk_image_sha256;
         romfs_list_sha = vr.romfs_listing_sha256;
+        romfs_file_count = vr.romfs_file_count;
+        romfs_total_bytes = vr.romfs_total_bytes;
         verify_key = compute_verify_key(req.version_table.game_version, main_img_sha, sdk_img_sha, romfs_list_sha);
 
-        if (!req.force_rebuild && has_complete_stage(req.cache_root, "verify", verify_key)) {
+        StageReceipt existing_verify;
+        bool verify_hit = false;
+        if (!req.force_rebuild && has_complete_stage(req.cache_root, "verify", verify_key, &existing_verify)) {
+            auto it_csha = existing_verify.meta.find("romfs_content_sha256");
+            auto it_cnt = existing_verify.meta.find("romfs_file_count");
+            if (it_csha != existing_verify.meta.end() && it_csha->second.size() == 64 &&
+                it_cnt != existing_verify.meta.end() && it_cnt->second == std::to_string(romfs_file_count)) {
+                romfs_content_sha = it_csha->second;
+                verify_hit = true;
+            }
+        }
+
+        if (verify_hit) {
+            snap.full_content_hashed = false;
             sr->status = PrepStageStatus::Cached;
             sr->progress = 1.0;
-            sr->detail = "Verified (cached receipt)";
-            append_log("Stage verify: matched cached receipt (" + verify_key.substr(0, 12) + ")");
+            sr->detail = "Manifest reused from cache (metadata check only)";
+            append_log("Stage verify: matched cached receipt (" + verify_key.substr(0, 12) + "; RomFS not re-hashed)");
         } else {
+            sr->progress = 0.2;
+            sr->detail = "Indexing RomFS content SHA-256 hashes...";
+            snap.detail = sr->detail;
+            append_log("Stage verify: computing RomFS content SHA-256 manifest (" +
+                       std::to_string(romfs_file_count) + " files)...");
+
+            const RomfsContentManifestResult cres = compute_romfs_content_manifest(
+                romfs_dir,
+                [&](uint64_t done_bytes, uint64_t total_bytes, uint64_t done_files, uint64_t total_files) {
+                    const double bf = total_bytes ? static_cast<double>(done_bytes) / static_cast<double>(total_bytes) : 1.0;
+                    sr->progress = 0.2 + 0.75 * std::clamp(bf, 0.0, 1.0);
+                    sr->detail = "Indexing RomFS (" + std::to_string(done_files) + " / " + std::to_string(total_files) + " files)";
+                    snap.detail = sr->detail;
+                    emit();
+                },
+                cancel_flag);
+            if (cres.cancelled) {
+                return finish_error("verify", "Cancelled during RomFS integrity indexing.", true);
+            }
+            if (!cres.ok) {
+                return finish_error("verify", cres.problems.empty() ? "RomFS content indexing failed." : cres.problems.front(), false);
+            }
+            if (cres.file_count != romfs_file_count || cres.listing_sha256 != romfs_list_sha) {
+                return finish_error("verify", "RomFS contents changed during verification; please retry.", false);
+            }
+            romfs_content_sha = cres.content_sha256;
+            romfs_total_bytes = cres.total_bytes;
+
             std::string staging_dir;
             if (!create_stage_staging_dir(req.cache_root, "verify", verify_key, staging_dir, err)) {
                 return finish_error("verify", err, false);
             }
+            const std::string manifest_tsv = serialize_romfs_content_manifest(cres.entries);
+            const fs::path manifest_dst = fs::path(staging_dir) / kRomfsManifestFilename;
+            if (!write_stage_file_atomic(manifest_dst.string(), manifest_tsv, err)) {
+                remove_staging_dir(req.cache_root, staging_dir);
+                return finish_error("verify", err, false);
+            }
+            std::string written_sha;
+            uint64_t written_sz = 0;
+            if (!snap_util::sha256_file(manifest_dst.string(), &written_sha, &written_sz) ||
+                written_sz != manifest_tsv.size() || written_sha != romfs_content_sha) {
+                remove_staging_dir(req.cache_root, staging_dir);
+                return finish_error("verify", "Failed verifying written RomFS content manifest.", false);
+            }
+
             StageReceipt rec;
             rec.stage = "verify";
             rec.key = verify_key;
+            rec.files.push_back({kRomfsManifestFilename, written_sz, written_sha});
             rec.meta["game_version"] = req.version_table.game_version;
             rec.meta["main_image_sha256"] = main_img_sha;
             rec.meta["sdk_image_sha256"] = sdk_img_sha;
             rec.meta["romfs_listing_sha256"] = romfs_list_sha;
+            rec.meta["romfs_content_sha256"] = romfs_content_sha;
+            rec.meta["romfs_file_count"] = std::to_string(romfs_file_count);
+            rec.meta["romfs_total_bytes"] = std::to_string(romfs_total_bytes);
             std::string final_vdir;
             if (!commit_stage_dir(req.cache_root, staging_dir, rec, final_vdir, err)) {
                 remove_staging_dir(req.cache_root, staging_dir);
                 return finish_error("verify", err, false);
             }
+            snap.full_content_hashed = true;
             sr->status = PrepStageStatus::Done;
             sr->progress = 1.0;
-            sr->detail = "Verified " + req.version_table.game_version;
-            append_log("Stage verify: passed (" + req.version_table.game_version + ")");
+            sr->detail = "Verified " + req.version_table.game_version + " (" + std::to_string(romfs_file_count) + " files hashed)";
+            append_log("Stage verify: passed & freshly hashed (" + req.version_table.game_version + ")");
         }
     }
 
@@ -603,6 +673,10 @@ bool run_game_preparation_sync(const PrepRunRequest &req,
     active.sdk_elf_sha256 = sdk_elf_sha;
     active.main_elf_size = main_elf_sz;
     active.sdk_elf_size = sdk_elf_sz;
+    active.romfs_file_count = romfs_file_count;
+    active.romfs_total_bytes = romfs_total_bytes;
+    active.romfs_listing_sha256 = romfs_list_sha;
+    active.romfs_content_sha256 = romfs_content_sha;
     active.cached_bytes = measure_prep_cache_bytes(req.cache_root);
     active.verified_at = static_cast<int64_t>(std::time(nullptr));
 
@@ -765,6 +839,7 @@ bool AsyncValidationWorker::take_completed(SourceValidationReport &out) {
 }
 
 AsyncCacheVerifyWorker::~AsyncCacheVerifyWorker() {
+    request_cancel();
     wait();
 }
 
@@ -773,7 +848,9 @@ bool AsyncCacheVerifyWorker::is_running() const {
 }
 
 void AsyncCacheVerifyWorker::start(const std::string &cache_root, bool full_hash, const VersionTable &table) {
+    request_cancel();
     wait();
+    cancel_.store(false, std::memory_order_release);
     {
         std::lock_guard<std::mutex> lk(mu_);
         has_result_ = false;
@@ -783,7 +860,8 @@ void AsyncCacheVerifyWorker::start(const std::string &cache_root, bool full_hash
     worker_ = std::thread([this, cache_root, full_hash, table]() {
         CacheVerifyReport rep;
         try {
-            rep = full_hash ? verify_active_cache(cache_root, table) : fast_check_active_cache(cache_root, table);
+            rep = full_hash ? verify_active_cache(cache_root, table, &cancel_)
+                            : fast_check_active_cache(cache_root, table);
         } catch (const std::exception &e) {
             rep.ok = false;
             rep.summary = std::string("Cache verification error: ") + e.what();
@@ -800,6 +878,10 @@ void AsyncCacheVerifyWorker::start(const std::string &cache_root, bool full_hash
         }
         running_.store(false, std::memory_order_release);
     });
+}
+
+void AsyncCacheVerifyWorker::request_cancel() {
+    cancel_.store(true, std::memory_order_release);
 }
 
 void AsyncCacheVerifyWorker::wait() {

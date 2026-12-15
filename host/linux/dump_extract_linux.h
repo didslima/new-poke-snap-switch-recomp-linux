@@ -58,6 +58,11 @@ struct DumpFileInfo {
     std::string name;
     std::string kind; // "nsp" | "xci"
     uint64_t size = 0;
+    uint64_t dev = 0;
+    uint64_t ino = 0;
+    int64_t mtime_sec = 0;
+    int64_t mtime_nsec = 0;
+    bool has_stat = false;
     ContainerMemberMap members;
     std::vector<CnmtTitleInfo> titles;
     std::string error;

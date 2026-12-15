@@ -38,6 +38,7 @@ struct LauncherHealthSummary {
     int total_count = 6;
     bool ready_to_launch = false;
     bool using_managed_cache = false;
+    bool cache_verification_failed = false;
     std::string summary_error;
 };
 
@@ -88,6 +89,7 @@ enum class LauncherActionKind {
     CancelPreparation,
     // Cache management actions:
     VerifyCache,
+    CancelCacheVerify,
     RebuildCache,
     ClearCacheConfirmed,
     // Legacy / shared actions:
@@ -165,6 +167,22 @@ LauncherHealthSummary evaluate_launcher_health(const LauncherConfig &cfg,
 LauncherScreen determine_initial_screen(const LauncherConfig &cfg,
                                         const CacheVerifyReport &cache_status,
                                         bool builtin_aot_linked = false);
+
+// Computes truthful post-preparation cache status: sets `full_content_verified` ONLY when
+// preparation actually hashed all RomFS contents (never when the verify stage was reused from cache).
+CacheVerifyReport resolve_post_prep_cache_status(const std::string &cache_root,
+                                                 const PrepProgressSnapshot &prep,
+                                                 const VersionTable &table = default_v201_version_table());
+
+// Applies a completed/cancelled background cache-verification report to `model` without
+// falsely claiming full verification on cancel or masking failures.
+void apply_cache_verify_result(LauncherUiModel &model, CacheVerifyReport crep);
+
+// Refreshes `model.cache_status` during navigation (e.g., to Ready or CacheManager): preserves
+// explicit verification failures and only carries `full_content_verified` when the exact same
+// active cache manifest was already full-content verified in this session.
+void refresh_cache_status_after_navigation(LauncherUiModel &model,
+                                           const VersionTable &table = default_v201_version_table());
 
 // Shortens a long filesystem path for card display while keeping the meaningful tail readable.
 std::string shorten_path_for_display(const std::string &path, size_t max_chars = 46);

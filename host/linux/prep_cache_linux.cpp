@@ -4,13 +4,20 @@
 #include <fcntl.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
+#ifndef RENAME_NOREPLACE
+#define RENAME_NOREPLACE (1u << 0)
+#endif
+
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cerrno>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <filesystem>
@@ -69,6 +76,33 @@ bool parse_nonneg_u64(const hle::Json *v, uint64_t &out) {
     return true;
 }
 
+bool parse_decimal_u64(const std::string &s, uint64_t &out) {
+    if (s.empty()) return false;
+    for (unsigned char c : s) {
+        if (!std::isdigit(c)) return false;
+    }
+    errno = 0;
+    char *endp = nullptr;
+    const unsigned long long v = std::strtoull(s.c_str(), &endp, 10);
+    if (errno != 0 || !endp || *endp != '\0') return false;
+    out = static_cast<uint64_t>(v);
+    return true;
+}
+
+bool count_regular_files_strict(const fs::path &dir, uint64_t &count_out) {
+    count_out = 0;
+    std::error_code ec;
+    if (!fs::is_directory(dir, ec) || ec) return false;
+    for (auto it = fs::recursive_directory_iterator(dir, ec);
+         !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
+        const fs::file_status st = it->symlink_status(ec);
+        if (ec) return false;
+        if (fs::is_symlink(st)) return false;
+        if (fs::is_regular_file(st)) ++count_out;
+    }
+    return !ec;
+}
+
 bool is_valid_aarch64_elf_header(const fs::path &p) {
     FILE *f = std::fopen(p.c_str(), "rb");
     if (!f) return false;
@@ -82,16 +116,6 @@ bool is_valid_aarch64_elf_header(const fs::path &p) {
     std::memcpy(&e_type, h + 16, 2);
     std::memcpy(&e_machine, h + 18, 2);
     return (e_type == 3 || e_type == 2) && e_machine == 183; // ET_DYN/ET_EXEC, EM_AARCH64
-}
-
-bool dir_has_regular_file(const fs::path &dir) {
-    std::error_code ec;
-    if (!fs::is_directory(dir, ec) || ec) return false;
-    for (auto it = fs::recursive_directory_iterator(dir, fs::directory_options::skip_permission_denied, ec);
-         !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
-        if (!it->is_symlink(ec) && it->is_regular_file(ec) && !ec) return true;
-    }
-    return false;
 }
 
 void fsync_parent_dir(const fs::path &p) {
@@ -144,7 +168,9 @@ bool write_text_atomic(const fs::path &dst, const std::string &content, std::str
             return false;
         }
     }
-    const fs::path tmp = dst.string() + ".tmp." + std::to_string(static_cast<long>(::getpid()));
+    static std::atomic<uint64_t> tmp_seq{0};
+    const uint64_t seq = tmp_seq.fetch_add(1, std::memory_order_relaxed);
+    const fs::path tmp = dst.string() + ".tmp." + std::to_string(static_cast<long>(::getpid())) + "." + std::to_string(seq);
     const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
     if (fd < 0) {
         err = "cannot create \"" + tmp.string() + "\": " + std::strerror(errno);
@@ -333,23 +359,60 @@ PrepCacheLock &PrepCacheLock::operator=(PrepCacheLock &&other) noexcept {
     return *this;
 }
 
-bool PrepCacheLock::acquire(const std::string &cache_root, std::string &err) {
+CacheLockResult PrepCacheLock::acquire_cancellable(const std::string &cache_root,
+                                                   std::string &err,
+                                                   const std::atomic<bool> *cancel_flag,
+                                                   int poll_interval_ms) {
     release();
-    if (!open_prep_cache_root(cache_root, err)) return false;
+    err.clear();
+    if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) {
+        err = "Cancelled while waiting for preparation cache lock.";
+        return CacheLockResult::Cancelled;
+    }
+    if (!open_prep_cache_root(cache_root, err)) return CacheLockResult::Error;
     const fs::path lock_path = fs::path(cache_root) / "lock";
     const int fd = ::open(lock_path.c_str(), O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0644);
     if (fd < 0) {
         err = "cannot open cache lock \"" + lock_path.string() + "\": " + std::strerror(errno);
-        return false;
+        return CacheLockResult::Error;
     }
-    while (::flock(fd, LOCK_EX) != 0) {
-        if (errno == EINTR) continue;
-        err = "cannot lock preparation cache: " + std::string(std::strerror(errno));
+
+    const int interval_ms = std::clamp(poll_interval_ms, 5, 250);
+    for (;;) {
+        if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) {
+            ::close(fd);
+            err = "Cancelled while waiting for preparation cache lock.";
+            return CacheLockResult::Cancelled;
+        }
+        if (::flock(fd, LOCK_EX | LOCK_NB) == 0) {
+            fd_ = fd;
+            return CacheLockResult::Acquired;
+        }
+        const int e = errno;
+        if (e == EINTR) {
+            continue;
+        }
+        if (e == EWOULDBLOCK || e == EAGAIN) {
+            struct timespec ts{};
+            ts.tv_sec = interval_ms / 1000;
+            ts.tv_nsec = static_cast<long>(interval_ms % 1000) * 1000000L;
+            (void)::nanosleep(&ts, nullptr);
+            continue;
+        }
+        err = "cannot lock preparation cache: " + std::string(std::strerror(e));
         ::close(fd);
-        return false;
+        return CacheLockResult::Error;
     }
-    fd_ = fd;
-    return true;
+}
+
+bool PrepCacheLock::acquire(const std::string &cache_root,
+                            std::string &err,
+                            const std::atomic<bool> *cancel_flag,
+                            bool *cancelled_out) {
+    if (cancelled_out) *cancelled_out = false;
+    const CacheLockResult res = acquire_cancellable(cache_root, err, cancel_flag);
+    if (cancelled_out) *cancelled_out = (res == CacheLockResult::Cancelled);
+    return res == CacheLockResult::Acquired;
 }
 
 void PrepCacheLock::release() {
@@ -370,43 +433,233 @@ std::string compute_stage_key(const std::vector<std::string> &parts) {
     return h.finish_hex();
 }
 
+namespace {
+
+constexpr const char *kPrepCacheMarkerText =
+    "Snap Recomp Linux preparation cache. Disposable; saves live in XDG_DATA_HOME.\n";
+
+int rename_noreplace(const fs::path &src, const fs::path &dst) {
+#ifdef SYS_renameat2
+    const long r = ::syscall(SYS_renameat2, AT_FDCWD, src.c_str(), AT_FDCWD, dst.c_str(), RENAME_NOREPLACE);
+    if (r == 0) return 0;
+    if (errno != ENOSYS && errno != EINVAL) return -1;
+#endif
+    struct stat st{};
+    if (::lstat(dst.c_str(), &st) == 0) {
+        errno = EEXIST;
+        return -1;
+    }
+    return ::rename(src.c_str(), dst.c_str());
+}
+
+bool write_marker_fd_exact(int fd, const fs::path &path_for_err, std::string &err) {
+    const size_t len = std::strlen(kPrepCacheMarkerText);
+    size_t off = 0;
+    while (off < len) {
+        const ssize_t w = ::write(fd, kPrepCacheMarkerText + off, len - off);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            err = "cannot write \"" + path_for_err.string() + "\": " + std::strerror(errno);
+            return false;
+        }
+        off += static_cast<size_t>(w);
+    }
+    if (::fsync(fd) != 0) {
+        err = "cannot fsync \"" + path_for_err.string() + "\": " + std::strerror(errno);
+        return false;
+    }
+    return true;
+}
+
+bool publish_marker_into_empty_dir(const fs::path &root, std::string &err) {
+    const fs::path marker = root / kPrepCacheMarker;
+    const fs::path parent = root.parent_path();
+
+    // Prefer staging the marker outside `root` so concurrent callers never observe a
+    // temporary non-marker file inside `root`.
+    if (!parent.empty()) {
+        std::string tmpl = (parent / ".snap_prep_marker.XXXXXX").string();
+        std::vector<char> buf(tmpl.begin(), tmpl.end());
+        buf.push_back('\0');
+        const int fd = ::mkostemp(buf.data(), O_CLOEXEC);
+        if (fd >= 0) {
+            const fs::path tmp_file(buf.data());
+            const bool wrote = write_marker_fd_exact(fd, tmp_file, err);
+            const bool closed = (::close(fd) == 0);
+            if (!wrote || !closed) {
+                if (wrote && !closed) err = "cannot close \"" + tmp_file.string() + "\": " + std::strerror(errno);
+                ::unlink(tmp_file.c_str());
+                return false;
+            }
+            (void)::chmod(tmp_file.c_str(), 0644);
+            if (rename_noreplace(tmp_file, marker) == 0) {
+                fsync_parent_dir(marker);
+                return true;
+            }
+            const int re = errno;
+            ::unlink(tmp_file.c_str());
+            if (re == EEXIST) {
+                struct stat mst{};
+                if (::lstat(marker.c_str(), &mst) == 0 && S_ISREG(mst.st_mode)) {
+                    return true;
+                }
+                err = "preparation cache marker \"" + marker.string() + "\" is not a regular file";
+                return false;
+            }
+            err = "cannot finalize cache marker \"" + marker.string() + "\": " + std::strerror(re);
+            return false;
+        }
+    }
+
+    // Fallback when parent directory is not writable (only pre-created `root` is writable):
+    // O_CREAT | O_EXCL | O_NOFOLLOW creates the marker directly without leaving a non-marker temp file.
+    const int fd = ::open(marker.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+    if (fd < 0) {
+        if (errno == EEXIST) {
+            struct stat mst{};
+            if (::lstat(marker.c_str(), &mst) == 0 && S_ISREG(mst.st_mode)) {
+                return true;
+            }
+            err = "preparation cache marker \"" + marker.string() + "\" is not a regular file";
+            return false;
+        }
+        err = "cannot create cache marker \"" + marker.string() + "\": " + std::strerror(errno);
+        return false;
+    }
+    const bool wrote = write_marker_fd_exact(fd, marker, err);
+    const bool closed = (::close(fd) == 0);
+    if (!wrote || !closed) {
+        if (wrote && !closed) err = "cannot close \"" + marker.string() + "\": " + std::strerror(errno);
+        ::unlink(marker.c_str());
+        return false;
+    }
+    fsync_parent_dir(marker);
+    return true;
+}
+
+} // namespace
+
 bool open_prep_cache_root(const std::string &cache_root, std::string &err) {
+    err.clear();
     if (cache_root.empty()) {
         err = "preparation cache path is empty";
         return false;
     }
-    const fs::path root(cache_root);
-    if (is_symlink_path(root)) {
-        err = "preparation cache root \"" + cache_root + "\" is a symlink; refusing to use it";
+
+    // Strip trailing slashes cleanly so parent_path() / filename() are well-defined.
+    std::string trimmed = cache_root;
+    while (trimmed.size() > 1 && trimmed.back() == '/') trimmed.pop_back();
+    if (trimmed == "/") {
+        err = "refusing to use filesystem root \"/\" as preparation cache root";
         return false;
     }
-    std::error_code ec;
-    if (fs::exists(root, ec) && !ec) {
-        if (!fs::is_directory(root, ec) || ec) {
-            err = "preparation cache root \"" + cache_root + "\" is not a directory";
+    const fs::path root(trimmed);
+
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        struct stat st{};
+        if (::lstat(root.c_str(), &st) == 0) {
+            if (S_ISLNK(st.st_mode)) {
+                err = "preparation cache root \"" + cache_root + "\" is a symlink; refusing to use it";
+                return false;
+            }
+            if (!S_ISDIR(st.st_mode)) {
+                err = "preparation cache root \"" + cache_root + "\" is not a directory";
+                return false;
+            }
+            const fs::path marker = root / kPrepCacheMarker;
+            struct stat mst{};
+            if (::lstat(marker.c_str(), &mst) == 0) {
+                if (S_ISLNK(mst.st_mode) || !S_ISREG(mst.st_mode)) {
+                    err = "preparation cache marker \"" + marker.string() + "\" is a symlink or not a regular file";
+                    return false;
+                }
+                return true;
+            }
+            std::error_code ec;
+            auto it = fs::directory_iterator(root, ec);
+            if (ec) {
+                err = "cannot inspect preparation cache root \"" + cache_root + "\": " + ec.message();
+                return false;
+            }
+            if (it != fs::directory_iterator()) {
+                // Re-check marker once in case another process created it concurrently between lstat and readdir.
+                if (::lstat(marker.c_str(), &mst) == 0 && S_ISREG(mst.st_mode)) {
+                    return true;
+                }
+                err = "preparation cache root \"" + cache_root + "\" is not empty and lacks " +
+                      std::string(kPrepCacheMarker) + "; refusing to use it";
+                return false;
+            }
+            return publish_marker_into_empty_dir(root, err);
+        }
+
+        if (errno != ENOENT) {
+            err = "cannot inspect preparation cache root \"" + cache_root + "\": " + std::strerror(errno);
             return false;
         }
-        const bool has_marker = fs::is_regular_file(root / kPrepCacheMarker, ec) && !ec;
-        const bool non_empty = fs::directory_iterator(root, ec) != fs::directory_iterator();
-        if (non_empty && !has_marker) {
-            err = "preparation cache root \"" + cache_root + "\" is not empty and lacks " +
-                  std::string(kPrepCacheMarker) + "; refusing to use it";
-            return false;
-        }
-    } else {
-        fs::create_directories(root, ec);
+
+        // Nonexistent cache root: stage a private mode-0700 sibling directory already containing
+        // the fsync'd marker, then publish it atomically via RENAME_NOREPLACE so concurrent
+        // processes can never observe an unmarked directory or partial temp file inside `root`.
+        const fs::path parent = root.parent_path().empty() ? fs::path(".") : root.parent_path();
+        std::error_code ec;
+        fs::create_directories(parent, ec);
         if (ec) {
-            err = "cannot create preparation cache root \"" + cache_root + "\": " + ec.message();
+            err = "cannot create parent directory for preparation cache \"" + parent.string() + "\": " + ec.message();
             return false;
         }
-    }
-    const fs::path marker = root / kPrepCacheMarker;
-    if (!fs::exists(marker, ec)) {
-        if (!write_text_atomic(marker, "Snap Recomp Linux preparation cache. Disposable; saves live in XDG_DATA_HOME.\n", err)) {
+
+        std::string tmpl = (parent / ".snap_prep_init.XXXXXX").string();
+        std::vector<char> buf(tmpl.begin(), tmpl.end());
+        buf.push_back('\0');
+        char *created = ::mkdtemp(buf.data());
+        if (!created) {
+            err = "cannot stage preparation cache root in \"" + parent.string() + "\": " + std::strerror(errno);
             return false;
         }
+        const fs::path staging(created);
+        struct StagingCleanup {
+            fs::path p;
+            bool active = true;
+            ~StagingCleanup() {
+                if (active) {
+                    std::error_code e;
+                    fs::remove_all(p, e);
+                }
+            }
+        } cleanup{staging, true};
+
+        const fs::path staged_marker = staging / kPrepCacheMarker;
+        const int mfd = ::open(staged_marker.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+        if (mfd < 0) {
+            err = "cannot create staged cache marker: " + std::string(std::strerror(errno));
+            return false;
+        }
+        const bool wrote = write_marker_fd_exact(mfd, staged_marker, err);
+        const bool closed = (::close(mfd) == 0);
+        if (!wrote || !closed) {
+            if (wrote && !closed) err = "cannot close staged cache marker: " + std::string(std::strerror(errno));
+            return false;
+        }
+        fsync_parent_dir(staged_marker);
+
+        if (rename_noreplace(staging, root) == 0) {
+            cleanup.active = false;
+            fsync_parent_dir(root);
+            return true;
+        }
+        const int re = errno;
+        if (re == EEXIST || re == ENOTEMPTY) {
+            // Another process published `root` concurrently; cleanup removes our staging dir and
+            // the next iteration validates the winner's directory.
+            continue;
+        }
+        err = "cannot publish preparation cache root \"" + cache_root + "\": " + std::strerror(re);
+        return false;
     }
-    return true;
+
+    err = "preparation cache root \"" + cache_root + "\" could not be initialized after concurrent retries";
+    return false;
 }
 
 void sweep_stale_prep_staging(const std::string &cache_root) {
@@ -462,14 +715,13 @@ bool has_complete_stage(const std::string &cache_root, const std::string &stage,
     if (r.stage != stage || r.key != key) return false;
 
     // Require expected artifacts per stage kind so empty/truncated receipts cannot pass.
-    if (stage == "extract" || stage == "elf") {
+    if (stage == "extract" || stage == "elf" || stage == "verify") {
         if (r.files.empty()) return false;
-    } else if (stage == "verify") {
-        if (r.meta.empty()) return false;
     }
 
     bool saw_exefs_main = false, saw_exefs_sdk = false;
     bool saw_main_elf = false, saw_sdk_elf = false;
+    const StageFileRecord *verify_manifest_rec = nullptr;
     for (const auto &f : r.files) {
         if (!is_safe_rel_path(f.rel_path) || f.size == 0 || !is_valid_sha256_hex(f.sha256)) return false;
         const fs::path fp = dir / f.rel_path;
@@ -481,12 +733,31 @@ bool has_complete_stage(const std::string &cache_root, const std::string &stage,
         if (f.rel_path == "exefs/sdk") saw_exefs_sdk = true;
         if (f.rel_path == "main.elf") saw_main_elf = true;
         if (f.rel_path == "sdk.elf") saw_sdk_elf = true;
+        if (f.rel_path == kRomfsManifestFilename) verify_manifest_rec = &f;
     }
     if (stage == "extract") {
         if (!saw_exefs_main || !saw_exefs_sdk) return false;
         const fs::path romfs = dir / "romfs";
         if (is_symlink_path(romfs) || !fs::is_directory(romfs, ec) || ec) return false;
-        if (!dir_has_regular_file(romfs)) return false;
+        auto it_cnt = r.meta.find("romfs_file_count");
+        uint64_t want_cnt = 0;
+        if (it_cnt == r.meta.end() || !parse_decimal_u64(it_cnt->second, want_cnt) || want_cnt == 0) {
+            return false;
+        }
+        uint64_t actual_cnt = 0;
+        if (!count_regular_files_strict(romfs, actual_cnt) || actual_cnt != want_cnt) {
+            return false;
+        }
+    } else if (stage == "verify") {
+        if (!verify_manifest_rec) return false;
+        auto it_cnt = r.meta.find("romfs_file_count");
+        auto it_lsha = r.meta.find("romfs_listing_sha256");
+        auto it_csha = r.meta.find("romfs_content_sha256");
+        uint64_t want_cnt = 0;
+        if (it_cnt == r.meta.end() || !parse_decimal_u64(it_cnt->second, want_cnt) || want_cnt == 0) return false;
+        if (it_lsha == r.meta.end() || !is_valid_sha256_hex(it_lsha->second)) return false;
+        if (it_csha == r.meta.end() || !is_valid_sha256_hex(it_csha->second)) return false;
+        if (it_csha->second != verify_manifest_rec->sha256) return false;
     } else if (stage == "elf") {
         if (!saw_main_elf || !saw_sdk_elf) return false;
     }
@@ -566,6 +837,10 @@ void remove_staging_dir(const std::string &cache_root, const std::string &dir_pa
     safe_remove_inside_cache(fs::path(cache_root), fs::path(dir_path));
 }
 
+bool write_stage_file_atomic(const std::string &dst_path, const std::string &content, std::string &err) {
+    return write_text_atomic(fs::path(dst_path), content, err);
+}
+
 bool write_active_cache_manifest(const std::string &cache_root, const ActiveCacheManifest &m, std::string &err) {
     if (!open_prep_cache_root(cache_root, err)) return false;
     hle::Json j = hle::Json::object();
@@ -583,6 +858,10 @@ bool write_active_cache_manifest(const std::string &cache_root, const ActiveCach
     j.set("sdk_elf_sha256", hle::Json::string(m.sdk_elf_sha256));
     j.set("main_elf_size", hle::Json::number(static_cast<double>(m.main_elf_size)));
     j.set("sdk_elf_size", hle::Json::number(static_cast<double>(m.sdk_elf_size)));
+    j.set("romfs_file_count", hle::Json::number(static_cast<double>(m.romfs_file_count)));
+    j.set("romfs_total_bytes", hle::Json::number(static_cast<double>(m.romfs_total_bytes)));
+    j.set("romfs_listing_sha256", hle::Json::string(m.romfs_listing_sha256));
+    j.set("romfs_content_sha256", hle::Json::string(m.romfs_content_sha256));
     j.set("cached_bytes", hle::Json::number(static_cast<double>(m.cached_bytes)));
     j.set("verified_at", hle::Json::number(static_cast<double>(m.verified_at ? m.verified_at : std::time(nullptr))));
     std::string dumped;
@@ -631,6 +910,20 @@ bool load_active_cache_manifest(const std::string &cache_root, ActiveCacheManife
             return false;
         }
     }
+    if (const auto *v = j.get("romfs_file_count")) {
+        if (!parse_nonneg_u64(v, m.romfs_file_count)) {
+            err = "active cache manifest has invalid romfs_file_count";
+            return false;
+        }
+    }
+    if (const auto *v = j.get("romfs_total_bytes")) {
+        if (!parse_nonneg_u64(v, m.romfs_total_bytes)) {
+            err = "active cache manifest has invalid romfs_total_bytes";
+            return false;
+        }
+    }
+    if (const auto *v = j.get("romfs_listing_sha256")) m.romfs_listing_sha256 = v->str();
+    if (const auto *v = j.get("romfs_content_sha256")) m.romfs_content_sha256 = v->str();
     if (const auto *v = j.get("cached_bytes")) {
         if (!parse_nonneg_u64(v, m.cached_bytes)) {
             err = "active cache manifest has invalid cached_bytes";
@@ -649,7 +942,16 @@ bool load_active_cache_manifest(const std::string &cache_root, ActiveCacheManife
     return true;
 }
 
-static CacheVerifyReport verify_cache_impl(const std::string &cache_root, const VersionTable &table, bool full_hash) {
+enum class CacheVerifyDepth {
+    FastMetadata = 0,
+    PreLaunch,
+    FullContent,
+};
+
+static CacheVerifyReport verify_cache_impl(const std::string &cache_root,
+                                           const VersionTable &table,
+                                           CacheVerifyDepth depth,
+                                           const std::atomic<bool> *cancel_flag) {
     CacheVerifyReport rep;
     rep.total_cache_bytes = measure_prep_cache_bytes(cache_root);
 
@@ -660,14 +962,23 @@ static CacheVerifyReport verify_cache_impl(const std::string &cache_root, const 
     }
     rep.has_active = true;
 
+    const bool hash_small_artifacts = (depth == CacheVerifyDepth::PreLaunch || depth == CacheVerifyDepth::FullContent);
+    const bool hash_romfs_contents = (depth == CacheVerifyDepth::FullContent);
+
     StageReceipt extract_rec;
     const bool has_extract = !rep.active.extract_key.empty();
-    if (has_extract && !has_complete_stage(cache_root, "extract", rep.active.extract_key, &extract_rec)) {
+    const bool extract_stage_ok = !has_extract || has_complete_stage(cache_root, "extract", rep.active.extract_key, &extract_rec);
+    if (has_extract && !extract_stage_ok) {
         rep.problems.push_back("Cached extraction stage is missing or incomplete.");
     }
-    if (!rep.active.verify_key.empty() && !has_complete_stage(cache_root, "verify", rep.active.verify_key)) {
-        rep.problems.push_back("Cached verification receipt is missing.");
+
+    StageReceipt verify_rec;
+    const bool verify_stage_ok = !rep.active.verify_key.empty() &&
+                                 has_complete_stage(cache_root, "verify", rep.active.verify_key, &verify_rec);
+    if (!verify_stage_ok) {
+        rep.problems.push_back("Cached verification stage or RomFS content manifest is missing or incomplete.");
     }
+
     StageReceipt elf_rec;
     const bool elf_stage_ok = !rep.active.elf_key.empty() &&
                               has_complete_stage(cache_root, "elf", rep.active.elf_key, &elf_rec);
@@ -718,7 +1029,7 @@ static CacheVerifyReport verify_cache_impl(const std::string &cache_root, const 
             rep.problems.push_back(std::string("Cached ") + label + " is not a valid AArch64 ELF64 binary.");
             return;
         }
-        if (full_hash) {
+        if (hash_small_artifacts) {
             std::string got_hex;
             uint64_t hashed_sz = 0;
             if (!snap_util::sha256_file(path, &got_hex, &hashed_sz) || hashed_sz != want_sz || got_hex != want_sha) {
@@ -739,15 +1050,97 @@ static CacheVerifyReport verify_cache_impl(const std::string &cache_root, const 
         }
     }
 
-    const RomfsCheckResult rchk = check_romfs_version(rep.active.romfs, table, false, full_hash);
+    // Validate RomFS manifest metadata and cross-check file counts across active.json, verify, extract, and version table.
+    if (rep.active.romfs_file_count == 0 ||
+        !is_valid_sha256_hex(rep.active.romfs_listing_sha256) ||
+        !is_valid_sha256_hex(rep.active.romfs_content_sha256)) {
+        rep.problems.push_back("Active cache manifest is missing RomFS content-integrity metadata.");
+    }
+    if (table.romfs_file_count > 0 && rep.active.romfs_file_count != table.romfs_file_count) {
+        rep.problems.push_back("Active cache RomFS file count (" + std::to_string(rep.active.romfs_file_count) +
+                               ") disagrees with expected game version (" + std::to_string(table.romfs_file_count) + ").");
+    }
+    if (has_extract && extract_stage_ok) {
+        uint64_t ext_cnt = 0;
+        auto it = extract_rec.meta.find("romfs_file_count");
+        if (it == extract_rec.meta.end() || !parse_decimal_u64(it->second, ext_cnt) ||
+            ext_cnt != rep.active.romfs_file_count) {
+            rep.problems.push_back("Extraction stage romfs_file_count disagrees with active cache manifest.");
+        }
+    }
+    if (verify_stage_ok) {
+        uint64_t ver_cnt = 0;
+        auto it_cnt = verify_rec.meta.find("romfs_file_count");
+        auto it_lsha = verify_rec.meta.find("romfs_listing_sha256");
+        auto it_csha = verify_rec.meta.find("romfs_content_sha256");
+        if (it_cnt == verify_rec.meta.end() || !parse_decimal_u64(it_cnt->second, ver_cnt) ||
+            ver_cnt != rep.active.romfs_file_count) {
+            rep.problems.push_back("Verification receipt romfs_file_count disagrees with active cache manifest.");
+        }
+        if (it_lsha == verify_rec.meta.end() || it_lsha->second != rep.active.romfs_listing_sha256) {
+            rep.problems.push_back("Verification receipt RomFS listing hash disagrees with active cache manifest.");
+        }
+        if (it_csha == verify_rec.meta.end() || it_csha->second != rep.active.romfs_content_sha256) {
+            rep.problems.push_back("Verification receipt RomFS content hash disagrees with active cache manifest.");
+        }
+    }
+
+    // Fast listing/sentinel/count check (~29 ms on 3,310 files; zero file data reads)
+    const RomfsCheckResult rchk = check_romfs_version(rep.active.romfs, table, false, true);
     if (!rchk.ok) {
         for (const auto &p : rchk.problems) rep.problems.push_back(p);
+    } else {
+        if (rep.active.romfs_file_count > 0 && rchk.file_count != rep.active.romfs_file_count) {
+            rep.problems.push_back("RomFS file count changed (" + std::to_string(rchk.file_count) +
+                                   " found, " + std::to_string(rep.active.romfs_file_count) + " expected).");
+        }
+        if (!rep.active.romfs_listing_sha256.empty() && rchk.listing_sha256 != rep.active.romfs_listing_sha256) {
+            rep.problems.push_back("RomFS file listing changed since cache preparation (missing, extra, or resized files).");
+        }
+    }
+
+    // Check cached romfs_manifest.tsv integrity (and hash every RomFS file in FullContent mode).
+    if (verify_stage_ok && hash_small_artifacts) {
+        const fs::path manifest_path = fs::path(prep_stage_dir(cache_root, "verify", rep.active.verify_key)) / kRomfsManifestFilename;
+        std::string manifest_raw, rerr;
+        if (!read_text_file(manifest_path, manifest_raw, rerr)) {
+            rep.problems.push_back("Cached RomFS content manifest cannot be read: " + rerr);
+        } else {
+            std::vector<RomfsContentEntry> expected_entries;
+            std::string parsed_sha, perr;
+            if (!parse_romfs_content_manifest(manifest_raw, expected_entries, parsed_sha, perr)) {
+                rep.problems.push_back("Cached RomFS content manifest is corrupted: " + perr);
+            } else if (parsed_sha != rep.active.romfs_content_sha256) {
+                rep.problems.push_back("Cached RomFS content manifest failed SHA-256 verification.");
+            } else if (expected_entries.size() != rep.active.romfs_file_count) {
+                rep.problems.push_back("Cached RomFS content manifest entry count (" +
+                                       std::to_string(expected_entries.size()) + ") disagrees with expected count (" +
+                                       std::to_string(rep.active.romfs_file_count) + ").");
+            } else if (hash_romfs_contents) {
+                const RomfsContentManifestResult cres = verify_romfs_content_manifest(
+                    rep.active.romfs, expected_entries, rep.active.romfs_content_sha256, cancel_flag);
+                if (cres.cancelled) {
+                    rep.cancelled = true;
+                    rep.problems.push_back("Full cache integrity verification was cancelled.");
+                } else if (!cres.ok) {
+                    for (const auto &p : cres.problems) rep.problems.push_back(p);
+                }
+            }
+        }
     }
 
     rep.ok = rep.problems.empty();
+    rep.full_content_verified = rep.ok && hash_romfs_contents;
     if (rep.ok) {
-        rep.summary = std::string("Cache verified (") + rep.active.game_version + ", " +
-                      format_bytes_human(rep.total_cache_bytes) + ").";
+        if (hash_romfs_contents) {
+            rep.summary = std::string("Full content integrity verified (") + rep.active.game_version + ", " +
+                          std::to_string(rep.active.romfs_file_count) + " RomFS files hashed, " +
+                          format_bytes_human(rep.total_cache_bytes) + ").";
+        } else {
+            rep.summary = std::string("Quick metadata check passed (") + rep.active.game_version + ", " +
+                          std::to_string(rep.active.romfs_file_count) + " files listed, " +
+                          format_bytes_human(rep.total_cache_bytes) + ").";
+        }
     } else {
         rep.summary = rep.problems.front();
     }
@@ -755,11 +1148,16 @@ static CacheVerifyReport verify_cache_impl(const std::string &cache_root, const 
 }
 
 CacheVerifyReport fast_check_active_cache(const std::string &cache_root, const VersionTable &table) {
-    return verify_cache_impl(cache_root, table, false);
+    return verify_cache_impl(cache_root, table, CacheVerifyDepth::FastMetadata, nullptr);
 }
 
-CacheVerifyReport verify_active_cache(const std::string &cache_root, const VersionTable &table) {
-    return verify_cache_impl(cache_root, table, true);
+CacheVerifyReport prelaunch_check_active_cache(const std::string &cache_root, const VersionTable &table) {
+    return verify_cache_impl(cache_root, table, CacheVerifyDepth::PreLaunch, nullptr);
+}
+
+CacheVerifyReport verify_active_cache(const std::string &cache_root, const VersionTable &table,
+                                      const std::atomic<bool> *cancel_flag) {
+    return verify_cache_impl(cache_root, table, CacheVerifyDepth::FullContent, cancel_flag);
 }
 
 uint64_t measure_prep_cache_bytes(const std::string &cache_root) {
@@ -812,7 +1210,8 @@ PrepDiskEstimate estimate_prep_disk_space(const std::string &cache_root,
     return est;
 }
 
-bool clean_prep_cache(const std::string &cache_root, std::string &err) {
+bool clean_prep_cache(const std::string &cache_root, std::string &err,
+                      const std::atomic<bool> *cancel_flag) {
     if (cache_root.empty()) {
         err = "preparation cache path is empty";
         return false;
@@ -832,7 +1231,7 @@ bool clean_prep_cache(const std::string &cache_root, std::string &err) {
     }
 
     PrepCacheLock lock;
-    if (!lock.acquire(cache_root, err)) return false;
+    if (!lock.acquire(cache_root, err, cancel_flag)) return false;
 
     if (tree_contains_symlink(root)) {
         err = "refusing to clean \"" + cache_root + "\": unexpected symlink found inside cache";
