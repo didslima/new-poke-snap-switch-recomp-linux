@@ -98,7 +98,11 @@ int bootstrap_runner_entry(void *ud) {
     if (opts->cmd == "init" || opts->cmd == "run") {
         runtime_guard.active = true;
         InitResult res;
-        if (!init_guest_runtime(*opts, true, res)) {
+        // When built with statically linked AOT (SNAP_LINUX_HAS_AOT=1), standalone .a archives are
+        // never loaded at runtime; validate them only when explicitly passed on the CLI so players
+        // using the managed cache do not need external .a files or host ar/readelf/nm tools.
+        const bool validate_archives = opts->main_lib_explicit || opts->sdk_lib_explicit;
+        if (!init_guest_runtime(*opts, validate_archives, res)) {
             std::fprintf(stderr, "boot_linux: init failed at stage '%s': %s\n",
                          init_stage_name(res.stage), res.error.c_str());
             return 1;
@@ -240,10 +244,12 @@ ParseStatus parse_args(int argc, char **argv, BootOpts &out, std::string &err) {
             const char *v = need_val("--main-lib");
             if (!v) return ParseStatus::Error;
             out.main_lib = v;
+            out.main_lib_explicit = true;
         } else if (a == "--sdk-lib") {
             const char *v = need_val("--sdk-lib");
             if (!v) return ParseStatus::Error;
             out.sdk_lib = v;
+            out.sdk_lib_explicit = true;
         } else if (a == "--probe") {
             const char *v = need_val("--probe");
             if (!v) return ParseStatus::Error;
@@ -310,7 +316,7 @@ bool resolve_and_validate_romfs(const BootOpts &opts, std::string &resolved_out,
     const char *src_label = from_cli ? "--romfs" : (from_env ? "SNAP_ROMFS" : "default fallback");
 
     std::error_code ec;
-    const std::filesystem::path p = std::filesystem::u8path(raw);
+    const std::filesystem::path p = std::filesystem::path(raw);
     if (!std::filesystem::exists(p, ec) || ec) {
         err_out = std::string("ROMFS directory not found (from ") + src_label + "): '" + raw +
                   "'. Pass --romfs <dir> or set SNAP_ROMFS=<dir> to your extracted New Pokemon Snap 2.0.1 romfs folder.";
@@ -399,7 +405,7 @@ int bootstrap_main(int argc, char **argv) {
 
     if (!opts.data_dir.empty()) {
         std::error_code ec;
-        const std::filesystem::path dd = std::filesystem::u8path(opts.data_dir);
+        const std::filesystem::path dd = std::filesystem::path(opts.data_dir);
         std::filesystem::create_directories(dd / "config", ec);
         if (ec) {
             std::fprintf(stderr, "boot_linux: --data-dir '%s' failed: %s\n", opts.data_dir.c_str(), ec.message().c_str());

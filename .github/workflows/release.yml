@@ -162,8 +162,8 @@ jobs:
         with:
           name: release-appimage
           path: appimage
-      - name: Install squashfs-tools
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends squashfs-tools
+      - name: Install squashfs-tools and binutils
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends squashfs-tools binutils
       - name: Read the source commit the AppImage declares
         id: read
         env:
@@ -181,6 +181,12 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$DECLARED" == "$SOURCE" ]] || { echo "::error::the AppImage declares source commit $DECLARED, not the requested $SOURCE"; exit 1; }
+      - name: Verify extracted AppImage ELF ABI compatibility, required components, and third-party notices
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          python3 scripts/verify-appimage-abi.py --appimage "appimage/New-Pokemon-Snap-Linux-$TAG-x86_64.AppImage"
 
   sign:
     name: Sign (needs approval)

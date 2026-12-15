@@ -74,6 +74,12 @@ linux    host/linux/hooks_mods_stub.cpp   # explicit no-op stubs for unported ho
 linux    host/linux/init_linux.cpp   # controlled Linux guest runtime initialization before initializers (stage 5D-B2)
 linux    host/linux/launcher_config_linux.cpp   # XDG config persistence, auto-detection, and desktop integration for Linux GUI launcher
 linux    host/linux/launcher_gui_linux.cpp   # SDL3 + Dear ImGui graphical launcher for double-click AppImage startup
+linux    host/linux/nso2elf_linux.cpp   # native Linux NSO0 parser, LZ4 block decompressor, and deterministic NSO -> ELF64 converter
+linux    host/linux/version_check_linux.cpp   # native Linux v2.0.1 (v262144) NSO and RomFS integrity verification
+linux    host/linux/prep_cache_linux.cpp   # persistent, atomic, resumable Linux preparation cache under XDG_CACHE_HOME
+linux    host/linux/container_linux.cpp   # read-only Switch NSP (PFS0) and XCI (nested HFS0) table parser and streaming member copier
+linux    host/linux/dump_extract_linux.cpp   # Linux Switch dump scanner, prod.keys hygiene, cancellable nstool runner, and BKTR extractor
+linux    host/linux/prep_controller_linux.cpp   # async/sync preparation pipeline controller connecting GUI launcher to persistent cache
 linux    host/linux/prepare_inputs_linux.cpp   # prepare-inputs command: RecompLauncher setup step that checks and stages the five prebuilt inputs
 linux    host/linux/preflight_linux.cpp   # Linux preflight validator for guest ELFs and AOT archives (stage 5D-B1)
 linux    host/linux/runner_linux.cpp   # Linux runner bootstrap, CLI, CPU check, 256 MiB runner thread (stage 5B)

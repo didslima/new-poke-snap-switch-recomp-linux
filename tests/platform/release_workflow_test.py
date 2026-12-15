@@ -171,6 +171,10 @@ class ReleaseWorkflow(unittest.TestCase):
             self.assertNotIn('unsquashfs', str(self.jobs[job]))
             self.assertNotIn('appimage-commit', str(self.jobs[job]))
             self.assertNotIn('squashfs', str(self.jobs[job]))
+        # inspect runs the AppImage-wide ELF ABI + notice validator on the extracted AppImage
+        inspect_runs = ' '.join(s.get('run', '') for s in j['steps'])
+        self.assertIn('scripts/verify-appimage-abi.py --appimage', inspect_runs)
+        self.assertIn('binutils', installs[0]['run'])
 
     def test_sign_and_publish_do_not_trust_the_inspect_result_or_a_prebuilt_verifier(self):
         for job in ('sign', 'publish'):

@@ -571,6 +571,14 @@ if(UNIX AND NOT APPLE)
   target_link_libraries(snap_ui_overlay_linux_test PRIVATE snap_nvn_renderer_linux)
   add_test(NAME ui_overlay_linux COMMAND snap_ui_overlay_linux_test)
 
+  set(SNAP_LINUX_PREP_SOURCES
+    host/linux/nso2elf_linux.cpp
+    host/linux/version_check_linux.cpp
+    host/linux/prep_cache_linux.cpp
+    host/linux/container_linux.cpp
+    host/linux/dump_extract_linux.cpp
+    host/linux/prep_controller_linux.cpp)
+
   if(SNAP_HAVE_SDL3)
     foreach(_t IN ITEMS snap_init_linux_test snap_hle_core_linux_test snap_fs_linux_test snap_hid_linux_test snap_sdl3_backend_linux_test snap_profiles_linux_test)
       target_compile_definitions(${_t} PRIVATE HLE_WITH_SDL3)
@@ -579,12 +587,36 @@ if(UNIX AND NOT APPLE)
     if(EXISTS "${SNAP_AOT_MAIN_LIB}" AND EXISTS "${SNAP_AOT_SDK_LIB}")
       target_sources(snap_boot_linux PRIVATE
         host/linux/launcher_config_linux.cpp
-        host/linux/launcher_gui_linux.cpp)
+        host/linux/launcher_gui_linux.cpp
+        ${SNAP_LINUX_PREP_SOURCES})
       target_include_directories(snap_boot_linux PRIVATE runtime/ui/third_party/imgui)
       target_compile_definitions(snap_boot_linux PRIVATE HLE_WITH_SDL3 SNAP_HAS_LAUNCHER_GUI=1)
       target_link_libraries(snap_boot_linux PRIVATE SDL3::SDL3)
     endif()
+
+    snap_os_test(snap_launcher_gui_linux_test
+                 tests/platform/launcher_gui_linux_test.cpp
+                 host/linux/launcher_config_linux.cpp
+                 host/linux/launcher_gui_linux.cpp
+                 ${SNAP_LINUX_PREP_SOURCES}
+                 runtime/util/sha256.cpp
+                 runtime/ui/third_party/imgui/imgui.cpp
+                 runtime/ui/third_party/imgui/imgui_draw.cpp
+                 runtime/ui/third_party/imgui/imgui_tables.cpp
+                 runtime/ui/third_party/imgui/imgui_widgets.cpp)
+    target_include_directories(snap_launcher_gui_linux_test PRIVATE host runtime/ui/third_party/imgui)
+    target_link_libraries(snap_launcher_gui_linux_test PRIVATE SDL3::SDL3)
+    add_test(NAME launcher_gui_linux COMMAND snap_launcher_gui_linux_test)
   endif()
+
+  snap_os_test(snap_prep_pipeline_linux_test
+               tests/platform/prep_pipeline_linux_test.cpp
+               ${SNAP_LINUX_PREP_SOURCES}
+               runtime/util/sha256.cpp)
+  target_include_directories(snap_prep_pipeline_linux_test PRIVATE host)
+  target_compile_options(snap_prep_pipeline_linux_test PRIVATE -Wall -Wextra)
+  add_test(NAME prep_pipeline_linux
+    COMMAND ${CMAKE_COMMAND} -E env SNAP_REPO_ROOT=${PROJECT_SOURCE_DIR} $<TARGET_FILE:snap_prep_pipeline_linux_test>)
 
   snap_os_test(snap_launcher_config_linux_test
                tests/platform/launcher_config_linux_test.cpp
@@ -626,6 +658,8 @@ if(UNIX AND NOT APPLE)
     COMMAND ${Python3_EXECUTABLE} -I ${PROJECT_SOURCE_DIR}/tests/platform/release_workflow_test.py)
   add_test(NAME appimage_version
     COMMAND ${Python3_EXECUTABLE} -I ${PROJECT_SOURCE_DIR}/tests/platform/appimage_version_test.py)
+  add_test(NAME appimage_abi
+    COMMAND ${Python3_EXECUTABLE} -I ${PROJECT_SOURCE_DIR}/tests/platform/appimage_abi_test.py)
   add_test(NAME source_commit
     COMMAND ${Python3_EXECUTABLE} -I ${PROJECT_SOURCE_DIR}/tests/platform/source_commit_test.py)
   add_test(NAME release_source_check
