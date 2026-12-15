@@ -78,9 +78,9 @@ Several renames are **not** one atomic operation, so the state is recognised aft
 | --- | --- | --- |
 | no journal, no `.saved` | nothing in progress | nothing |
 | journal, `X.AppImage` is the old file | S1: crash before the swap | roll **back**: delete the half-made `.saved` and the journal. The installed file was never touched |
-| journal, `X.AppImage` is the new file | S2: crash after the swap | roll **forward**: write `.pending` if needed, `.saved` → `.previous`, delete the journal. `update-rollback` then returns the version you actually ran |
-| journal, `.saved` already gone | crash after promoting | delete the journal |
-| journal damaged, a symlink, owned by someone else, or `X.AppImage` is neither version it names; or `.saved` without a journal | unknown | **nothing is changed**; the update or rollback stops and says so (see "Manual recovery") |
+| journal, `X.AppImage` is the new file, `.saved` has the recorded `saved` inode | S2: crash after the swap | roll **forward**: write `.pending` if needed, `.saved` → `.previous`, delete the journal. `update-rollback` then returns the version you actually ran |
+| journal, `X.AppImage` is the new file, `.saved` already gone, `.previous` has the recorded `saved` inode | crash after promoting | ensure `.pending` if needed, delete the journal |
+| journal damaged, a symlink, owned by someone else, `X.AppImage` is neither version it names, `.saved`/`.previous` inode does not match the journal (or both are missing), or `.saved` without a journal | unknown | **nothing is changed**; the update or rollback stops and says so (see "Manual recovery") |
 
 Recovery runs automatically at the start of `update-apply` and `update-rollback`, while the folder lock is held, before anything else. Running it again changes nothing. Every step is conditional, so a recovery that is itself killed resumes from the state it left (each of its steps is the same state a crashed update can leave).
 
@@ -88,7 +88,7 @@ Recovery runs automatically at the start of `update-apply` and `update-rollback`
 
 ### Stale temporary folders
 
-A killed run can leave `.run.XXXXXX` in the work folder or `.X.AppImage.stage.XXXXXX` beside the AppImage. They are removed at the next `update-check`/`update-apply`/`update-rollback`, only while that folder's lock is held (so a running update is never touched) and only after recovery. A folder is removed only if its name is exactly the generated pattern, it is a real directory (never a symlink), it belongs to you with mode 0700, and it contains only the file names the updater creates. A staged `previous` is deleted only when it is a hard link or byte-identical copy of the installed file; any other one is kept, together with its folder.
+A killed run can leave `.run.XXXXXX` in the work folder or `.X.AppImage.stage.XXXXXX` beside the AppImage. Stale `.run.XXXXXX` folders are removed at the next `update-check` or `update-apply` while the work folder's lock is held. Stale `.X.AppImage.stage.XXXXXX` folders are removed at the next `update-apply` or `update-rollback` (not `update-check`), while the AppImage folder's lock is held and only after recovery succeeds. A folder is removed only if its name is exactly the generated pattern, it is a real directory (never a symlink), it belongs to you with mode 0700, and it contains only the file names the updater creates. A staged `previous` is deleted only when it is a hard link or byte-identical copy of the installed file; any other one is kept, together with its folder.
 
 ### Where it will update
 
@@ -101,7 +101,7 @@ The updater changes files only in a folder it can trust:
 ### Limits of crash safety
 
 - Tests kill the real process with `SIGKILL` at every point of the transaction and run recovery in another process. That proves recovery logic and ordering. It does **not** prove power-loss safety: no write is lost or reordered in those tests.
-- Power loss: the updater calls `fsync` on the files and on the folder after each rename, so on a local journaling filesystem (ext4, xfs, btrfs) the steps become durable in order and the state after power loss is one of the states above. That relies on the filesystem honouring `fsync`/directory `fsync`; disks or filesystems that acknowledge writes they have not stored can break it. A power failure between steps can still leave the update half-done (`.txn`/`.saved` present) until the next run recovers it; the installed AppImage is never partial.
+- Power loss: the updater calls `fsync` on the files and on the folder after each rename, so on a local journaling filesystem (ext4, xfs, btrfs) the steps become durable in order and the state after power loss is one of the states above. If any required `fsync` fails, the updater stops with an error without advancing the transaction or reporting success, preserving the journal and recoverable files so the next recovery inspects the actual filesystem state. That relies on the filesystem honouring `fsync`/directory `fsync`; disks or filesystems that acknowledge writes they have not stored can break it. A power failure between steps can still leave the update half-done (`.txn`/`.saved` present) until the next run recovers it; the installed AppImage is never partial.
 - A copy of the previous version is a hard link when the filesystem allows it, otherwise a synced copy (more disk space, slower).
 - `flock` on a folder works on local filesystems. On filesystems without it (some FUSE or network mounts) the updater stops with an error instead of running unlocked; behaviour on NFS depends on the server. Network and FUSE mounts were not tested.
 - `X.AppImage.txn`, `.saved` and the staging folders are visible files; do not edit them.

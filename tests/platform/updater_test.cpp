@@ -1577,6 +1577,216 @@ static void test_install_location_policy() {
     }
 }
 
+static void test_forward_recovery_inode_validation() {
+    auto write_txn = [](const std::string &target, const std::string &tag, dev_t dev, ino_t old_ino, ino_t saved_ino, ino_t new_ino) {
+        char buf[400];
+        std::snprintf(buf, sizeof buf, "SNAPTXN 1\ntag=%s\ndev=%llu\nold=%llu\nsaved=%llu\nnew=%llu\nend\n",
+                      tag.c_str(), (unsigned long long)dev, (unsigned long long)old_ino, (unsigned long long)saved_ino, (unsigned long long)new_ino);
+        write_all(target + ".txn", buf);
+    };
+    auto stat_of = [](const std::string &p) {
+        struct stat st{};
+        CHECK(::lstat(p.c_str(), &st) == 0);
+        return st;
+    };
+    const std::string tag = "v1.5.0-linux.2";
+    const std::string old_bytes = fake_appimage("v1.5.0-linux.1");
+    const std::string new_bytes = fake_appimage("v1.5.0-linux.2");
+    const std::string bogus_bytes = fake_appimage("v1.5.0-linux.9");
+
+    // 1. .saved exists with expected inode -> promotes to .previous, removes .txn, repeated recovery is a no-op
+    {
+        World w;
+        write_all(w.target, new_bytes);
+        write_all(w.target + ".saved", old_bytes);
+        const struct stat nst = stat_of(w.target);
+        const struct stat sst = stat_of(w.target + ".saved");
+        write_txn(w.target, tag, nst.st_dev, sst.st_ino, sst.st_ino, nst.st_ino);
+
+        const std::string base = w.target.substr(w.target.rfind('/') + 1);
+        DirLock lock;
+        CHECK(acquire_dir_lock(w.bin_dir, false, &lock, nullptr) == LockStatus::Ok);
+        RecoveryAction act = RecoveryAction::None;
+        const InstallResult r = recover_install_locked(lock.fd, base, ::geteuid(), &act);
+        CHECK(r.status == InstallStatus::Ok && act == RecoveryAction::RolledForward);
+        CHECK(!exists(w.target + ".txn") && !exists(w.target + ".saved"));
+        CHECK(exists(previous_path(w.target)) && stat_of(previous_path(w.target)).st_ino == sst.st_ino);
+        CHECK(slurp(pending_path(w.target)) == tag + "\n");
+
+        // Repeated recovery after valid outcome
+        act = RecoveryAction::RolledBack;
+        const InstallResult r2 = recover_install_locked(lock.fd, base, ::geteuid(), &act);
+        CHECK(r2.status == InstallStatus::Ok && act == RecoveryAction::None);
+        CHECK(stat_of(previous_path(w.target)).st_ino == sst.st_ino);
+    }
+
+    // 2. .saved exists with unexpected inode -> NeedsRecovery, nothing destroyed
+    {
+        World w;
+        write_all(w.target, new_bytes);
+        write_all(w.target + ".saved", bogus_bytes);
+        const struct stat nst = stat_of(w.target);
+        const struct stat sst = stat_of(w.target + ".saved");
+        write_txn(w.target, tag, nst.st_dev, sst.st_ino + 100, sst.st_ino + 100, nst.st_ino);
+
+        const InstallResult r = recover_install(w.target);
+        CHECK(r.status == InstallStatus::NeedsRecovery);
+        CHECK(exists(w.target + ".txn") && exists(w.target + ".saved") && !exists(previous_path(w.target)));
+        CHECK(slurp(w.target + ".saved") == bogus_bytes);
+    }
+
+    // 3. .saved is absent and .previous has expected inode -> removes .txn, repeated recovery is a no-op
+    {
+        World w;
+        write_all(w.target, new_bytes);
+        write_all(previous_path(w.target), old_bytes);
+        const struct stat nst = stat_of(w.target);
+        const struct stat pst = stat_of(previous_path(w.target));
+        write_txn(w.target, tag, nst.st_dev, pst.st_ino, pst.st_ino, nst.st_ino);
+
+        const std::string base = w.target.substr(w.target.rfind('/') + 1);
+        DirLock lock;
+        CHECK(acquire_dir_lock(w.bin_dir, false, &lock, nullptr) == LockStatus::Ok);
+        RecoveryAction act = RecoveryAction::None;
+        const InstallResult r = recover_install_locked(lock.fd, base, ::geteuid(), &act);
+        CHECK(r.status == InstallStatus::Ok && act == RecoveryAction::RolledForward);
+        CHECK(!exists(w.target + ".txn") && !exists(w.target + ".saved"));
+        CHECK(stat_of(previous_path(w.target)).st_ino == pst.st_ino);
+        CHECK(slurp(pending_path(w.target)) == tag + "\n");
+
+        // Repeated recovery after valid outcome
+        act = RecoveryAction::RolledBack;
+        const InstallResult r2 = recover_install_locked(lock.fd, base, ::geteuid(), &act);
+        CHECK(r2.status == InstallStatus::Ok && act == RecoveryAction::None);
+    }
+
+    // 4. Both .saved and .previous are absent -> NeedsRecovery, .txn preserved
+    {
+        World w;
+        write_all(w.target, new_bytes);
+        const struct stat nst = stat_of(w.target);
+        write_txn(w.target, tag, nst.st_dev, nst.st_ino + 50, nst.st_ino + 50, nst.st_ino);
+
+        const InstallResult r = recover_install(w.target);
+        CHECK(r.status == InstallStatus::NeedsRecovery);
+        CHECK(exists(w.target + ".txn") && !exists(w.target + ".saved") && !exists(previous_path(w.target)));
+    }
+
+    // 5. .saved is absent and .previous exists with unexpected inode -> NeedsRecovery, .previous and .txn preserved
+    {
+        World w;
+        write_all(w.target, new_bytes);
+        write_all(previous_path(w.target), bogus_bytes);
+        const struct stat nst = stat_of(w.target);
+        const struct stat pst = stat_of(previous_path(w.target));
+        write_txn(w.target, tag, nst.st_dev, pst.st_ino + 200, pst.st_ino + 200, nst.st_ino);
+
+        const InstallResult r = recover_install(w.target);
+        CHECK(r.status == InstallStatus::NeedsRecovery);
+        CHECK(exists(w.target + ".txn") && exists(previous_path(w.target)));
+        CHECK(slurp(previous_path(w.target)) == bogus_bytes);
+    }
+}
+
+static void test_fsync_fault_injection() {
+    const std::string tag = "v1.5.0-linux.2";
+    const std::string new_bytes = fake_appimage(tag);
+
+    // 1. Journal file fsync() failure -> fails before target or dir is touched
+    {
+        World w;
+        const std::string staged = w.bin_dir + "/staged.AppImage";
+        write_all(staged, new_bytes);
+        InstallFaults f;
+        f.fail_fsync_at = 1;
+        const InstallResult r = install_update(w.target, staged, tag, "v1.5.0-linux.1", f);
+        CHECK(r.status == InstallStatus::Io);
+        CHECK(w.target_bytes() == w.old_bytes);
+        CHECK(!exists(w.target + ".txn") && !exists(w.target + ".saved") && !exists(previous_path(w.target)) && !exists(pending_path(w.target)));
+    }
+
+    // 2. Directory fsync() failure before target replacement (after .saved rename) -> aborts cleanly, target untouched
+    {
+        World w;
+        const std::string staged = w.bin_dir + "/staged.AppImage";
+        write_all(staged, new_bytes);
+        InstallFaults f;
+        f.fail_fsync_at = 3;
+        const InstallResult r = install_update(w.target, staged, tag, "v1.5.0-linux.1", f);
+        CHECK(r.status == InstallStatus::Io);
+        CHECK(w.target_bytes() == w.old_bytes);
+        CHECK(!exists(w.target + ".txn") && !exists(w.target + ".saved") && !exists(previous_path(w.target)) && !exists(pending_path(w.target)));
+    }
+
+    // 3. Directory fsync() failure after target replacement -> returns Io, preserves .txn and .saved; recovery rolls forward cleanly
+    {
+        World w;
+        const std::string staged = w.bin_dir + "/staged.AppImage";
+        write_all(staged, new_bytes);
+        InstallFaults f;
+        f.fail_fsync_at = 4;
+        const InstallResult r = install_update(w.target, staged, tag, "v1.5.0-linux.1", f);
+        CHECK(r.status == InstallStatus::Io);
+        CHECK(w.target_bytes() == new_bytes);
+        CHECK(exists(w.target + ".txn") && exists(w.target + ".saved") && !exists(previous_path(w.target)) && !exists(pending_path(w.target)));
+
+        const InstallResult rec = recover_install(w.target);
+        CHECK(rec.status == InstallStatus::Ok);
+        CHECK(w.target_bytes() == new_bytes && slurp(previous_path(w.target)) == w.old_bytes && slurp(pending_path(w.target)) == tag + "\n");
+        CHECK(!exists(w.target + ".txn") && !exists(w.target + ".saved"));
+    }
+
+    // 4. Directory fsync() failure after .previous promotion -> returns Io, preserves .txn; recovery verifies .previous inode and removes .txn
+    {
+        World w;
+        const std::string staged = w.bin_dir + "/staged.AppImage";
+        write_all(staged, new_bytes);
+        InstallFaults f;
+        f.fail_fsync_at = 6;
+        const InstallResult r = install_update(w.target, staged, tag, "v1.5.0-linux.1", f);
+        CHECK(r.status == InstallStatus::Io);
+        CHECK(w.target_bytes() == new_bytes && slurp(previous_path(w.target)) == w.old_bytes);
+        CHECK(exists(w.target + ".txn") && !exists(w.target + ".saved"));
+
+        const InstallResult rec = recover_install(w.target);
+        CHECK(rec.status == InstallStatus::Ok);
+        CHECK(!exists(w.target + ".txn") && slurp(previous_path(w.target)) == w.old_bytes);
+    }
+
+    // 5. Journal removal followed by directory fsync() failure -> returns Io (never reports Ok); next recovery is clean
+    {
+        World w;
+        const std::string staged = w.bin_dir + "/staged.AppImage";
+        write_all(staged, new_bytes);
+        InstallFaults f;
+        f.fail_fsync_at = 7;
+        const InstallResult r = install_update(w.target, staged, tag, "v1.5.0-linux.1", f);
+        CHECK(r.status == InstallStatus::Io);
+        CHECK(w.target_bytes() == new_bytes && slurp(previous_path(w.target)) == w.old_bytes);
+        CHECK(!exists(w.target + ".txn"));
+
+        const InstallResult rec = recover_install(w.target);
+        CHECK(rec.status == InstallStatus::Ok);
+    }
+}
+
+static void test_group_is_private_fail_closed() {
+    const uid_t u = 1000;
+    const gid_t g = 1000;
+    // Private group: found, no other members, gid == egid == euid
+    CHECK(group_is_private_eval(g, g, u, {GroupLookupStatus::Found, false}));
+    // Shared group: found, has other members
+    CHECK(!group_is_private_eval(g, g, u, {GroupLookupStatus::Found, true}));
+    // Missing group: must fail closed
+    CHECK(!group_is_private_eval(g, g, u, {GroupLookupStatus::NotFound, false}));
+    // Lookup error: must fail closed
+    CHECK(!group_is_private_eval(g, g, u, {GroupLookupStatus::Error, false}));
+    // Mismatched gid/egid/euid
+    CHECK(!group_is_private_eval(g + 1, g, u, {GroupLookupStatus::Found, false}));
+    CHECK(!group_is_private_eval(g, g + 1, u, {GroupLookupStatus::Found, false}));
+    CHECK(!group_is_private_eval(g, g, u + 1, {GroupLookupStatus::Found, false}));
+}
+
 static void test_managed_detection() {
     auto env = [](std::map<std::string, std::string> m) {
         return [m](const char *n) -> const char * { auto it = m.find(n); return it == m.end() ? nullptr : it->second.c_str(); };
@@ -1632,6 +1842,9 @@ int main(int argc, char **argv) {
     test_stale_directories();
     test_descriptor_anchoring();
     test_install_location_policy();
+    test_forward_recovery_inode_validation();
+    test_fsync_fault_injection();
+    test_group_is_private_fail_closed();
     test_managed_detection();
     test_embedded_keys_wellformed();
     std::printf("updater_test: %d checks, %d failures\n", g_checks, g_fail);

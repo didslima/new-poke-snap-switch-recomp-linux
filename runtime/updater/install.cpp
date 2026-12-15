@@ -58,7 +58,15 @@ bool copy_file_sync_at(int from_dir_fd, const char *from_name, int to_dir_fd, co
     return ok;
 }
 
-bool write_small_at(int dir_fd, const char *name, const std::string &data) {
+int fsync_checked(int fd, const InstallFaults &f, int point) {
+    if (point > 0 && f.fail_fsync_at == point) {
+        errno = EIO;
+        return -1;
+    }
+    return ::fsync(fd);
+}
+
+bool write_small_at(int dir_fd, const char *name, const std::string &data, bool fail_fsync = false) {
     const int fd = ::openat(dir_fd, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
     if (fd < 0) return false;
     size_t off = 0;
@@ -68,9 +76,16 @@ bool write_small_at(int dir_fd, const char *name, const std::string &data) {
         if (w < 0) { if (errno == EINTR) continue; ok = false; break; }
         off += (size_t)w;
     }
-    if (ok && ::fsync(fd) != 0) ok = false;
-    if (::close(fd) != 0) ok = false;
-    if (!ok) ::unlinkat(dir_fd, name, 0);
+    if (ok) {
+        if (fail_fsync) { errno = EIO; ok = false; }
+        else if (::fsync(fd) != 0) ok = false;
+    }
+    const int saved_errno = errno;
+    if (::close(fd) != 0 && ok) ok = false;
+    if (!ok) {
+        ::unlinkat(dir_fd, name, 0);
+        errno = saved_errno;
+    }
     return ok;
 }
 
@@ -254,10 +269,37 @@ bool looks_like_appimage(const std::string &path, std::string *why) {
 namespace {
 
 // The "user private group" convention (gid == uid, group has no other members) makes a group-writable file or folder as private as a 0755 one.
+// Fails closed if the group cannot be looked up or does not exist.
+GroupInfo lookup_group(gid_t gid) {
+    GroupInfo info;
+    size_t bufsz = 1024;
+    for (;;) {
+        std::vector<char> buf(bufsz);
+        struct group grp;
+        struct group *res = nullptr;
+        const int rc = ::getgrgid_r(gid, &grp, buf.data(), buf.size(), &res);
+        if (rc == ERANGE && bufsz < (1u << 20)) {
+            bufsz *= 2;
+            continue;
+        }
+        if (rc != 0) {
+            info.status = GroupLookupStatus::Error;
+            return info;
+        }
+        if (!res) {
+            info.status = GroupLookupStatus::NotFound;
+            return info;
+        }
+        info.status = GroupLookupStatus::Found;
+        info.has_other_members = (res->gr_mem && res->gr_mem[0] != nullptr);
+        return info;
+    }
+}
+
 bool group_is_private(gid_t gid, uid_t euid) {
-    if (gid != ::getegid() || (uid_t)gid != euid) return false;
-    const struct group *g = ::getgrgid(gid);
-    return !g || !g->gr_mem || !g->gr_mem[0];
+    const gid_t egid = ::getegid();
+    if (gid != egid || (uid_t)gid != euid) return false;
+    return group_is_private_eval(gid, egid, euid, lookup_group(gid));
 }
 
 uid_t euid_of(const InstallFaults &f) { return f.euid_override == (uid_t)-1 ? ::geteuid() : f.euid_override; }
@@ -371,11 +413,24 @@ int load_journal(int dir_fd, const std::string &base, uid_t euid, Journal *j, st
 
 // Undo of an unfinished transaction: target is (or is made again) the previous file; saved copy and journal are removed.
 // `target_is_new`: the swap already happened, so saved is renamed back over the target (the new file is dropped; it can be downloaded again).
-bool abort_txn(int dir_fd, const std::string &base, bool target_is_new, bool unlink_new_pending, uid_t euid, std::string *why) {
+bool abort_txn(int dir_fd, const std::string &base, const Journal &j, bool target_is_new, bool unlink_new_pending, uid_t euid, std::string *why) {
     const std::string saved = base + ".saved";
     struct stat st;
     const bool has_saved = ::fstatat(dir_fd, saved.c_str(), &st, AT_SYMLINK_NOFOLLOW) == 0;
-    if (has_saved && (!S_ISREG(st.st_mode) || st.st_uid != euid)) { if (why) *why = saved + " is not a regular file owned by you"; return false; }
+    if (!has_saved && errno != ENOENT) {
+        if (why) *why = errstr("cannot inspect " + saved);
+        return false;
+    }
+    if (has_saved) {
+        if (!S_ISREG(st.st_mode) || st.st_uid != euid) {
+            if (why) *why = saved + " is not a regular file owned by you";
+            return false;
+        }
+        if ((uint64_t)st.st_dev != j.dev || (uint64_t)st.st_ino != j.saved_ino) {
+            if (why) *why = saved + " does not match the backup recorded in the update journal";
+            return false;
+        }
+    }
     if (target_is_new) {
         if (!has_saved) { if (why) *why = saved + " is missing"; return false; }
         if (::renameat(dir_fd, saved.c_str(), dir_fd, base.c_str()) != 0) { if (why) *why = errstr("cannot restore the previous version"); return false; }
@@ -384,14 +439,14 @@ bool abort_txn(int dir_fd, const std::string &base, bool target_is_new, bool unl
         if (::unlinkat(dir_fd, saved.c_str(), 0) != 0) { if (why) *why = errstr("cannot remove " + saved); return false; }
     }
     (void)::unlinkat(dir_fd, (base + ".pending.new").c_str(), 0);
-    (void)::fsync(dir_fd);
+    if (::fsync(dir_fd) != 0) { if (why) *why = errstr("cannot flush the folder"); return false; }
     if (::unlinkat(dir_fd, (base + ".txn").c_str(), 0) != 0 && errno != ENOENT) { if (why) *why = errstr("cannot remove the update journal"); return false; }
-    (void)::fsync(dir_fd);
+    if (::fsync(dir_fd) != 0) { if (why) *why = errstr("cannot flush the folder"); return false; }
     return true;
 }
 
-// Roll an interrupted, already-swapped transaction forward: ensure .pending, promote the saved previous version, drop the journal. Every step is conditional,
-// so running it again after any interruption is safe.
+// Roll an interrupted, already-swapped transaction forward: ensure .pending, verify and promote the saved previous version, drop the journal.
+// Every step validates against the journal and is conditional, so running it again after any interruption is safe and idempotent.
 bool finish_forward(int dir_fd, const std::string &base, const Journal &j, uid_t euid, std::string *why) {
     const std::string pend = base + ".pending", saved = base + ".saved", prev = base + ".previous";
     struct stat st;
@@ -405,21 +460,48 @@ bool finish_forward(int dir_fd, const std::string &base, const Journal &j, uid_t
         if (!unlink_if_owned_regular(dir_fd, tmp, euid, why)) return false;
         if (!write_small_at(dir_fd, tmp.c_str(), j.tag + "\n")) { if (why) *why = errstr("cannot write the update marker"); return false; }
         if (::renameat(dir_fd, tmp.c_str(), dir_fd, pend.c_str()) != 0) { if (why) *why = errstr("cannot promote the update marker"); (void)::unlinkat(dir_fd, tmp.c_str(), 0); return false; }
-        (void)::fsync(dir_fd);
+        if (::fsync(dir_fd) != 0) { if (why) *why = errstr("cannot flush the folder"); return false; }
     }
-    // .previous
+    // .saved -> .previous (verify backup inode against the journal in every case)
     if (::fstatat(dir_fd, saved.c_str(), &st, AT_SYMLINK_NOFOLLOW) == 0) {
         if (!S_ISREG(st.st_mode) || st.st_uid != euid) { if (why) *why = saved + " is not a regular file owned by you"; return false; }
+        if ((uint64_t)st.st_dev != j.dev || (uint64_t)st.st_ino != j.saved_ino) {
+            if (why) *why = saved + " does not match the backup recorded in the update journal";
+            return false;
+        }
         struct stat pst;
-        if (::fstatat(dir_fd, prev.c_str(), &pst, AT_SYMLINK_NOFOLLOW) == 0 && (!S_ISREG(pst.st_mode) || pst.st_uid != euid)) {
-            if (why) *why = prev + " is not a regular file owned by you";
+        if (::fstatat(dir_fd, prev.c_str(), &pst, AT_SYMLINK_NOFOLLOW) == 0) {
+            if (!S_ISREG(pst.st_mode) || pst.st_uid != euid) {
+                if (why) *why = prev + " is not a regular file owned by you";
+                return false;
+            }
+        } else if (errno != ENOENT) {
+            if (why) *why = errstr("cannot inspect " + prev);
             return false;
         }
         if (::renameat(dir_fd, saved.c_str(), dir_fd, prev.c_str()) != 0) { if (why) *why = errstr("cannot keep the previous version"); return false; }
-        (void)::fsync(dir_fd);
+        if (::fsync(dir_fd) != 0) { if (why) *why = errstr("cannot flush the folder"); return false; }
+    } else if (errno != ENOENT) {
+        if (why) *why = errstr("cannot inspect " + saved);
+        return false;
+    } else {
+        // .saved is absent: only valid if it was already promoted to .previous with the exact recorded (dev, saved_ino).
+        struct stat pst;
+        if (::fstatat(dir_fd, prev.c_str(), &pst, AT_SYMLINK_NOFOLLOW) != 0) {
+            if (why) *why = (errno == ENOENT) ? (saved + " and " + prev + " are both missing") : errstr("cannot inspect " + prev);
+            return false;
+        }
+        if (!S_ISREG(pst.st_mode) || pst.st_uid != euid) {
+            if (why) *why = prev + " is not a regular file owned by you";
+            return false;
+        }
+        if ((uint64_t)pst.st_dev != j.dev || (uint64_t)pst.st_ino != j.saved_ino) {
+            if (why) *why = prev + " does not match the backup recorded in the update journal";
+            return false;
+        }
     }
     if (::unlinkat(dir_fd, (base + ".txn").c_str(), 0) != 0 && errno != ENOENT) { if (why) *why = errstr("cannot remove the update journal"); return false; }
-    (void)::fsync(dir_fd);
+    if (::fsync(dir_fd) != 0) { if (why) *why = errstr("cannot flush the folder"); return false; }
     return true;
 }
 
@@ -456,6 +538,12 @@ bool is_part_name(const std::string &n) {   // ".<name>.part.XXXXXX" made by Cur
 }
 
 }  // namespace
+
+bool group_is_private_eval(gid_t gid, gid_t egid, uid_t euid, const GroupInfo &info) {
+    if (gid != egid || (uid_t)gid != euid) return false;
+    if (info.status != GroupLookupStatus::Found) return false;
+    return !info.has_other_members;
+}
 
 bool install_dir_is_safe(int dir_fd, uid_t euid, std::string *why) {
     struct stat st;
@@ -569,7 +657,7 @@ InstallResult recover_install_locked(int dir_fd, const std::string &base, uid_t 
         return err(InstallStatus::Ok, "");
     }
     if ((uint64_t)st.st_ino == j.old_ino || (uint64_t)st.st_ino == j.saved_ino) {   // still (or again) the old file: drop the half-made backup
-        if (!abort_txn(dir_fd, base, false, false, euid, &why)) return err(InstallStatus::NeedsRecovery, "cannot clean up an interrupted update (" + why + "). Nothing was lost; see docs/updates.md, \"Manual recovery\"");
+        if (!abort_txn(dir_fd, base, j, false, false, euid, &why)) return err(InstallStatus::NeedsRecovery, "cannot clean up an interrupted update (" + why + "). Nothing was lost; see docs/updates.md, \"Manual recovery\"");
         if (action) *action = RecoveryAction::RolledBack;
         return err(InstallStatus::Ok, "");
     }
@@ -738,18 +826,22 @@ InstallResult install_update_from_stage(const std::string &target, int target_di
     j.saved_ino = (uint64_t)saved_st.st_ino;
     j.new_ino = (uint64_t)sst.st_ino;
     if (!valid_tag(new_tag)) return err(InstallStatus::Io, "the release tag is not usable in an update record");
-    if (!write_small_at(stage_dir_fd, "txn", serialize_journal(j))) return err(InstallStatus::Io, errstr("cannot write the update journal"));
+    if (!write_small_at(stage_dir_fd, "txn", serialize_journal(j), faults.fail_fsync_at == 1)) return err(InstallStatus::Io, errstr("cannot write the update journal"));
     if (::renameat(stage_dir_fd, "txn", target_dir_fd, (base + ".txn").c_str()) != 0) return err(InstallStatus::Io, errstr("cannot publish the update journal"));
-    (void)::fsync(target_dir_fd);
+    if (fsync_checked(target_dir_fd, faults, 2) != 0) {
+        const std::string d = errstr("cannot flush the folder after publishing the update journal");
+        (void)abort_txn(target_dir_fd, base, j, false, false, euid, nullptr);
+        return err(InstallStatus::Io, d);
+    }
     crash_point(faults, 3);
     if (::renameat(stage_dir_fd, "previous", target_dir_fd, (base + ".saved").c_str()) != 0) {
         const std::string d = errstr("cannot keep the previous version");
-        (void)abort_txn(target_dir_fd, base, false, false, euid, nullptr);
+        (void)abort_txn(target_dir_fd, base, j, false, false, euid, nullptr);
         return err(InstallStatus::Io, d);
     }
-    if (::fsync(target_dir_fd) != 0) {
+    if (fsync_checked(target_dir_fd, faults, 3) != 0) {
         const std::string d = errstr("cannot flush the folder");
-        (void)abort_txn(target_dir_fd, base, false, false, euid, nullptr);
+        (void)abort_txn(target_dir_fd, base, j, false, false, euid, nullptr);
         return err(InstallStatus::Io, d);
     }
     crash_point(faults, 4);
@@ -757,33 +849,46 @@ InstallResult install_update_from_stage(const std::string &target, int target_di
     // Step 3: atomic swap of the target from the private stage dir.
     if (faults.fail_step == 3 || ::renameat(stage_dir_fd, staged_name.c_str(), target_dir_fd, base.c_str()) != 0) {
         const std::string d = faults.fail_step == 3 ? "injected failure at step 3" : errstr("cannot put the new version in place");
-        (void)abort_txn(target_dir_fd, base, false, false, euid, nullptr);
+        (void)abort_txn(target_dir_fd, base, j, false, false, euid, nullptr);
         return err(InstallStatus::Io, d);
     }
-    (void)::fsync(target_dir_fd);
+    if (fsync_checked(target_dir_fd, faults, 4) != 0) {
+        // The swap rename succeeded, so do not advance or delete .txn/.saved; next recovery inspects actual filesystem state.
+        return err(InstallStatus::Io, errstr("cannot flush the folder after replacing the AppImage"));
+    }
     crash_point(faults, 5);
 
     // Step 4: promote .pending atomically. On failure restore the target from .saved; the existing .previous is still untouched.
     if (faults.fail_step == 4 || ::renameat(stage_dir_fd, "pending", target_dir_fd, pend_base.c_str()) != 0) {
         const std::string d = faults.fail_step == 4 ? "injected failure at step 4" : errstr("cannot promote the update marker");
-        (void)abort_txn(target_dir_fd, base, true, false, euid, nullptr);
+        (void)abort_txn(target_dir_fd, base, j, true, false, euid, nullptr);
         return err(InstallStatus::Io, d);
     }
-    (void)::fsync(target_dir_fd);
+    if (fsync_checked(target_dir_fd, faults, 5) != 0) {
+        // Do not advance to replacing .previous; preserve .txn/.saved so next recovery resolves actual filesystem state.
+        return err(InstallStatus::Io, errstr("cannot flush the folder after promoting the update marker"));
+    }
     crash_point(faults, 6);
 
     // Step 5: promote .saved to .previous. Only here does the older confirmed .previous get replaced. On failure restore the target and drop the new .pending.
     if (faults.fail_step == 5 || ::renameat(target_dir_fd, (base + ".saved").c_str(), target_dir_fd, prev_base.c_str()) != 0) {
         const std::string d = faults.fail_step == 5 ? "injected failure at step 5" : errstr("cannot keep the previous version");
-        (void)abort_txn(target_dir_fd, base, true, true, euid, nullptr);
+        (void)abort_txn(target_dir_fd, base, j, true, true, euid, nullptr);
         return err(InstallStatus::Io, d);
     }
-    (void)::fsync(target_dir_fd);
+    if (fsync_checked(target_dir_fd, faults, 6) != 0) {
+        // Do not remove .txn; next recovery verifies .previous matches saved_ino and removes .txn.
+        return err(InstallStatus::Io, errstr("cannot flush the folder after promoting the previous version"));
+    }
     crash_point(faults, 7);
 
-    // Commit: the journal goes last. If this fails the update is complete anyway; the next recovery finds S2-with-nothing-left-to-do and removes it.
-    (void)::unlinkat(target_dir_fd, (base + ".txn").c_str(), 0);
-    (void)::fsync(target_dir_fd);
+    // Commit: the journal goes last. Do not report Ok if unlinking or flushing the journal removal fails.
+    if (::unlinkat(target_dir_fd, (base + ".txn").c_str(), 0) != 0 && errno != ENOENT) {
+        return err(InstallStatus::Io, errstr("cannot remove the update journal"));
+    }
+    if (fsync_checked(target_dir_fd, faults, 7) != 0) {
+        return err(InstallStatus::Io, errstr("cannot flush the folder after removing the update journal"));
+    }
     crash_point(faults, 8);
     return err(InstallStatus::Ok, "");
 }
@@ -915,9 +1020,17 @@ InstallResult rollback_update(const std::string &target, const InstallFaults &fa
     if (::renameat(lock.fd, prev_base.c_str(), lock.fd, base.c_str()) != 0) {
         return err(InstallStatus::Io, errstr("cannot restore the previous version"));
     }
-    (void)::fsync(lock.fd);
-    if (has_pend) (void)::unlinkat(lock.fd, pend_base.c_str(), 0);
-    (void)::fsync(lock.fd);
+    if (::fsync(lock.fd) != 0) {
+        return err(InstallStatus::Io, errstr("cannot flush the folder after restoring the previous version"));
+    }
+    if (has_pend) {
+        if (::unlinkat(lock.fd, pend_base.c_str(), 0) != 0 && errno != ENOENT) {
+            return err(InstallStatus::Io, errstr("cannot remove the update marker"));
+        }
+    }
+    if (::fsync(lock.fd) != 0) {
+        return err(InstallStatus::Io, errstr("cannot flush the folder after rollback"));
+    }
     return err(InstallStatus::Ok, "");
 }
 

@@ -41,10 +41,14 @@ struct InstallResult {
 // `crash_at` (tests only) raises SIGKILL right after transaction point N (2 previous saved in staging, 3 journal published, 4 saved copy published,
 // 5 target swapped, 6 .pending promoted, 7 .previous promoted, 8 journal removed), so a fresh process can be pointed at the exact on-disk state.
 // `euid_override` (tests only) makes the ownership policy see a different effective uid.
+// `fail_fsync_at` (tests only) makes fsync fail with EIO at point N (1 journal file, 2 dir after journal rename,
+// 3 dir after .saved rename / before target swap, 4 dir after target swap, 5 dir after .pending promotion,
+// 6 dir after .previous promotion, 7 dir after .txn unlink). 0 = never.
 struct InstallFaults {
     int fail_step = 0;
     int crash_at = 0;
     uid_t euid_override = (uid_t)-1;
+    int fail_fsync_at = 0;
 };
 
 // Non-blocking advisory flock(2) on a directory fd. Automatically released by the kernel on close, exit, or crash.
@@ -75,6 +79,14 @@ void remove_temp_dir(const std::string &dir);
 // is not the user's private group). Files must be regular, owned by `euid`, and not writable by others. `why` is a user-facing reason.
 bool install_dir_is_safe(int dir_fd, uid_t euid, std::string *why);
 bool owned_file_is_safe(const struct stat &st, uid_t euid, std::string *why);
+
+enum class GroupLookupStatus { Found, NotFound, Error };
+struct GroupInfo {
+    GroupLookupStatus status = GroupLookupStatus::Error;
+    bool has_other_members = true;
+};
+// Evaluates whether a group is the user's private group. Fails closed on NotFound/Error.
+bool group_is_private_eval(gid_t gid, gid_t egid, uid_t euid, const GroupInfo &info);
 
 // Creates `<prefix>XXXXXX` (mode 0700) with mkdirat(2) relative to dir_fd; removes a directory and its regular files relative to its parent fd.
 bool make_stage_dir_at(int dir_fd, const std::string &prefix, std::string *name);
