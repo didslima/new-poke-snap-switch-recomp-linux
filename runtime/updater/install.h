@@ -27,8 +27,10 @@ enum class InstallStatus {
     Busy,             // another update or rollback holds the advisory flock on the directory
     Io,               // anything else; `detail` says what
     NoPrevious,       // rollback: there is no .previous
-    UnsafeLocation,   // the AppImage folder, the AppImage, .previous or .pending is writable by, or owned by, someone else
+    UnsafeLocation,   // the AppImage folder, the AppImage, .previous or .pending is writable by, or owned by, someone else; or .previous is a hard link to the AppImage
     NeedsRecovery,    // an interrupted update left state that cannot be resolved automatically; nothing was changed (docs/updates.md, "Manual recovery")
+    PostSwap,         // the AppImage was already replaced (or the rollback already restored the older one) but a later durability step failed: the new state is on
+                      // disk, the transaction is left for the next recovery (`detail` says which step). Never reported as "left as it was".
 };
 
 struct InstallResult {

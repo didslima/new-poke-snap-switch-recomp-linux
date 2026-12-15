@@ -401,6 +401,9 @@ Outcome apply(const Config &cfg) {
         case InstallStatus::UnsafeLocation:
         case InstallStatus::NotRegularFile: return fail(Code::NotInstallable, ir.detail + ". Nothing was changed.");
         case InstallStatus::NeedsRecovery: return fail(Code::InstallFailed, "An earlier update was interrupted and could not be sorted out automatically: " + ir.detail);
+        case InstallStatus::PostSwap:
+            return fail(Code::InstallFailed, "The new version may already be installed, but the update could not be fully confirmed (" + ir.detail +
+                                             "). The next `update-apply` or `update-rollback` completes the recovery automatically; `update-rollback` returns to the previous version.");
         default: return fail(Code::InstallFailed, "The update could not be installed (" + ir.detail + "). The installed version was left as it was.");
     }
 }
@@ -413,6 +416,9 @@ Outcome rollback(const Config &cfg) {
     if (ir.status == InstallStatus::Busy) return fail(Code::Busy, "Another update operation is already running. Wait for it to finish and try again.");
     if (ir.status == InstallStatus::NotWritable || ir.status == InstallStatus::NotRegularFile || ir.status == InstallStatus::UnsafeLocation) return fail(Code::NotInstallable, ir.detail + ".");
     if (ir.status == InstallStatus::NeedsRecovery) return fail(Code::InstallFailed, "An earlier update was interrupted and could not be sorted out automatically: " + ir.detail);
+    if (ir.status == InstallStatus::PostSwap)
+        return fail(Code::InstallFailed, "The previous version may already be back in place, but the rollback could not be fully confirmed (" + ir.detail +
+                                         "). The next `update-rollback` or `update-apply` completes the recovery automatically.");
     return fail(Code::InstallFailed, "Could not go back (" + ir.detail + "). The installed version was left as it was.");
 }
 

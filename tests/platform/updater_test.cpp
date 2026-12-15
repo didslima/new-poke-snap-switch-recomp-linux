@@ -1726,7 +1726,7 @@ static void test_fsync_fault_injection() {
         InstallFaults f;
         f.fail_fsync_at = 4;
         const InstallResult r = install_update(w.target, staged, tag, "v1.5.0-linux.1", f);
-        CHECK(r.status == InstallStatus::Io);
+        CHECK(r.status == InstallStatus::PostSwap);
         CHECK(w.target_bytes() == new_bytes);
         CHECK(exists(w.target + ".txn") && exists(w.target + ".saved") && !exists(previous_path(w.target)) && !exists(pending_path(w.target)));
 
@@ -1744,7 +1744,7 @@ static void test_fsync_fault_injection() {
         InstallFaults f;
         f.fail_fsync_at = 6;
         const InstallResult r = install_update(w.target, staged, tag, "v1.5.0-linux.1", f);
-        CHECK(r.status == InstallStatus::Io);
+        CHECK(r.status == InstallStatus::PostSwap);
         CHECK(w.target_bytes() == new_bytes && slurp(previous_path(w.target)) == w.old_bytes);
         CHECK(exists(w.target + ".txn") && !exists(w.target + ".saved"));
 
@@ -1761,7 +1761,7 @@ static void test_fsync_fault_injection() {
         InstallFaults f;
         f.fail_fsync_at = 7;
         const InstallResult r = install_update(w.target, staged, tag, "v1.5.0-linux.1", f);
-        CHECK(r.status == InstallStatus::Io);
+        CHECK(r.status == InstallStatus::PostSwap);
         CHECK(w.target_bytes() == new_bytes && slurp(previous_path(w.target)) == w.old_bytes);
         CHECK(!exists(w.target + ".txn"));
 
@@ -1992,7 +1992,8 @@ static void test_rollback_crash_recovery() {
         InstallFaults f;
         f.fail_fsync_at = fp;
         const InstallResult r = rollback_update(w.target, f);
-        CHECK(r.status == InstallStatus::Io);
+        // fp 1..3 fail before the swap (previous version still installed); fp 4..7 fail after it
+        CHECK(r.status == (fp <= 3 ? InstallStatus::Io : InstallStatus::PostSwap));
         const InstallResult rec = recover_install(w.target);
         CHECK(rec.status == InstallStatus::Ok);
         CHECK(!exists(w.target + ".txn") && !exists(w.target + ".saved"));
@@ -2058,6 +2059,155 @@ static int mode_curl_get(int argc, char **argv) {
     return r.status == FetchStatus::Ok ? 0 : 1;
 }
 
+static uint64_t ino_of(const std::string &p) {
+    struct stat st{};
+    ::lstat(p.c_str(), &st);
+    return (uint64_t)st.st_ino;
+}
+
+// Error reporting for failures before and after the executable swap, through the real apply()/rollback() entry points.
+static void test_post_swap_reporting() {
+    const std::string tag2 = "v1.5.0-linux.2";
+    // Update, fsync failures AFTER the swap (points 4..7): the new file is in place, so the message must not say the installed version was left.
+    for (int p = 4; p <= 7; p++) {
+        World w("1.5.0-linux.1");
+        const std::string v1 = w.old_bytes;
+        const std::string v2 = w.publish(tag2, false);
+        w.list();
+        w.cfg.faults.fail_fsync_at = p;
+        const Outcome o = apply(w.cfg);
+        CHECK(o.code == Code::InstallFailed);
+        CHECK(o.message.find("may already be installed") != std::string::npos);
+        CHECK(o.message.find("left as it was") == std::string::npos);
+        CHECK(w.target_bytes() == v2);
+        CHECK(exists(w.target + ".txn") == (p <= 6));       // the journal is removed by point 7's step
+        CHECK(exists(w.target + ".saved") == (p <= 5));     // promoted to .previous at step 5
+        CHECK(exists(pending_path(w.target)) == (p >= 5));  // promoted at step 4
+        // The next invocation finishes the interrupted update: it is rolled forward and the unrun new version is refused, never rolled back.
+        w.cfg.faults.fail_fsync_at = 0;
+        CHECK(apply(w.cfg).code == Code::Unconfirmed);
+        CHECK(w.target_bytes() == v2 && slurp(previous_path(w.target)) == v1);
+        CHECK(slurp(pending_path(w.target)) == tag2 + "\n");
+        CHECK(!exists(w.target + ".txn") && !exists(w.target + ".saved"));
+        // The version that ran is still reachable.
+        CHECK(rollback(w.cfg).code == Code::RolledBack);
+        CHECK(w.target_bytes() == v1);
+    }
+    // Rollback, fsync failures AFTER the swap (points 4..7): the older version is in place.
+    for (int p = 4; p <= 7; p++) {
+        World w("1.5.0-linux.1");
+        const std::string v1 = w.old_bytes;
+        w.publish(tag2, false);
+        w.list();
+        CHECK(apply(w.cfg).code == Code::Installed);
+        w.cfg.current_version = tag2;   // v2 has run: it is confirmed
+        w.cfg.faults.fail_fsync_at = p;
+        const Outcome o = rollback(w.cfg);
+        CHECK(o.code == Code::InstallFailed);
+        CHECK(o.message.find("may already be back") != std::string::npos);
+        CHECK(o.message.find("left as it was") == std::string::npos);
+        CHECK(w.target_bytes() == v1);
+        // The next invocation finishes the rollback; nothing is left over.
+        w.cfg.faults.fail_fsync_at = 0;
+        CHECK(rollback(w.cfg).code == Code::NoPrevious);
+        CHECK(w.target_bytes() == v1);
+        CHECK(!exists(previous_path(w.target)) && !exists(pending_path(w.target)));
+        CHECK(!exists(w.target + ".txn") && !exists(w.target + ".saved"));
+    }
+    // Failures BEFORE the swap keep the previous message: the installed file really is unchanged.
+    for (int p = 2; p <= 3; p++) {
+        World w;
+        w.publish(tag2, false);
+        w.list();
+        w.cfg.faults.fail_fsync_at = p;
+        const Outcome o = apply(w.cfg);
+        CHECK(o.code == Code::InstallFailed);
+        CHECK(o.message.find("left as it was") != std::string::npos);
+        CHECK(o.message.find("may already be") == std::string::npos);
+        CHECK(w.target_bytes() == w.old_bytes);
+        CHECK(w.bin_files() == std::vector<std::string>{"Game.AppImage"});
+    }
+    for (int p = 2; p <= 3; p++) {
+        World w("1.5.0-linux.1");
+        w.publish(tag2, false);
+        w.list();
+        CHECK(apply(w.cfg).code == Code::Installed);
+        const std::string v2 = w.target_bytes();
+        w.cfg.current_version = tag2;
+        w.cfg.faults.fail_fsync_at = p;
+        const Outcome o = rollback(w.cfg);
+        CHECK(o.code == Code::InstallFailed);
+        CHECK(o.message.find("left as it was") != std::string::npos);
+        CHECK(o.message.find("may already be") == std::string::npos);
+        CHECK(w.target_bytes() == v2 && slurp(previous_path(w.target)) == w.old_bytes);
+    }
+}
+
+// Hard-link aliases of .previous/.saved: the operation must refuse before touching anything, and recovery must not report success.
+static void test_hard_link_aliases() {
+    const std::string tag2 = "v1.5.0-linux.2";
+    // Rollback: .previous is a second name for the installed file.
+    for (int with_pending = 0; with_pending <= 1; with_pending++) {
+        World w("1.5.0-linux.1");
+        const std::string v1 = w.old_bytes;
+        CHECK(::link(w.target.c_str(), previous_path(w.target).c_str()) == 0);
+        if (with_pending) write_all(pending_path(w.target), tag2 + "\n");
+        const uint64_t ino = ino_of(w.target);
+        const std::string before = snapshot(w.bin_dir);
+        CHECK(rollback_update(w.target).status == InstallStatus::UnsafeLocation);
+        CHECK(w.target_bytes() == v1 && ino_of(w.target) == ino);
+        CHECK(ino_of(previous_path(w.target)) == ino);
+        CHECK(!exists(w.target + ".txn") && !exists(w.target + ".saved"));
+        CHECK(exists(pending_path(w.target)) == (with_pending == 1));
+        CHECK(snapshot(w.bin_dir) == before);
+        CHECK(recover_install(w.target).status == InstallStatus::Ok);
+        CHECK(snapshot(w.bin_dir) == before);
+        const Outcome o = rollback(w.cfg);
+        CHECK(o.code == Code::NotInstallable);
+        CHECK(o.code != Code::RolledBack);
+        CHECK(snapshot(w.bin_dir) == before);
+    }
+    // Update: .previous is a second name for the installed file, which the update would otherwise leave behind as a stray .saved.
+    {
+        World w("1.5.0-linux.1");
+        const std::string v1 = w.old_bytes;
+        w.publish(tag2, false);
+        w.list();
+        CHECK(::link(w.target.c_str(), previous_path(w.target).c_str()) == 0);
+        const uint64_t ino = ino_of(w.target);
+        const std::string before = snapshot(w.bin_dir);
+        const Outcome o = apply(w.cfg);
+        CHECK(o.code == Code::NotInstallable);
+        CHECK(o.code != Code::Installed);
+        CHECK(w.target_bytes() == v1 && ino_of(w.target) == ino && ino_of(previous_path(w.target)) == ino);
+        CHECK(!exists(w.target + ".txn") && !exists(w.target + ".saved") && !exists(pending_path(w.target)));
+        CHECK(snapshot(w.bin_dir) == before);
+        CHECK(recover_install(w.target).status == InstallStatus::Ok);
+        CHECK(snapshot(w.bin_dir) == before);
+    }
+    // Recovery of an update interrupted after the swap: .previous becomes a second name for .saved. Recovery must stop with NeedsRecovery,
+    // keep every file, and keep saying so on every later run (the old code reported Ok and removed the journal).
+    {
+        World w("1.5.0-linux.1");
+        const std::string v1 = w.old_bytes;
+        const std::string v2 = w.publish(tag2, false);
+        w.list();
+        Config c = w.cfg;
+        c.faults.crash_at = 5;
+        CHECK(killed(in_child([&] { apply(c); })));
+        CHECK(w.target_bytes() == v2);
+        CHECK(::link((w.target + ".saved").c_str(), previous_path(w.target).c_str()) == 0);
+        CHECK(recover_install(w.target).status == InstallStatus::NeedsRecovery);
+        CHECK(w.target_bytes() == v2);
+        CHECK(exists(w.target + ".txn") && exists(w.target + ".saved") && exists(previous_path(w.target)));
+        CHECK(ino_of(w.target + ".saved") == ino_of(previous_path(w.target)));
+        CHECK(slurp(previous_path(w.target)) == v1);
+        const std::string once = snapshot(w.bin_dir);
+        CHECK(recover_install(w.target).status == InstallStatus::NeedsRecovery);
+        CHECK(snapshot(w.bin_dir) == once);
+    }
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && std::strcmp(argv[1], "verify-files") == 0) return mode_verify_files(argc, argv);
     if (argc > 1 && std::strcmp(argv[1], "curl-get") == 0) return mode_curl_get(argc, argv);
@@ -2079,6 +2229,8 @@ int main(int argc, char **argv) {
     test_install_location_policy();
     test_forward_recovery_inode_validation();
     test_fsync_fault_injection();
+    test_post_swap_reporting();
+    test_hard_link_aliases();
     test_group_is_private_fail_closed();
     test_abort_pending_cleanup();
     test_rollback_crash_recovery();
